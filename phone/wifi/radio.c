@@ -31,8 +31,14 @@ const uint8_t radio_mac[6] = { 0x02, 0x50, 0x49, 0x58, 0x45, 0x4c };	/* what WLF
 
 /* ---------------------------------------------------------------- host memory */
 
+#include "board.h"
+#ifdef WLAND_BOARD_DAVINCI
+#define POOL_PA		BOARD_LOWRAM_PA	/* davinci: low RAM outside XNU; the top 4 MiB go to rmtfs + PAS metadata */
+#define POOL_SIZE	BOARD_POOL_SIZE
+#else
 #define POOL_PA		0xE0000000ull
 #define POOL_SIZE	0x01000000ull
+#endif
 static uint64_t pool_next = POOL_PA;
 
 static void pool_zero(uint64_t pa, uint64_t len)
@@ -69,8 +75,13 @@ static void mem_wr(uint64_t pa, const void *buf, uint32_t len)
 
 #define SMMU_PA		0x15000000ull
 #define SMMU_SIZE	0x00100000u
+#ifdef WLAND_BOARD_DAVINCI
+#define WLAN_SID	0x240		/* davinci-miui.dts icnss iommus = <&apps_smmu 0x240 0x1>, qcom,smmu-s1-bypass */
+#define WLAN_SID_MASK	0x1
+#else
 #define WLAN_SID	0x640
 #define WLAN_SID_MASK	0x1
+#endif
 #define CB_CBAR		0x0001f000u	/* S1 translation, S2 bypass, as ABL's banks */
 #define CB_CBA2R	0x00000001u	/* AArch64 */
 #define CB_SCTLR	0x000000e0u	/* CFCFG | CFIE | CFRE, M = 0: no translation */

@@ -1,0 +1,51 @@
+name: wland-davinci
+
+# wland for the Xiaomi Mi 9T "davinci" (SM7150): phone/wifi built with -DWLAND_BOARD_DAVINCI
+# (phone/wifi/build-davinci.sh -> phone/wifi/out/wland-davinci). The RMX1931 wland stays in userland.yml.
+on:
+  workflow_dispatch:
+  push:
+    branches: [davinci-wifi]
+    paths:
+      - "phone/wifi/**"
+      - ".github/workflows/wland-davinci.yml"
+
+concurrency:
+  group: wland-davinci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        run: |
+          DEV_DIR=$(xcode-select -p 2>/dev/null || true)
+          if [ -z "$DEV_DIR" ] || [ ! -d "$DEV_DIR" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=/Applications/Xcode.app
+            sudo xcode-select -s "$XC"
+            DEV_DIR="$XC/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          chmod +x work/userland/bin/ios-cc
+
+      - name: Build wland-davinci
+        run: |
+          sh phone/wifi/build-davinci.sh
+          file phone/wifi/out/wland-davinci
+          strings phone/wifi/out/wland-davinci | grep -F 'davinci (Xiaomi Mi 9T, SM7150)'
+          shasum -a 256 phone/wifi/out/wland-davinci | tee phone/wifi/out/wland-davinci.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wland-davinci
+          path: |
+            phone/wifi/out/wland-davinci
+            phone/wifi/out/wland-davinci.sha256
+          if-no-files-found: error
