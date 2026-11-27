@@ -29,6 +29,8 @@
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <stdint.h>
+#include <pthread.h>
 #include "pmem.h"
 #include "smem.h"
 #include "glink.h"
@@ -870,6 +872,84 @@ static int up(unsigned secs)
 int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t size);
 struct memlimit_properties { int32_t active; uint32_t active_attr; int32_t inactive; uint32_t inactive_attr; };
 
+/*
+ * Boot-arg wlandcons=1 (wland auto only): mirror wland's own log lines on /dev/console, so each bring-up step
+ * shows on the phone's screen console when nothing else (USB, SSH) reads /var/local/wland.log. All lines go to the
+ * log file as before; the console gets the first 300 lines, then only failures and link milestones. The console fd
+ * is non-blocking: a slow console drops lines instead of stalling the modem services.
+ */
+static int tee_log = -1, tee_cons = -1;
+
+static int tee_keep(const char *l, unsigned lines)
+{
+	static const char *const keys[] = { "fail", "err", "fatal", "REFUSED", "mission", "ready", "join", "link", "DHCP" };
+	if (lines < 300)
+		return 1;
+	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+		if (strstr(l, keys[i]))
+			return 1;
+	return 0;
+}
+
+static void *tee_main(void *arg)
+{
+	int rfd = (int)(intptr_t)arg;
+	char buf[4096], line[168];
+	size_t ll = 0;
+	unsigned lines = 0;
+	for (;;) {
+		ssize_t n = read(rfd, buf, sizeof(buf));
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		(void)write(tee_log, buf, (size_t)n);
+		for (ssize_t i = 0; i < n; i++) {
+			if (buf[i] != '\n') {
+				if (ll < sizeof(line) - 2)
+					line[ll++] = buf[i];
+				continue;
+			}
+			line[ll] = 0;
+			if (tee_keep(line, lines)) {
+				char out[180];
+				int m = snprintf(out, sizeof(out), "wland| %s\n", line);
+				if (m > 0)
+					(void)write(tee_cons, out, (size_t)(m < (int)sizeof(out) ? m : (int)sizeof(out) - 1));
+				lines++;
+			}
+			ll = 0;
+		}
+	}
+	return NULL;
+}
+
+static void cons_tee_start(void)
+{
+	int p[2];
+	tee_cons = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+	if (tee_cons < 0)
+		return;
+	tee_log = dup(fileno(stdout));
+	if (tee_log < 0 || pipe(p)) {
+		close(tee_cons);
+		tee_cons = -1;
+		return;
+	}
+	pthread_t t;
+	if (pthread_create(&t, NULL, tee_main, (void *)(intptr_t)p[0])) {
+		close(p[0]);
+		close(p[1]);
+		return;
+	}
+	pthread_detach(t);
+	fflush(stdout);
+	dup2(p[1], 1);
+	dup2(p[1], 2);
+	close(p[1]);
+	printf("wland: console mirror on (wlandcons=1)\n");
+}
+
 static int auto_up(void)
 {
 	/* launchd's per-process limit for a job killed us while the modem firmware loaded (jetsam reason 7) */
@@ -905,6 +985,9 @@ static int auto_up(void)
 	if (freopen(WLAND_LOG, "a", stdout))
 		dup2(fileno(stdout), 2);
 	setvbuf(stdout, NULL, _IONBF, 0);
+	signal(SIGPIPE, SIG_IGN);
+	if (strstr(args, "wlandcons=1"))
+		cons_tee_start();
 	printf("wland auto: boot %ld, memory limit 2048 MB -> %d\n", (long)bt.tv_sec, mrc);
 	return up(0);
 }
