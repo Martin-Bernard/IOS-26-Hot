@@ -1,0 +1,109 @@
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+index b87a0de..18dbb7e 100644
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -25,6 +25,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern bool sweet_fb_is_blanked(void);
++extern int sweet_davinci(void);   /* bsd/dev/sweet_ufs.c */
+ void sweet_cpufreq_init(void);
+ 
+ #define OSM_FREQ_REG            0x110u          /* + 32 * index */
+@@ -174,8 +175,19 @@ sweet_cpufreq_init(void)
+ 	(void)PE_parse_boot_argn("flamecpufreq", &want, sizeof(want));
+ 	osm_boot_abs = mach_absolute_time();
+ 	unsigned mapped = 0;
++	/*
++	 * davinci (SM7150): qcom,cpucc@18321000 has osm_l3_base, osm_pwrcl_base
++	 * 0x18323000 (6 x A55) and osm_perfcl_base 0x18325800 (2 x A76) only; the
++	 * SM8150 prime cluster at 0x18327800 does not exist there and is never
++	 * mapped or read (the binary fix B2 pointed it at 0x18325800 instead).
++	 */
++	unsigned nclusters = sweet_davinci() ? 2u : OSM_CLUSTERS;
++	if (nclusters != OSM_CLUSTERS) {
++		printf("SWEET CPUFREQ: davinci: %u OSM clusters (pwrcl 0x%x = 6 x A55, perfcl 0x%x = 2 x A76), 0x%x skipped\n",
++		    nclusters, osm_clusters[0].pa, osm_clusters[1].pa, osm_clusters[2].pa);
++	}
+ 
+-	for (unsigned c = 0; c < OSM_CLUSTERS; ++c) {
++	for (unsigned c = 0; c < nclusters; ++c) {
+ 		vm_offset_t base = ml_io_map(osm_clusters[c].pa, 0x1000);
+ 		if (!base) {
+ 			printf("SWEET CPUFREQ: %s: map failed\n", osm_clusters[c].name);
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 5c8a75f..d4fd921 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -592,6 +592,54 @@ static const struct cdevsw sweet_ufs_cdevsw = {
+ 	.d_type       = D_DISK,
+ };
+ 
++/*
++ * davinci (Xiaomi Mi 9T, SM7150, 6 GB RAM): board fixes in source form, off on
++ * every other phone. Boot-arg davinci=0|1 decides; without it, the ADT root
++ * "compatible" list must contain "xiaomi,davinci" (the Mi 9T ADT does).
++ * Users: sweet_log_mirror_start() (no RAM mirror above the end of RAM) and
++ * sweet_cpufreq_init() (two OSM clusters, no SM8150 prime cluster).
++ */
++int sweet_davinci(void);
++
++int
++sweet_davinci(void)
++{
++	static int board = -1;
++	if (board >= 0) {
++		return board;
++	}
++	uint32_t v = 0;
++	const char *why = "boot-arg davinci";
++	int found = 0;
++	if (PE_parse_boot_argn("davinci", &v, sizeof(v))) {
++		found = (v != 0);
++	} else {
++		DTEntry root;
++		char const *compat = NULL;
++		unsigned int size = 0;
++		static const char want[] = "xiaomi,davinci";
++		why = "ADT compatible";
++		if (SecureDTLookupEntry(NULL, "/", &root) == kSuccess &&
++		    SecureDTGetProperty(root, "compatible", (void const **)&compat, &size) == kSuccess &&
++		    compat != NULL) {
++			unsigned int i = 0;
++			while (i + sizeof(want) <= size) {
++				if (memcmp(compat + i, want, sizeof(want)) == 0) {
++					found = 1;
++					break;
++				}
++				while (i < size && compat[i] != '\0') {
++					i++;
++				}
++				i++;
++			}
++		}
++	}
++	board = found;
++	printf("SWEET BOARD: davinci=%d (%s)\n", board, why);
++	return board;
++}
++
+ static int
+ sweet_ufs_init(void)
+ {
+@@ -746,6 +794,16 @@ void
+ sweet_log_mirror_start(void)
+ {
+ 	extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
++	if (sweet_davinci()) {
++		/*
++		 * Mi 9T: DRAM is <0x80000000 2G> + <0x100000000 0xfcc00000>, so it
++		 * ends at 0x1fcc00000; 0x1fe000000 is not RAM. No mirror (the binary
++		 * fix B1 did the same by making the mapping fail).
++		 */
++		printf("SWEET LOG: davinci: no RAM mirror (0x%llx is beyond the end of RAM 0x1fcc00000)\n",
++		    SWEET_MIRROR_PA);
++		return;
++	}
+ 	vm_offset_t m = ml_io_map_wcomb((vm_offset_t)SWEET_MIRROR_PA, 0x1000 + SWEET_LOG_SIZE);
+ 	if (!m) {
+ 		return;

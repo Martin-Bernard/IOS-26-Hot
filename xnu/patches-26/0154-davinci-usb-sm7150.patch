@@ -1,0 +1,208 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index a74c6e3..e70c812 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -63,6 +63,35 @@ static const struct {
+ 	{ "clkref", 0x8c008 },
+ };
+ 
++/*
++ * davinci (Mi 9T, SM7150, boot-arg davinciusb=1): the original ios-sweet
++ * table (0072-sweet-usb-probe.patch, gcc-sdmmagpie.c): 0x0f078 / 0x0f07c /
++ * 0x0f050 / 0x8c008 are SM8150 offsets, and index 3 decides whether the
++ * DWC3 is read at all. Same order, so index 0 master and 3 cfg-noc-axi.
++ */
++static const struct {
++	const char *name;
++	uint32_t    off;
++} usb_cbcr_sm7150[] = {
++	{ "master", 0x0f010 },
++	{ "sleep", 0x0f014 },
++	{ "utmi", 0x0f018 },
++	{ "cfg-noc-axi", 0x0502c },
++	{ "aggre-axi", 0x8201c },
++	{ "ahb2phy", 0x6a004 },
++	{ "clkref", 0x8c010 },
++};
++_Static_assert(sizeof(usb_cbcr_sm7150) == sizeof(usb_cbcr), "same CBCR table shape");
++#define USB_CBCR_AHB2PHY_SM7150 5
++
++/*
++ * davinciusb=1: SM7150 clocks above, QUSB2 PHY (never the SM8150 femto init),
++ * apps SMMU stream 0x540 (sm7150.dtsi usb@a600000 iommus = <&apps_smmu 0x540 0>;
++ * davinci stock DT <0x30 0x540 0>) instead of flame's 0x140, more console lines.
++ */
++static int ud_davinci;
++static uint32_t ud_smmu_sid = 0x140;
++
+ #define DWC3_PA                 0x0a600000
+ #define DWC3_SIZE               0x0000d000
+ #define QUSB2_PA                0x088e2000
+@@ -85,9 +114,18 @@ sweet_usb_probe(void)
+ 
+ 	/* sweetusb=0 off, 1 (default) report state only, 2 also start the USB device */
+ 	PE_parse_boot_argn("sweetusb", &enabled, sizeof(enabled));
++	PE_parse_boot_argn("davinciusb", &ud_davinci, sizeof(ud_davinci));
+ 	if (!enabled) {
++		if (ud_davinci) {
++			printf("SWEET USB: off (sweetusb=0), davinciusb=%d ignored\n", ud_davinci);
++		}
+ 		return;
+ 	}
++	if (ud_davinci) {
++		ud_smmu_sid = 0x540;
++	}
++	printf("SWEET USB: probe sweetusb=%d davinciusb=%d: %s GCC table, SMMU stream 0x%x\n",
++	    enabled, ud_davinci, ud_davinci ? "SM7150" : "SM8150", ud_smmu_sid);
+ 	vm_offset_t gcc = ml_io_map(GCC_PA, GCC_SIZE);
+ 	if (gcc == 0) {
+ 		printf("SWEET USB: GCC map failed\n");
+@@ -96,16 +134,21 @@ sweet_usb_probe(void)
+ 	gdscr = usb_rd(gcc, GCC_USB30_PRIM_GDSCR);
+ 	printf("SWEET USB: GDSC usb30_prim 0x%08x (%s)\n", gdscr, (gdscr & (1u << 31)) ? "on" : "off");
+ 	for (unsigned i = 0; i < sizeof(usb_cbcr) / sizeof(usb_cbcr[0]); i++) {
+-		cbcr[i] = usb_rd(gcc, usb_cbcr[i].off);
+-		printf("SWEET USB: clk %-12s CBCR 0x%08x (%s)\n", usb_cbcr[i].name, cbcr[i],
++		const char *name = ud_davinci ? usb_cbcr_sm7150[i].name : usb_cbcr[i].name;
++		uint32_t off = ud_davinci ? usb_cbcr_sm7150[i].off : usb_cbcr[i].off;
++		cbcr[i] = usb_rd(gcc, off);
++		printf("SWEET USB: clk %-12s GCC+0x%05x CBCR 0x%08x (%s)\n", name, off, cbcr[i],
+ 		    (cbcr[i] & CBCR_CLK_OFF) ? "off" : "on");
+ 	}
+ 	/* DWC3 registers need the GDSC, the master clock and the config-NoC path. */
+ 	clocks_on = (gdscr & (1u << 31)) && !(cbcr[0] & CBCR_CLK_OFF) && !(cbcr[3] & CBCR_CLK_OFF);
+ 	if (!clocks_on) {
+-		printf("SWEET USB: controller unpowered or unclocked; DWC3 not read\n");
++		printf("SWEET USB: controller unpowered or unclocked (gdsc %s, master %s, cfg-noc-axi %s); DWC3 not read\n",
++		    (gdscr & (1u << 31)) ? "on" : "OFF", (cbcr[0] & CBCR_CLK_OFF) ? "OFF" : "on",
++		    (cbcr[3] & CBCR_CLK_OFF) ? "OFF" : "on");
+ 		return;
+ 	}
++	printf("SWEET USB: controller powered and clocked; reading DWC3\n");
+ 	vm_offset_t dwc = ml_io_map(DWC3_PA, DWC3_SIZE);
+ 	if (dwc == 0) {
+ 		printf("SWEET USB: DWC3 map failed\n");
+@@ -119,8 +162,27 @@ sweet_usb_probe(void)
+ 	printf("SWEET USB: DWC3 GEVNTADR 0x%08x%08x GEVNTSIZ 0x%08x GEVNTCOUNT 0x%08x GHWPARAMS0 0x%08x\n",
+ 	    usb_rd(dwc, 0xc404), usb_rd(dwc, 0xc400), usb_rd(dwc, 0xc408), usb_rd(dwc, 0xc40c),
+ 	    usb_rd(dwc, 0xc140));
++	if (ud_davinci) {
++		/*
++		 * davinci: the HS PHY at 0x088e2000 is a QUSB2 v2 (as on sweet). Read
++		 * only (DT qcom,qusb-phy-reg-offset order, Linux phy-msm-qusb-v2.c:
++		 * PLL_COMMON_STATUS_ONE 0x1a0, PWR_CTRL1 0x210, PORT_TUNE1 0x240,
++		 * TEST1 0x254), and only with its ahb2phy clock running.
++		 */
++		if (cbcr[USB_CBCR_AHB2PHY_SM7150] & CBCR_CLK_OFF) {
++			printf("SWEET USB: QUSB2 not read (ahb2phy clock off)\n");
++		} else {
++			vm_offset_t qphy = ml_io_map(QUSB2_PA, QUSB2_SIZE);
++			if (qphy != 0) {
++				printf("SWEET USB: QUSB2 PLL_STATUS 0x%08x PWR_CTRL1 0x%08x PORT_TUNE1 0x%08x TEST1 0x%08x\n",
++				    usb_rd(qphy, 0x1a0), usb_rd(qphy, 0x210), usb_rd(qphy, 0x240), usb_rd(qphy, 0x254));
++			}
++		}
++	}
+ 	if (enabled >= 2) {
+ 		sweet_usb_gadget_start(dwc);
++	} else {
++		printf("SWEET USB: report only (sweetusb=%d); sweetusb=2 starts the USB Ethernet device\n", enabled);
+ 	}
+ 	/*
+ 	 * flame's HS PHY at 0x088e2000 is a Synopsys femto PHY, not the Redmi's
+@@ -865,6 +927,9 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ 			    ud.rx_frames, ud.tx_frames, (unsigned long long)ud.events, rt[2], rt[3], tt[2], tt[3],
+ 			    ud.tx_busy, dwc_rd(DSTS));
+ 		}
++		if (ticks == 60000 && ud.events == 0) {
++			printf("SWEET USB: no controller event in 60 s: the host never reset the bus (no pull-up seen: VBUS override, PHY or cable)\n");
++		}
+ 		if (ticks <= 60000 && (ticks % 5000) == 0) {
+ 			printf("SWEET USB: t=%us DCFG %08x DCTL %08x DSTS %08x GUSB2PHYCFG %08x GUSB3PIPECTL %08x GCTL %08x GSTS %08x EVCNT %x\n",
+ 			    ticks / 1000, dwc_rd(DCFG), dwc_rd(DCTL), dwc_rd(DSTS), dwc_rd(0xc200),
+@@ -1144,6 +1209,13 @@ ud_smmu_setup(uint64_t dma_pa)
+ 	uint32_t cbbase = (1u << (((idr1 >> 28) & 7) + 1)) * pagesz;
+ 	uint64_t used[2] = {0, 0};
+ 	int free_smr = -1, cb = -1;
++	uint32_t sid = ud_smmu_sid;
++	uint32_t scr0 = usb_rd(as, 0x0);
++	unsigned nvalid = 0;
++	if (ud_davinci) {
++		printf("SWEET USB: SMMU sCR0 %08x (CLIENTPD %u, USFCFG %u) idr0 %08x idr1 %08x: %u SMR, %u banks\n",
++		    scr0, scr0 & 1u, (scr0 >> 10) & 1u, idr0, idr1, nsmr, ncb);
++	}
+ 	for (unsigned i = 0; i < nsmr; i++) {
+ 		uint32_t m = usb_rd(as, 0x800 + 4 * i), c = usb_rd(as, 0xc00 + 4 * i);
+ 		if (!(m >> 31)) {
+@@ -1152,14 +1224,39 @@ ud_smmu_setup(uint64_t dma_pa)
+ 			}
+ 			continue;
+ 		}
++		if (ud_davinci && nvalid++ < 24) {
++			printf("SWEET USB: SMMU smr%u id %x mask %x -> s2cr %x\n", i, m & 0x7fff, (m >> 16) & 0x7fff, c);
++		}
+ 		if (((c >> 16) & 3) == 0) {
+ 			used[(c & 0xff) / 64] |= 1ULL << ((c & 0xff) % 64);
+ 		}
+-		if (((0x140 ^ (m & 0x7fff)) & ~((m >> 16) & 0x7fff) & 0x7fff) == 0) {
+-			printf("SWEET USB: SMMU smr%u %x already matches 0x140 (s2cr %x)\n", i, m, c);
++		if (((sid ^ (m & 0x7fff)) & ~((m >> 16) & 0x7fff) & 0x7fff) == 0) {
++			printf("SWEET USB: SMMU smr%u %x already matches 0x%x (s2cr %x)\n", i, m, sid, c);
++			if (ud_davinci) {
++				/* sweet (same SoC) enumerated with ABL's SMMU state untouched. */
++				printf("SWEET USB: davinci: ABL's mapping for 0x%x kept, no SMMU write\n", sid);
++				return 0;
++			}
+ 			return -1;
+ 		}
+ 	}
++	if (ud_davinci) {
++		/*
++		 * davinciusbsmmu: 0 never write the SMMU (the ios-sweet path, proven on
++		 * SM7150); 1 give 0x540 a translation-off bank like ABL's own streams;
++		 * 2 (default) only when unmatched streams fault (sCR0.USFCFG=1 and
++		 * the SMMU is not bypassed by CLIENTPD).
++		 */
++		int dmode = 2;
++		PE_parse_boot_argn("davinciusbsmmu", &dmode, sizeof(dmode));
++		bool faults = !(scr0 & 1u) && ((scr0 >> 10) & 1u);
++		printf("SWEET USB: davinci: %u valid SMR, none for 0x%x; unmatched streams %s; davinciusbsmmu=%d\n",
++		    nvalid, sid, faults ? "FAULT" : "bypass", dmode);
++		if (dmode == 0 || (dmode == 2 && !faults)) {
++			printf("SWEET USB: davinci: no SMMU write\n");
++			return 0;
++		}
++	}
+ 	/* Lowest free bank, as Linux allocates: the top banks may be secure (sCR1.NSNUMCBO). */
+ 	for (int c = 0; c < (int)ncb; c++) {
+ 		if (!(used[c / 64] & (1ULL << (c % 64))) && !(usb_rd(as, cbbase + c * pagesz) & 1) &&
+@@ -1185,7 +1282,7 @@ ud_smmu_setup(uint64_t dma_pa)
+ 		*(volatile uint32_t *)(as + pagesz + 4 * cb) = 0x1f000;        /* CBAR as ABL's banks */
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+ 		*(volatile uint32_t *)(as + 0xc00 + 4 * free_smr) = (uint32_t)cb;
+-		*(volatile uint32_t *)(as + 0x800 + 4 * free_smr) = (1u << 31) | 0x140;
++		*(volatile uint32_t *)(as + 0x800 + 4 * free_smr) = (1u << 31) | sid;
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+ 		ud_smmu_cb = cbv;
+ 		printf("SWEET USB: SMMU smr%d %x s2cr %x -> cb%d cbar %x cba2r %x sctlr %x (translation off, as ABL)\n",
+@@ -1244,7 +1341,7 @@ ud_smmu_setup(uint64_t dma_pa)
+ 		delay(1);
+ 	}
+ 	*(volatile uint32_t *)(as + 0xc00 + 4 * free_smr) = (uint32_t)cb;      /* translate via cb */
+-	*(volatile uint32_t *)(as + 0x800 + 4 * free_smr) = (1u << 31) | 0x140;
++	*(volatile uint32_t *)(as + 0x800 + 4 * free_smr) = (1u << 31) | sid;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	/* Self-test: read back our descriptors and ask the SMMU to translate (ATS1PR). */
+ 	printf("SWEET USB: SMMU pt L1[%llu] %llx L2[%llu] %llx tcr %x tcr2 %x mair0 %x ttbr0 %x:%x\n",
+@@ -1307,6 +1404,11 @@ ud_hsphy_init(void)
+ {
+ 	int doinit = 1;
+ 	PE_parse_boot_argn("sweethsphy", &doinit, sizeof(doinit));
++	if (ud_davinci) {
++		/* QUSB2 PHY, not femto: the femto offsets below are QUSB2 PLL registers there. */
++		printf("SWEET USB: davinci: QUSB2 HS PHY left as ABL set it (femto init and dump skipped)\n");
++		return;
++	}
+ 	vm_offset_t p = ml_io_map(HSPHY_PA, 0x1000);
+ 	if (!p) {
+ 		return;
