@@ -1,0 +1,255 @@
+diff --git a/bsd/dev/sweet_a6xx.c b/bsd/dev/sweet_a6xx.c
+index 3dc426a..46b5fa5 100644
+--- a/bsd/dev/sweet_a6xx.c
++++ b/bsd/dev/sweet_a6xx.c
+@@ -20,7 +20,7 @@ uint64_t a6_fb_pa = 0x9d000000ull;
+ uint32_t a6_gpu_id = 640, a6_chip_id = 0x06040001u, a6_gmem_bytes = 0x100000u, a6_hbb = 15, a6_ubwc_version = 3,
+     a6_ubwc_swizzle = 6;
+ int a6_a618;
+-uint32_t a6_a618_zap = 1, a6_a618_secvid, a6_a618_speedbin;
++uint32_t a6_a618_zap = 1, a6_a618_secvid, a6_a618_speedbin, a6_a618_step, a6_a618_secure = 1;
+ 
+ #define rd32		a6_rd
+ #define wr32		a6_wr
+@@ -1171,6 +1171,7 @@ void a6_select_a618(void)
+ /* [1]-[6] (probe 1H): CX GDSC first, then the SMMU's GCC clocks, the GPU_CC SMMU vote, then the SMMU read. */
+ static int a618_power_cx(void)
+ {
++	a6_a618_step = 1;
+ 	uint32_t fuse = rd32(A618_FUSE);
+ 	a6_a618_speedbin = (fuse >> 21) & 0xff;
+ 	a6_log("A618 [0] chip %x gpu %llx gmu %llx gpucc %llx smmu %llx ; fuse %x -> bin %u (%s)\n", a6_chip_id,
+@@ -1216,6 +1217,7 @@ static int a618_power_cx(void)
+ 		       rd32(GPUCC + GPUCC_CX_GMU));
+ 		return -1;
+ 	}
++	a6_a618_step = 6;
+ 	uint32_t idr0 = rd32(SMMU + 0x20);
+ 	if (!idr0 || idr0 == 0xffffffffu) {
+ 		a6_log("A618 [6a] smmu idr0 %x: SMMU unreadable\n", idr0);
+@@ -1344,6 +1346,7 @@ static int a618_cmddb(const char *id, uint32_t *addr, uint64_t *aux, uint32_t *n
+ static int a618_gmu_boot(struct a6_gpu *g)
+ {
+ 	uint32_t cx = 0, mx = 0, gfx = 0;
++	a6_a618_step = 7;
+ 	int rc = a618_cmddb("cx.lvl", &cx, NULL, NULL) | a618_cmddb("mx.lvl", &mx, NULL, NULL) |
+ 	    a618_cmddb("gfx.lvl", &gfx, NULL, NULL);
+ 	/* the phone's cmd-db says gfx.lvl 0x30050 (probe 2D) where Linux hard-codes 0x30090/0x30080 */
+@@ -1380,6 +1383,7 @@ static int a618_gmu_boot(struct a6_gpu *g)
+ 		wr32(h + 32, 1);
+ 	}
+ 
++	a6_a618_step = 9;
+ 	/* [9] a6xx_gmu_rpmh_init, A618 case (a6xx_gmu.c:716-800), rail addresses from cmd-db */
+ 	static const uint32_t rscc[][2] = {
+ 		{ 0x0004, 1u << 24 }, { 0x000b, 1 }, { 0x000e, 0 }, { 0x000d, 0 }, { 0x0010, 0 }, { 0x000f, 0 },
+@@ -1421,6 +1425,7 @@ static int a618_gmu_boot(struct a6_gpu *g)
+ 		a6_log("A618 [10] rsc awake (st0 %x): no wake (Linux)\n", st0);
+ 	}
+ 
++	a6_a618_step = 11;
+ 	/* [11] legacy load: the raw image in the ITCM, <= 32 KB (a6xx_gmu.c:894-903) */
+ 	uint32_t len = 0;
+ 	const uint8_t *fw = a6_firmware("a618_gmu.bin", &len);
+@@ -1461,6 +1466,7 @@ static int a618_gmu_boot(struct a6_gpu *g)
+ 	wr32(GMU_REG(GMU_RPMH_CTRL), rd32(GMU_REG(GMU_RPMH_CTRL)) |
+ 	     1 | (1u << 4) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11));
+ 
++	a6_a618_step = 13;
+ 	/* [13] CM3 out of reset, init result (a6xx_gmu.c:304-343) */
+ 	uint32_t mask = ver <= 0x20010004 ? 0xffffffff : 0x1ff;
+ 	uint32_t want = ver <= 0x20010004 ? 0xbabeface : 0x100;
+@@ -1585,6 +1591,7 @@ static void a618_msg_zero(void)
+ static int a618_gmu_hfi(struct a6_gpu *g)
+ {
+ 	struct a618_arc gfx, mx, cx, gmxc;
++	a6_a618_step = 14;
+ 	if (a618_cmddb("gfx.lvl", NULL, &gfx.a, &gfx.n) || a618_cmddb("mx.lvl", NULL, &mx.a, &mx.n) ||
+ 	    a618_cmddb("cx.lvl", NULL, &cx.a, &cx.n) || !gfx.n || !mx.n || !cx.n) {
+ 		a6_log("A618 [14] cmd-db level tables unreadable: stop\n");
+@@ -1605,6 +1612,7 @@ static int a618_gmu_hfi(struct a6_gpu *g)
+ 		return -1;
+ 
+ 	uint32_t info;
++	a6_a618_step = 16;
+ 	/* [16] gfx_rail_on: highest vote, OOB BOOT_SLUMBER set 22 ack 30 (a6xx_gmu.c:542-557) */
+ 	wr32(GMU_REG(GMU_BOOT_SLUMBER), 0);
+ 	wr32(GMU_REG(GMU_GX_VOTE_IDX), gxv[ngpu - 1] & 0xff);
+@@ -1615,6 +1623,7 @@ static int a618_gmu_hfi(struct a6_gpu *g)
+ 	if (rc)
+ 		return -1;
+ 
++	a6_a618_step = 17;
+ 	/* [17] sptprac_enable (a6xx_gmu.c:495-517); Linux goes on after a timeout, so do we */
+ 	wr32(GMU_REG(GMU_SPTPRAC_CTRL), 0x778000);
+ 	uint32_t sp = 0;
+@@ -1628,6 +1637,7 @@ static int a618_gmu_hfi(struct a6_gpu *g)
+ 	}
+ 	a6_log("A618 [17] sptprac %x %s\n", sp, rc ? "TIMEOUT (Linux goes on)" : "on");
+ 
++	a6_a618_step = 18;
+ 	/* [18] HFI_CTRL_INIT (a6xx_gmu.c:346-359) */
+ 	wr32(GMU_REG(GMU_HFI_CTRL_INIT), 1);
+ 	rc = wait_bit(GMU_REG(GMU_HFI_CTRL), 1, 1, 100);
+@@ -1635,6 +1645,7 @@ static int a618_gmu_hfi(struct a6_gpu *g)
+ 	if (rc)
+ 		return -1;
+ 
++	a6_a618_step = 19;
+ 	/* [19] a6xx_hfi_start_v1 (a6xx_hfi.c:1025-1058) */
+ 	a618_msg_zero();
+ 	a618_msg[2] = A618_VA_DEBUG;		/* dbg_buffer_addr, size (a6xx_hfi.h:89-95) */
+@@ -1689,6 +1700,7 @@ static int a618_gmu_hfi(struct a6_gpu *g)
+ 	a6_log("A618 [20] dcvs %u MHz: %s, return %u\n", a618_khz[lvl] / 1000, rc ? "TIMEOUT (Linux goes on)" : "ack",
+ 	       rd32(GMU_REG(GMU_DCVS_RETURN)));
+ 
++	a6_a618_step = 21;
+ 	/* [21] OOB GPU_SET set 16 ack 24 (a6xx_gmu.c:369-378): the GMU turns GX on and keeps it on */
+ 	uint32_t gx0 = rd32(GPUCC + GPUCC_GX_GDSCR);
+ 	rc = a618_oob(16, 24, 1000, &info);
+@@ -1813,6 +1825,7 @@ static int a618_zap_load(struct a6_gpu *g)
+ 
+ static int a618_cp_init(struct a6_gpu *g, bool resume)
+ {
++	a6_a618_step = 24;
+ 	/* [24] hw_init as the probe ran it (a6xx_gpu.c:1195-1361 on the A618 branches), minus clock gating, CP
+ 	 * protection and interrupts, like the author's */
+ 	wr32(GREG(0x3c45), 0);			/* GBIF_HALT (the A618 has a GBIF) */
+@@ -1849,6 +1862,7 @@ static int a618_cp_init(struct a6_gpu *g, bool resume)
+ 		wr32(GREG(init[i][0]), init[i][1]);
+ 	a6_log("A618 [24] hw_init: gbif ack %x status %x\n", rd32(GREG(0x3c46)), rd32(GREG(RBBM_STATUS)));
+ 
++	a6_a618_step = 25;
+ 	/* [25] SQE: a630_sqe.fw minus its first dword, version & 0xfff >= 0x190 (a6xx_gpu.c:1020-1031) */
+ 	uint32_t len = 0, sver = 0;
+ 	const uint8_t *sqe = a6_firmware("a630_sqe.fw", &len);
+@@ -1872,8 +1886,10 @@ static int a618_cp_init(struct a6_gpu *g, bool resume)
+ 
+ 	/* [26] CP_ME_INIT (a6xx_gpu.c:901-928), [27] NOP + MEM_WRITE 0xcafef00d read back by the CPU */
+ 	uint32_t me_init[] = { a6_pkt7(A6_CP_ME_INIT, 8), 0x2f, 3, 0x20000000, 0, 0, 0, 0, 0 };
++	a6_a618_step = 26;
+ 	if (a6_ring(g, me_init, 9, "A618 [26] me_init", 1000))
+ 		return -1;
++	a6_a618_step = 27;
+ 	uint64_t tva = a6_pool_va(A6_OFF_SCRATCH + 0x100), tpa = a6_pool_pa(g, A6_OFF_SCRATCH + 0x100);
+ 	uint32_t v = 0x11111111;
+ 	a6_write(tpa, &v, 4);
+@@ -1893,6 +1909,7 @@ static int a618_cp_init(struct a6_gpu *g, bool resume)
+ 	 * ran [26]-[27] that way on the phone) unless davincisecvid=1: RBBM_SECVID_TRUST_CNTL = 0, Linux's
+ 	 * "Zap shader not enabled" path (a6xx_gpu.c:1492-1517), which TZ may punish with a permission fault. */
+ 	bool zap = false;
++	a6_a618_step = 28;
+ 	if (resume)
+ 		zap = a618_zap_loaded && !zap_resume();
+ 	else if (a6_a618_zap)
+@@ -1906,11 +1923,16 @@ static int a618_cp_init(struct a6_gpu *g, bool resume)
+ 		wr[5] = 0x5ec0ff00;
+ 		rc = a6_ring(g, wr, 6, NULL, 1000);
+ 		a6_read(tpa, &v, 4);
++		a6_a618_step = 29;
+ 		a6_log("A618 [29] word %x (want 5ec0ff00) %s\n", v, v == 0x5ec0ff00 ? "OUT OF SECURE MODE" : "MISSING");
+-		return rc || v != 0x5ec0ff00 ? -1 : 0;
++		if (rc || v != 0x5ec0ff00)
++			return -1;
++		a6_a618_secure = 0;
++		return 0;
+ 	}
+ 	if (a6_a618_secvid) {
+ 		wr32(GREG(RBBM_SECVID_TRUST_CNTL), 0);
++		a6_a618_secure = 2;
+ 		a6_log("A618 [29] no zap: RBBM_SECVID_TRUST_CNTL = 0 (davincisecvid=1)\n");
+ 	} else {
+ 		a6_log("A618 [29] no zap (davincizap=%u): CP stays in secure mode\n", a6_a618_zap);
+@@ -1922,6 +1944,7 @@ static int a618_power_up(struct a6_gpu *g)
+ {
+ 	if (a618_power_cx() || a618_gmu_boot(g) || a618_gmu_hfi(g))
+ 		return -1;
++	a6_a618_step = 23;
+ 	if (a618_smmu_clk() || a618_smmu_pick(GPU_SID, &g->gpu_smr, &g->gpu_cb, g->gmu_cb))
+ 		return -1;
+ 	map_gpu_low(g);				/* pool at 0x10000000, panel (0x9c000000) at 0x20000000, 2 MB blocks */
+diff --git a/bsd/dev/sweet_a6xx.h b/bsd/dev/sweet_a6xx.h
+index ef28c57..44d0e48 100644
+--- a/bsd/dev/sweet_a6xx.h
++++ b/bsd/dev/sweet_a6xx.h
+@@ -192,6 +192,8 @@ extern int a6_a618;
+ extern uint32_t a6_a618_zap;		/* 1 (default): zap shader if TZ supports PAS 13; 0: never */
+ extern uint32_t a6_a618_secvid;		/* 1: without zap, RBBM_SECVID_TRUST_CNTL = 0 (Linux's -ENODEV path) */
+ extern uint32_t a6_a618_speedbin;	/* fuse bin read by a6_power_up (128 on the Mi 9T: 610 MHz max) */
++extern uint32_t a6_a618_step;		/* last bring-up step started ([1] .. [29], the probe's numbers) (0157) */
++extern uint32_t a6_a618_secure;		/* 0 CP left secure mode (zap), 1 still secure, 2 SECVID_TRUST_CNTL cleared */
+ void a6_select_a618(void);
+ 
+ #endif
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 87c4776..f42051e 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -70,6 +70,8 @@ static volatile bool gpu_ready;
+ static bool gpu_enabled_arg;
+ static bool gpu_a618_use;		/* davincigpuuse=1: the A618 is handed over once up (0155) */
+ static uint32_t sweet_panel_h = 2400;	/* panel rows the present fits into (PANEL_H): davinci 2340 (0156) */
++static char gpu_summary[96];		/* davincigpu=1: bring-up result for SweetFramebuffer's 5 s line (0157) */
++const char *sweet_gpu_summary(void);
+ static bool gpu_ddr_arg = true;
+ static LCK_GRP_DECLARE(sweet_gpu_grp, "sweet_gpu");
+ static LCK_MTX_DECLARE(sweet_gpu_lock, &sweet_gpu_grp);
+@@ -300,6 +302,14 @@ gpu_thread(void *arg __unused, wait_result_t wr __unused)
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 	if (a6_a618) {
++		if (rc) {
++			snprintf(gpu_summary, sizeof(gpu_summary), "A618 FAILED at [%u] (%llu ms)", a6_a618_step,
++			    ns / 1000000);
++		} else {
++			snprintf(gpu_summary, sizeof(gpu_summary), "A618 OK %llu ms, %s, %s", ns / 1000000,
++			    a6_a618_secure == 0 ? "zap ok" : a6_a618_secure == 2 ? "no zap, secvid 0" : "no zap, secure",
++			    use ? "GPU used" : "GPU unused (davincigpuuse=0)");
++		}
+ 		a6_log("A618 bring-up %s in %llu ms (pool 0x%llx)%s\n", rc ? "FAILED" : "done", ns / 1000000, gpu.pool_pa,
+ 		    rc ? "" : use ? ": GPU ready, used (davincigpuuse=1)" :
+ 		    ": GPU NOT used, display and Metal stay on the CPU (davincigpuuse=0)");
+@@ -392,6 +402,16 @@ sweet_gpu_ready(void)
+ 	return gpu_ready;
+ }
+ 
++/* "" unless davincigpu=1; then the A618 bring-up state (SweetFramebuffer prints it every 5 s). */
++const char *
++sweet_gpu_summary(void)
++{
++	if (!a6_a618) {
++		return "";
++	}
++	return gpu_summary[0] ? gpu_summary : "A618 bring-up running or not started";
++}
++
+ /* ---- hangs and resets (all with sweet_gpu_lock held) ---- */
+ 
+ /*
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 615e43d..30bcc22 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -49,6 +49,7 @@ int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint
+ 	uint32_t fb_pitch, uint32_t corner_radius, uint32_t *out_dx, uint32_t *out_dy,
+ 	uint32_t *out_dw, uint32_t *out_dh);
+ void sweet_gpu_panel_stride(uint32_t stride);
++const char *sweet_gpu_summary(void);	/* "" except davincigpu=1 (0157): "A618 OK ..." / "A618 FAILED at [N] ..." */
+ extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
+ extern volatile uint32_t sweet_backlight_alpha;
+ }
+@@ -318,7 +319,13 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		fb->fLast5sAvgUs = avg_us;
+ 		fb->fLast5sFpsX10 = (uint32_t)(swaps * 2ULL);
+ 		IOLockUnlock(fb->fLock);
+-		if (swaps || presents) {
++		/* davincigpu=1 (0157): every 5 s, even idle, the present path and the A618 bring-up result, so the
++		 * last lines of the console say it without reading the boot log */
++		const char *gs = sweet_gpu_summary();
++		if (gs != NULL && gs[0] != 0) {
++			IOLog("SWEET FB: 5s: %llu swaps (%llu.%llu fps), %llu panel copies by the %s, avg copy %llu us ; %s\n",
++			    swaps, swaps / 5, (swaps * 2) % 10, presents, fb->fGPU ? "GPU" : "CPU", avg_us, gs);
++		} else if (swaps || presents) {
+ 			IOLog("SWEET FB: 5s: %llu swaps (%llu.%llu fps), %llu panel copies, avg copy %llu us\n",
+ 			    swaps, swaps / 5, (swaps * 2) % 10, presents, avg_us);
+ 		}
