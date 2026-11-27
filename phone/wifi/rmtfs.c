@@ -23,6 +23,7 @@
 #include "qmi.h"
 #include "rmtfs.h"
 #include "scm.h"
+#include "board.h"
 
 #define RMTFS_DIR	"/var/local/fw/rmtfs"
 #define BUF_EFS_SIZE	0x200000u
@@ -347,10 +348,27 @@ int rmtfs_prepare(void)
 		printf("rmtfs: buffer %llx (v%u, %x bytes) from this boot's first run\n",
 		       (unsigned long long)buf_pa, fver, BUF_TOTAL_SIZE);
 	} else {
+#ifdef WLAND_BOARD_DAVINCI
+		/* below 4 GiB, as Android's msm_sharedmem rmtfs buffer (board.h); WLAND_RMTFS_XNU=1: XNU memory */
+		uint64_t a = getenv("WLAND_RMTFS_XNU") ? pm_alloc(BUF_TOTAL_SIZE + 0x2000, 0x1000) : BOARD_RMTFS_PA;
+		if (!a)
+			return -1;
+		if (a == BOARD_RMTFS_PA) {
+			static const uint8_t z[0x10000];
+			for (uint32_t o = 0; o < BUF_TOTAL_SIZE + 0x2000; o += sizeof(z)) {
+				uint32_t n = BUF_TOTAL_SIZE + 0x2000 - o;
+				pm_wr(a + o, z, n < sizeof(z) ? n : sizeof(z));
+			}
+		}
+		printf("rmtfs: buffer %llx (%s)\n", (unsigned long long)(a + 0x1000),
+		       a == BOARD_RMTFS_PA ? "low RAM" : "XNU memory");
+		buf_pa = a + 0x1000;
+#else
 		uint64_t a = pm_alloc(BUF_TOTAL_SIZE + 0x2000, 0x1000);
 		if (!a)
 			return -1;
 		buf_pa = a + 0x1000;
+#endif
 		static const uint32_t src[] = { VMID_HLOS }, dst[] = { VMID_HLOS, VMID_MSS_MSA };
 		if (hyp_assign(buf_pa, BUF_TOTAL_SIZE, src, 1, dst, 2))
 			return -1;

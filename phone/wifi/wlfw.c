@@ -31,8 +31,17 @@
 #define FW_INIT_DONE_IND 0x38
 
 #define CLIENT_ID	0x4b4e454c	/* ath10k's */
+#ifdef WLAND_BOARD_DAVINCI
+/*
+ * davinci-miui.dts: icnss qcom,wlan-msa-fixed-region = wlan_msa_region@97d00000 (0x180000 reserved) and
+ * qcom,wlan-msa-memory = 0x100000: icnss sends the region's start with the msa-memory size.
+ */
+#define MSA_PA		0x97d00000ull
+#define MSA_SIZE	0x100000u
+#else
 #define MSA_PA		0x9b000000ull	/* RMX1931 pil_wlan_fw_region */
 #define MSA_SIZE	0x180000u	/* RMX1931 qcom,wlan-msa-memory (1.5 MiB) */
+#endif
 #define BDF_PATH	"/var/local/fw/modem/bdwlan-rmx1931.bin"
 #define BDF_PATH2	"/var/local/fw/modem/bdwlan.bin"
 #define BDF_PATH3	"/var/local/fw/modem/bdwlan-flame.bin"
@@ -312,6 +321,22 @@ int wlfw_start(void)
 		/* ath10k waits for the MSA ready indication before the board data */
 		for (int t = 0; t < 5000 && !msa_ready; t++)
 			link_poll(1);
+#ifdef WLAND_BOARD_DAVINCI
+		/*
+		 * icnss (ICNSS_BDF_BIN) naming from the board id the firmware read from its OTP: 0xff -> bdwlan.bin,
+		 * >= 0x100 -> bdwlan.%03x, else bdwlan.b%02x; then bdwlan.bin. Never another phone's BDF.
+		 */
+		char bdf_id_path[128] = "";
+		if (wlfw.board_id != 0xff) {
+			if (wlfw.board_id >= 0x100)
+				snprintf(bdf_id_path, sizeof(bdf_id_path), "/var/local/fw/modem/bdwlan.%03x", wlfw.board_id);
+			else
+				snprintf(bdf_id_path, sizeof(bdf_id_path), "/var/local/fw/modem/bdwlan.b%02x", wlfw.board_id);
+		}
+		printf("wlfw: board id %#x -> %s (icnss naming), fallback %s\n", wlfw.board_id,
+		       bdf_id_path[0] ? bdf_id_path : BDF_PATH2, BDF_PATH2);
+		const char *cands[] = { bdf_id_path[0] ? bdf_id_path : NULL, BDF_PATH2 };
+#else
 		/* Try factory persist BDF first, then board_id-matched BDF, then generic bdwlan.bin */
 		char bdf_id_path[128] = "";
 		if (wlfw.board_id != 0xff && wlfw.board_id != 0) {
@@ -321,6 +346,7 @@ int wlfw_start(void)
 				snprintf(bdf_id_path, sizeof(bdf_id_path), "/var/local/fw/modem/bdwlan.b%02x", wlfw.board_id);
 		}
 		const char *cands[] = { BDF_PATH, bdf_id_path[0] ? bdf_id_path : NULL, BDF_PATH2, BDF_PATH3 };
+#endif
 		int ok = 0;
 		for (unsigned i = 0; i < sizeof(cands) / sizeof(cands[0]) && !ok; i++) {
 			if (!cands[i])

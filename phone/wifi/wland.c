@@ -42,6 +42,7 @@
 #include "ipnet.h"
 #include "bridge.h"
 #include "qrtr_mux.h"
+#include "board.h"
 
 /* cmd-db aux levels (as in the GPU's arc votes) */
 /* Every cmd-db entry: name, RPMh slave (3 ARC, 4 VRM, 5 BCM), address. */
@@ -132,9 +133,20 @@ static int qmp_send(const char *msg);
 
 static int wlan_power(void)
 {
+#ifdef WLAND_BOARD_DAVINCI
+	/*
+	 * davinci-miui.dts qcom,icnss@18800000: vdd-cx-mx = pm6150 L9 (ldoa9, 624..760 mV, qcom,vdd-cx-mx-config
+	 * 640000 uV), vdd-1.8-xo = pm6150l L1 (ldoc1), vdd-1.3-rfa = pm6150l L2 (ldoc2), vdd-3.3-ch0 = pm6150l L10
+	 * (ldoc10, 3200..3312 mV); voltages = icnss defaults (1800 / 1304 / 3312 mV) inside those ranges.
+	 */
+	static const struct { const char *res; uint32_t mv; } ldo[] = {
+		{ "ldoa9", 640 }, { "ldoc1", 1800 }, { "ldoc2", 1304 }, { "ldoc10", 3312 },
+	};
+#else
 	static const struct { const char *res; uint32_t mv; } ldo[] = {
 		{ "ldoa1", 752 }, { "ldoa7", 1800 }, { "ldoc2", 1304 }, { "ldoc11", 3104 },
 	};
+#endif
 	for (unsigned i = 0; i < sizeof(ldo) / sizeof(ldo[0]); i++) {
 		uint32_t off[3] = { 0, 8, 4 }, val[3] = { ldo[i].mv, 7, 1 };
 		int rc = pm_rpmh(ldo[i].res, 3, off, val);
@@ -142,12 +154,24 @@ static int wlan_power(void)
 		if (rc)
 			return -1;
 	}
+#ifdef WLAND_BOARD_DAVINCI
+	/*
+	 * davinci: neither icnss nor the bt_wcn3990 node names an RPMh RF clock (the stock ROM never votes one for
+	 * the WCN3990). WLAND_RFCLK=rfclka2 (or another cmd-db name) votes it anyway, for a test; not fatal.
+	 */
+	const char *rfclk = getenv("WLAND_RFCLK");
+	if (rfclk && *rfclk) {
+		uint32_t off[1] = { 4 }, val[1] = { 1 };
+		printf("wlan power: %s on -> %d\n", rfclk, pm_rpmh(rfclk, 1, off, val));
+	}
+#else
 	/* the WCN399x reference clock (mainline: clocks = <&rpmhcc RPMH_RF_CLK2>, "cxo_ref_clk_pin"): VRM enable */
 	uint32_t off[1] = { 4 }, val[1] = { 1 };
 	int rc = pm_rpmh("rfclka2", 1, off, val);
 	printf("wlan power: rfclka2 on -> %d\n", rc);
 	if (rc)
 		return -1;
+#endif
 	/* mainline sm8150 wifi: clocks "cxo_ref_clk_pin", "qdss" = <&aoss_qmp>: the QDSS clock is an AOSS message */
 	return qmp_send("{class: clock, res: qdss, val: 1}") ? -1 : 0;
 }
@@ -381,11 +405,38 @@ static int qmp_send(const char *msg)
 	return rc;
 }
 
+/* ---- board guard (board.h): never drive one board's rails, carve-outs and SMMU with the other one's values ---- */
+
+static int board_check(void)
+{
+	uint64_t pa;
+	uint32_t sz;
+	if (getenv("WLAND_ANY_SOC"))
+		return 0;
+	if (smem_get(SMEM_HOST_GLOBAL, 137, &pa, &sz) || sz < 8) {
+		printf("board: %s build, socinfo (SMEM 137) not found: going on\n", BOARD_NAME);
+		return 0;
+	}
+	uint32_t id = rd32(pa + 4);
+	if (!BOARD_SOCID_OK(id)) {
+		printf("board: %s build on SoC id %u: REFUSED (wrong wland for this phone; WLAND_ANY_SOC=1 overrides)\n",
+		       BOARD_NAME, id);
+		return -1;
+	}
+	printf("board: %s build, SoC id %u\n", BOARD_NAME, id);
+	return 0;
+}
+
 /* ---- modem boot: TrustZone PAS (Linux qcom_q6v5_pas + qcom_mdt_loader) ---- */
 
 #define PAS_MODEM	4
+#ifdef WLAND_BOARD_DAVINCI
+#define MPSS_PA		0x8b000000ull	/* davinci modem_region@8b000000 (davinci-miui.dts reserved-memory) */
+#define MPSS_SIZE	0x08400000ull	/* 0x8b000000..0x93400000 (132 MiB); modem.mdt V12.1.4.0 loads 0x8b000000..0x92e00000 */
+#else
 #define MPSS_PA		0x8dc00000ull	/* RMX1931 modem_region */
 #define MPSS_SIZE	0x0a000000ull	/* 0x8dc00000..0x97c00000 (160 MiB) */
+#endif
 #define FW_DIR		"/var/local/fw/modem"
 #define SCM_PIL(cmd)	(0x42000000ull | (2u << 8) | (cmd))
 
@@ -464,7 +515,7 @@ static int boot_modem(void)
 		return -1;
 	}
 	size_t ehsz = phoff + 32ull * phnum, meta_len = ehsz + ph[hash].filesz;
-	uint8_t *meta = malloc(meta_len);
+	uint8_t *meta = calloc(1, meta_len + 4);	/* + 4: low-RAM (device) writes go by 32-bit words */
 	memcpy(meta, mdt, ehsz);
 	if (ph[hash].offset + ph[hash].filesz <= mlen) {
 		memcpy(meta + ehsz, mdt + ph[hash].offset, ph[hash].filesz);
@@ -480,10 +531,22 @@ static int boot_modem(void)
 		memcpy(meta + ehsz, h, ph[hash].filesz);
 		free(h);
 	}
+#ifdef WLAND_BOARD_DAVINCI
+	/* below 4 GiB as Android's scm DMA buffer (board.h); WLAND_META_XNU=1: XNU memory (above 4 GiB) */
+	uint64_t meta_pa = 0;
+	if (getenv("WLAND_META_XNU"))
+		meta_pa = pm_alloc(meta_len, 0x1000);
+	else if (meta_len <= BOARD_META_MAX)
+		meta_pa = BOARD_META_PA;
+	if (!meta_pa)
+		return -1;
+	pm_wr(meta_pa, meta, (meta_len + 3) & ~(size_t)3);
+#else
 	uint64_t meta_pa = pm_alloc(meta_len, 0x1000);
 	if (!meta_pa)
 		return -1;
 	pm_wr(meta_pa, meta, meta_len);
+#endif
 	uint64_t r1 = 0;
 	int64_t rc = scm(1, 2 | (2u << 6), PAS_MODEM, meta_pa, 0, &r1);
 	printf("boot: init image (%zu bytes metadata at %llx) -> %lld/%llx\n", meta_len, (unsigned long long)meta_pa,
@@ -781,6 +844,8 @@ static int net(unsigned secs)
 /* everything `up` does, from a fresh boot */
 static int up(unsigned secs)
 {
+	if (board_check())
+		return 1;
 	if (smmu_wlan_identity())
 		printf("up: no WLAN SMMU stream: the radio will not start\n");
 	if (wlan_power() || smp2p_create())
@@ -859,6 +924,12 @@ int main(int argc, char **argv)
 	if (smem_init())
 		return 1;
 	const char *c = argv[1];
+	/* every command that writes the hardware checks the board first (up and auto: in up(), into the log) */
+	static const char *const writes[] = { "qmp", "smp2p-init", "shutdown", "net", "smmu", "wlan-power", "boot", "bcm",
+					      "vote" };
+	for (unsigned i = 0; i < sizeof(writes) / sizeof(writes[0]); i++)
+		if (!strcmp(c, writes[i]) && board_check())
+			return 3;
 	if (!strcmp(c, "smem")) {
 		smem_dump();
 	} else if (!strcmp(c, "smp2p")) {
