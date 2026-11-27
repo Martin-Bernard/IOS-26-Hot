@@ -1,0 +1,1178 @@
+diff --git a/bsd/dev/sweet_a6xx.c b/bsd/dev/sweet_a6xx.c
+index 64c9240..92f2b1c 100644
+--- a/bsd/dev/sweet_a6xx.c
++++ b/bsd/dev/sweet_a6xx.c
+@@ -14,6 +14,14 @@
+ #endif
+ #include "sweet_a6xx.h"
+ 
++/* Board values (sweet_a6xx.h): the author's Adreno 640 by default, the Adreno 618 after a6_select_a618 (0155). */
++uint64_t a6_gpu_base = 0x02c00000ull, a6_gpucc_base = 0x02c90000ull, a6_smmu_base = 0x02ca0000ull;
++uint64_t a6_fb_pa = 0x9d000000ull;
++uint32_t a6_gpu_id = 640, a6_chip_id = 0x06040001u, a6_gmem_bytes = 0x100000u, a6_hbb = 15, a6_ubwc_version = 3,
++    a6_ubwc_swizzle = 6;
++int a6_a618;
++uint32_t a6_a618_zap = 1, a6_a618_secvid, a6_a618_speedbin;
++
+ #define rd32		a6_rd
+ #define wr32		a6_wr
+ 
+@@ -57,6 +65,15 @@ static void zero_pa(uint64_t pa, uint64_t size)
+ #define GPUCC_CXO	0x109c
+ #define GPUCC_CX_GMU	0x1098
+ 
++/* Adreno 618 / SM7150 only (0155): see the "Adreno 618" section before a6_power_up */
++#define A618_CX_HWCTRL		0x1540		/* gpu_cx_gdsc hw_ctrl (gpucc-sc7180.c:159-166) */
++#define A618_SMMU_VOTE		0x5000		/* GPU_CC hlos1_vote_gpu_smmu (gpucc-qcs615.c:369-380) */
++#define A618_CX_SNOC_DVM	0x108c		/* gpu_cc_cx_snoc_dvm (mi_gpucc-sdmmagpie.c:440-451) */
++#define A618_GMU_SPTPRAC_STATUS	0x1f8d0		/* GMU_SPTPRAC_PWR_CLK_STATUS (a6xx_gmu.xml:98-106) */
++static int a618_smmu_clk(void);
++static int a618_power_up(struct a6_gpu *g);
++static int a618_cp_init(struct a6_gpu *g, bool resume);
++
+ #define GMU_ITCM	0x1b400
+ #define GMU_DTCM	0x1c400
+ #define GMU_FW_VERSION	0x1d3f8
+@@ -112,7 +129,7 @@ static void zero_pa(uint64_t pa, uint64_t size)
+ #define VA_LOG		A6_GMU_LOG_VA
+ #define VA_HFI		0x60005000u
+ 
+-#define RSCC		(0x02c6a000ull + 0x23000)
++#define RSCC		(A6_GPU_BASE + 0x6a000 + 0x23000)	/* 0x02c8d000 (A640), 0x0508d000 (A618) */
+ #define RSCC_REG(o)	(RSCC + 4ull * (o))
+ #define PDC		0x0b290000ull
+ #define PDC_REG(o)	(PDC + 4ull * (o))
+@@ -162,11 +179,17 @@ static bool clk_on(uint64_t cbcr)
+ 
+ bool a6_cx_up(void)
+ {
++	if (a6_a618)	/* GDSC or its hw control on; gpu_cc_ahb is BRANCH_HALT_DELAY: enable bit (probe 1H [5d]) */
++		return (is_on(GPUCC + GPUCC_CX_GDSCR) || is_on(GPUCC + A618_CX_HWCTRL)) &&
++		    (rd32(GPUCC + GPUCC_AHB) & 1) && clk_on(GPUCC + GPUCC_CX_GMU);
+ 	return is_on(GPUCC + GPUCC_CX_GDSCR) && clk_on(GPUCC + GPUCC_AHB) && clk_on(GPUCC + GPUCC_CX_GMU);
+ }
+ 
+ bool a6_gx_up(void)
+ {
++	if (a6_a618)	/* a6xx_gmu_gx_is_on (a6xx_gmu.c:95-119): GX GDSC on, SPTPRAC GX_HM bits 6-7 clear */
++		return a6_cx_up() && is_on(GPUCC + GPUCC_GX_GDSCR) &&
++		    !(rd32(GMU_REG(A618_GMU_SPTPRAC_STATUS)) & 0xc0);
+ 	return a6_cx_up() && is_on(GPUCC + GPUCC_GX_GDSCR);
+ }
+ 
+@@ -281,6 +304,8 @@ static int smmu_pick(int32_t *smr_out, int32_t *cb_out, int cb_min)
+ 
+ void a6_tlb_flush(const struct a6_gpu *g)
+ {
++	if (a6_a618 && a618_smmu_clk())
++		return;
+ 	uint64_t c = SMMU_CB(g->gpu_cb);
+ 	wr32(c + CB_TLBIALL, 0);
+ 	wr32(c + CB_TLBSYNC, 0);
+@@ -289,7 +314,7 @@ void a6_tlb_flush(const struct a6_gpu *g)
+ 
+ uint32_t a6_fault_status(const struct a6_gpu *g, uint64_t *far, uint32_t *fsynr0)
+ {
+-	if (g->gpu_cb < 0)
++	if (g->gpu_cb < 0 || (a6_a618 && a618_smmu_clk()))
+ 		return 0;
+ 	uint64_t c = SMMU_CB(g->gpu_cb);
+ 	if (far)
+@@ -964,8 +989,11 @@ void a6_unmap_high(struct a6_gpu *g)
+ 	a6_write(a6_pool_pa(g, A6_OFF_GT_L1) + 8, zeros, sizeof(zeros));
+ 	g->pt_next = 0;
+ 	/* Banks set up before 39-bit iovas were needed had T0SZ 32 and SEP 0. */
++	if (a6_a618 && a618_smmu_clk())
++		return;
+ 	uint64_t c = SMMU_CB(g->gpu_cb);
+-	wr32(c + CB_TCR, 25 | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23));
++	/* A618: table walks non-cacheable, as the bank the probe proved on the phone (TCR IRGN/ORGN/SH 0) */
++	wr32(c + CB_TCR, a6_a618 ? 25u | (1u << 23) : 25 | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23));
+ 	wr32(c + CB_TCR2, TCR2_VAL);
+ 	a6_tlb_flush(g);
+ }
+@@ -1011,6 +1039,8 @@ int a6_recover(struct a6_gpu *g)
+ 
+ static int gpu_cp_init(struct a6_gpu *g, bool resume)
+ {
++	if (a6_a618)
++		return a618_cp_init(g, resume);
+ 	/* a6xx hw_init for the A640 (a6xx_gpu.c), minus clock gating, CP protection and interrupts */
+ 	wr32(GREG(0x3c45), 0);			/* GBIF_HALT */
+ 	(void)rd32(GREG(0x3c45));
+@@ -1063,8 +1093,848 @@ static int gpu_cp_init(struct a6_gpu *g, bool resume)
+ 	return a6_ring(g, secure, 2, "secure mode off", 1000);
+ }
+ 
++/* ==== Adreno 618 (Xiaomi Mi 9T davinci, SM7150): boot-arg davincigpu=1, patch 0155 ====
++ *
++ * Each step is the sequence the davinci probe shim ran on the phone on 27/11/2026 (Mi 9T work tree:
++ * gpu/palier1/shim/gpu-main-1h.c, gpu-etape2-h.c ; gpu/palier3/shim/gpu-etape3.c, gpu-etape4-h.c ;
++ * gpu/palier4/shim/gpu-etape4-i.c), i.e. Linux's legacy (A630-family) GMU path: a6xx_gmu.c,
++ * a6xx_hfi.c, a6xx_gpu.c. Seen on the screen: CX on, SMMU-v2 read (5 SMR, 5 banks at +0x8000),
++ * cmd-db gfx.lvl 0x30050, GMU init BABEFACE, HFI v1 acked, GX on by OOB GPU_SET, SQE + ME_INIT idle,
++ * CP_MEM_WRITE 0xcafef00d, zap through TZ PAS 13, secure mode left (5EC0FF00).
++ * The log lines carry the probe's step numbers ([1] .. [29]) to compare with its photos.
++ */
++#define A618_GCC_CFG_AHB	0x71004		/* gcc-sm7150.c:2969-2977 (critical, already on) */
++#define A618_GCC_DDRSS_AXI	0x4452c		/* gcc-sm7150.c:1192-1197 (0x71154 is SM8150's) */
++#define A618_GCC_MEMNOC		0x7100c		/* gcc-sm7150.c:1351-1356: only runs once CX is on */
++#define A618_GCC_SNOC_DVM	0x71018		/* gcc-sm7150.c:1364-1369: idem */
++#define A618_FUSE		0x007841a0ull	/* QFPROM speed bin, bits 21-28 (davinci-miui.dts:17736, 17770) */
++#define A618_CMD_DB_PTR		0x0c3f000cull	/* davinci-miui.dts:3642-3644 */
++#define A618_GMU_CHIPID		0x06018000u	/* GMU_HFI_SFR_ADDR: a6xx_gmu.c:1022-1024 on 0x06010800 */
++#define A618_GMEM_DEBUG(g)	a6_pool_pa(g, 0x99000)	/* 16 KB, before the zap metadata at 0xa0000 */
++#define A618_VA_DEBUG		0x60009000u
++#define A618_ZAP_REGION		0x97f15000ull	/* gpu_region@97f15000 (davinci-miui.dts:18503-18508), PAS 13 */
++#define A618_ZAP_MAX		0x2000u
++/* GMU registers (Mesa a6xx_gmu.xml) the A640 path does not use */
++#define GMU_SPTPRAC_CTRL	0x1a881		/* GX_SPTPRAC_POWER_CONTROL :44 */
++#define GMU_BOOT_SLUMBER	0x1cbf8		/* :48 */
++#define GMU_GX_VOTE_IDX		0x1cbf9		/* :49 */
++#define GMU_MX_VOTE_IDX		0x1cbfa		/* :50 */
++#define GMU_DCVS_ACK_OPT	0x1cbfc		/* :51 */
++#define GMU_DCVS_PERF		0x1cbfd		/* :52 */
++#define GMU_DCVS_BW		0x1cbfe		/* :53 */
++#define GMU_DCVS_RETURN		0x1cbff		/* :54 */
++#define GMU_HFI_CTRL_INIT	0x1f986		/* :160 */
++#define GMU_AHB_FENCE_CTRL	0x23b10		/* :230 */
++#define RBBM_SECVID_TRUST_CNTL	0xf400		/* a6xx.xml:784 */
++
++static uint32_t a618_nsmr, a618_ncb;
++static bool a618_zap_loaded;
++
++/*
++ * The SMMU's clocks and vote, re-asserted before every series of SMMU accesses: on the phone the first SMMU
++ * read of the GMU step froze the bus although the step before had just read the SMMU (probe 2F, 22:57),
++ * and re-asserting them first fixed it (2G, 23:01). 0 = all on (only then is the SMMU touched).
++ */
++static int a618_smmu_clk(void)
++{
++	wr32(GCC + A618_GCC_MEMNOC, rd32(GCC + A618_GCC_MEMNOC) | 1u);
++	wr32(GCC + A618_GCC_SNOC_DVM, rd32(GCC + A618_GCC_SNOC_DVM) | 1u);
++	wr32(GPUCC + A618_SMMU_VOTE, rd32(GPUCC + A618_SMMU_VOTE) | 1u);
++	wr32(GPUCC + GPUCC_CX_GMU, rd32(GPUCC + GPUCC_CX_GMU) | 1u);
++	(void)wait_bit(GCC + A618_GCC_MEMNOC, 1u << 31, 0, 10);
++	(void)wait_bit(GCC + A618_GCC_SNOC_DVM, 1u << 31, 0, 10);
++	uint32_t vote = rd32(GPUCC + A618_SMMU_VOTE);
++	bool on = (is_on(GPUCC + GPUCC_CX_GDSCR) || is_on(GPUCC + A618_CX_HWCTRL)) && clk_on(GCC + A618_GCC_MEMNOC) &&
++	    clk_on(GCC + A618_GCC_SNOC_DVM) && (vote & 1) && !(vote >> 31) && clk_on(GPUCC + GPUCC_CX_GMU);
++	if (!on)
++		a6_log("A618 smmu clocks OFF (cx %x mem %x snoc %x vote %x gmu %x): SMMU not touched\n",
++		       rd32(GPUCC + GPUCC_CX_GDSCR), rd32(GCC + A618_GCC_MEMNOC), rd32(GCC + A618_GCC_SNOC_DVM), vote,
++		       rd32(GPUCC + GPUCC_CX_GMU));
++	return on ? 0 : -1;
++}
++
++void a6_select_a618(void)
++{
++	a6_a618 = 1;
++	a6_gpu_base = 0x05000000ull;	/* kgsl_3d0_reg_memory, davinci-miui.dts:17736 (GMU = +0x6a000, :18208) */
++	a6_gpucc_base = 0x05090000ull;	/* davinci-miui.dts:632-644 */
++	a6_smmu_base = 0x05040000ull;	/* arm,smmu-kgsl@5040000, qcom,smmu-v2 (davinci-miui.dts:10558-10574) */
++	a6_fb_pa = 0x9c000000ull;	/* cont_splash_region@9c000000 (davinci-miui.dts:18570) */
++	a6_gpu_id = 618;		/* Mesa freedreno_devices.py:317-321 */
++	a6_chip_id = 0x06010800u;	/* qcom,chipid (davinci-miui.dts:17741), a6xx_catalog.c:821 */
++	a6_gmem_bytes = 0x80000;	/* SZ_512K, a6xx_catalog.c:827 */
++	a6_hbb = 14;			/* ubwc_2_0_hbb14 (ubwc_config.c:149, 169), Mesa :335 */
++	a6_ubwc_version = 2;		/* qcom,ubwc-mode 2 (davinci-miui.dts:17746-17748) */
++	a6_ubwc_swizzle = 6;		/* level 2 + 3 (sc7180 data in ubwc_config.c, not checked on the phone) */
++}
++
++/* [1]-[6] (probe 1H): CX GDSC first, then the SMMU's GCC clocks, the GPU_CC SMMU vote, then the SMMU read. */
++static int a618_power_cx(void)
++{
++	uint32_t fuse = rd32(A618_FUSE);
++	a6_a618_speedbin = (fuse >> 21) & 0xff;
++	a6_log("A618 [0] chip %x gpu %llx gmu %llx gpucc %llx smmu %llx ; fuse %x -> bin %u (%s)\n", a6_chip_id,
++	       (unsigned long long)GPU, (unsigned long long)GMU_REG(0x1a800), (unsigned long long)GPUCC,
++	       (unsigned long long)SMMU, fuse, a6_a618_speedbin,
++	       a6_a618_speedbin == 128 ? "610 MHz max" : "not 128: capped at 565 MHz");
++	a6_log("A618 [2] before: cx_gdsc %x hw %x gx_gdsc %x gmu_rcg %x/%x ahb %x cxo %x cx_gmu %x\n",
++	       rd32(GPUCC + GPUCC_CX_GDSCR), rd32(GPUCC + A618_CX_HWCTRL), rd32(GPUCC + GPUCC_GX_GDSCR),
++	       rd32(GPUCC + GPUCC_GMU_RCG), rd32(GPUCC + GPUCC_GMU_RCG + 4), rd32(GPUCC + GPUCC_AHB),
++	       rd32(GPUCC + GPUCC_CXO), rd32(GPUCC + GPUCC_CX_GMU));
++	branch_on("A618 [1] gcc gpu_cfg_ahb", GCC + A618_GCC_CFG_AHB);
++	branch_on("A618 [1] gcc ddrss_gpu_axi", GCC + A618_GCC_DDRSS_AXI);
++
++	uint64_t gdsc = GPUCC + GPUCC_CX_GDSCR;
++	wr32(gdsc, rd32(gdsc) & ~1u);		/* SW_COLLAPSE = 0 */
++	int rc = -1;
++	for (int i = 0; i <= 500 && rc; i++) {	/* qcom,gds-timeout 500 ms (davinci-miui.dts:6131) */
++		if (is_on(gdsc) || is_on(GPUCC + A618_CX_HWCTRL))
++			rc = 0;
++		else
++			a6_delay_ms(1);
++	}
++	a6_log("A618 [2] CX GDSC %x hw %x %s\n", rd32(gdsc), rd32(GPUCC + A618_CX_HWCTRL), rc ? "TIMEOUT" : "ON");
++	if (rc)
++		return -1;
++
++	uint64_t rcg = GPUCC + GPUCC_GMU_RCG;	/* gmu_clk_src = BI_TCXO /1 (mi_gpucc-sdmmagpie.c:89-90, 254-265) */
++	wr32(rcg + 4, (rd32(rcg + 4) & ~0x71fu) | 1u);
++	wr32(rcg, rd32(rcg) | 1u);
++	rc = wait_bit(rcg, 1, 0, 10);
++	a6_log("A618 [3] gmu rcg %x cfg %x XO %s\n", rd32(rcg), rd32(rcg + 4), rc ? "UPDATE TIMEOUT" : "ok");
++	wr32(GPUCC + GPUCC_AHB, rd32(GPUCC + GPUCC_AHB) | 1u);	/* BRANCH_HALT_DELAY: bit 31 not followed */
++	branch_on("A618 [3] gpucc cxo", GPUCC + GPUCC_CXO);
++	branch_on("A618 [3] gpucc cx_gmu", GPUCC + GPUCC_CX_GMU);
++	branch_on("A618 [5b] gcc gpu_memnoc_gfx", GCC + A618_GCC_MEMNOC);
++	branch_on("A618 [5b] gcc gpu_snoc_dvm", GCC + A618_GCC_SNOC_DVM);
++	branch_on("A618 [5c] gpucc smmu_vote", GPUCC + A618_SMMU_VOTE);
++	wr32(GPUCC + A618_CX_SNOC_DVM, rd32(GPUCC + A618_CX_SNOC_DVM) | 1u);
++	uint32_t dvm = rd32(GPUCC + A618_CX_SNOC_DVM);
++	a6_log("A618 [5c] gpucc cx_snoc_dvm %x (%s)\n", dvm, (dvm & 1) ? "on" : "absent on SM7150, not needed");
++	if (!a6_cx_up() || a618_smmu_clk()) {
++		a6_log("A618 [5d] CX or clocks off (ahb %x cx_gmu %x): SMMU not read\n", rd32(GPUCC + GPUCC_AHB),
++		       rd32(GPUCC + GPUCC_CX_GMU));
++		return -1;
++	}
++	uint32_t idr0 = rd32(SMMU + 0x20);
++	if (!idr0 || idr0 == 0xffffffffu) {
++		a6_log("A618 [6a] smmu idr0 %x: SMMU unreadable\n", idr0);
++		return -1;
++	}
++	uint32_t cr0 = rd32(SMMU), idr1 = rd32(SMMU + 0x24);
++	uint32_t pg = (idr1 >> 31) ? 0x10000u : 0x1000u;
++	uint64_t cbbase = SMMU + (uint64_t)(1u << (((idr1 >> 28) & 7) + 1)) * pg;
++	a618_nsmr = idr0 & 0xff;
++	a618_ncb = idr1 & 0xff;
++	if (a618_nsmr > 64)
++		a618_nsmr = 64;
++	while (a618_ncb && cbbase + (uint64_t)a618_ncb * pg > SMMU + 0x10000)
++		a618_ncb--;
++	a6_log("A618 [6] smmu cr0 %x idr0 %x idr1 %x gfsr %x: %u smr, %u banks at %llx\n", cr0, idr0, idr1,
++	       rd32(SMMU + 0x48), a618_nsmr, a618_ncb, (unsigned long long)cbbase);
++	if ((cr0 & 1) || pg != 0x1000 || cbbase != SMMU_CB(0) || a618_nsmr < 2 || a618_ncb < 2) {
++		a6_log("A618 [6] SMMU off (CLIENTPD) or layout not the probe's (page 1000, banks at +8000): stop\n");
++		return -1;
++	}
++	return 0;
++}
++
++/* A free SMR and a free bank for sid (none may match it already); cb_skip: a bank already ours. Probe 2H [8]. */
++static int a618_smmu_pick(uint32_t sid, int32_t *smr_out, int32_t *cb_out, int32_t cb_skip)
++{
++	int32_t smr = -1, cb = -1, clash = -1;
++	uint32_t used = cb_skip >= 0 ? 1u << cb_skip : 0;
++	for (uint32_t i = 0; i < a618_nsmr; i++) {
++		uint32_t m = rd32(SMR(i)), s = rd32(S2CR(i));
++		if (m >> 31) {
++			if (((sid ^ (m & 0x7fff)) & ~((m >> 16) & 0x7fff) & 0x7fff) == 0)
++				clash = (int32_t)i;
++			if (((s >> 16) & 3) == 0)
++				used |= 1u << (s & 0x1f);
++		} else if (smr < 0) {
++			smr = (int32_t)i;
++		}
++	}
++	for (uint32_t c = 0; c < a618_ncb && c < 32 && cb < 0; c++)
++		if (!(used & (1u << c)) && !(rd32(SMMU_CB(c) + CB_SCTLR) & 1))
++			cb = (int32_t)c;
++	*smr_out = smr;
++	*cb_out = cb;
++	if (clash >= 0 || smr < 0 || cb < 0) {
++		a6_log("A618 smmu sid %u: smr %d cb %d, sid already in smr %d: stop\n", sid, smr, cb, clash);
++		return -1;
++	}
++	return 0;
++}
++
++/* A stage-1 bank, written in the probe's order (2H [8]), read back before its SMR goes live. */
++static int a618_bank(int32_t smr, int32_t cb, uint64_t ttbr0, uint32_t sid, uint32_t tcr, uint32_t tcr2)
++{
++	uint64_t c = SMMU_CB(cb);
++	wr32(c + CB_SCTLR, 0);
++	wr32(CBA2R(cb), 1);				/* AArch64 descriptors */
++	wr32(CBAR(cb), (1u << 16) | (0xfu << 12) | (3u << 8) | (uint32_t)(cb + 1));
++	wr32(c + CB_TCR2, tcr2);
++	wr64(c + CB_TTBR0, ttbr0);
++	wr32(c + CB_TCR, tcr);
++	wr32(c + CB_MAIR0, 0x0000ff44);			/* attr0 Normal NC */
++	wr32(c + CB_FSR, 0xffffffff);
++	wr32(c + CB_SCTLR, 1 | 2 | 4 | 0x20 | 0x40);	/* M TRE AFE CFRE CFIE */
++	uint32_t rt = rd32(c + CB_TTBR0), rs = rd32(c + CB_SCTLR);
++	if (rt != (uint32_t)ttbr0 || !(rs & 1)) {
++		wr32(c + CB_SCTLR, 0);
++		a6_log("A618 smmu cb%d not programmable (ttbr %x sctlr %x): stop\n", cb, rt, rs);
++		return -1;
++	}
++	wr32(SMMU + 0x68, 0);				/* TLBIALLNSNH */
++	wr32(SMMU + 0x70, 0);				/* TLBGSYNC */
++	(void)wait_bit(SMMU + 0x74, 1, 0, 10);
++	wr32(S2CR(smr), (uint32_t)cb);
++	wr32(SMR(smr), (1u << 31) | sid);		/* mask 0: davinci-miui.dts:18190-18200, 18241-18247 */
++	a6_log("A618 smmu sid %u: smr%d %x -> cb%d cbar %x sctlr %x tcr %x\n", sid, smr, rd32(SMR(smr)), cb,
++	       rd32(CBAR(cb)), rs, rd32(c + CB_TCR));
++	return 0;
++}
++
++/* cmd-db entry: RPMh address (+16) and aux data (levels, u16) ; Linux cmd-db.c entry_header. */
++static uint32_t a618_aux16(uint64_t a, uint32_t i)
++{
++	uint64_t p = a + 2ull * i;
++	return (rd32(p & ~3ull) >> (8 * (p & 3))) & 0xffff;
++}
++
++static int a618_cmddb(const char *id, uint32_t *addr, uint64_t *aux, uint32_t *n)
++{
++	uint64_t db = rd32(A618_CMD_DB_PTR);
++	if (!db || rd32(db + 4) != 0x0c0330db)
++		return -1;
++	uint64_t data = db + 4 + 4 + 8 * 16 + 4 + 4;
++	for (uint32_t r = 0; r < 8; r++) {
++		uint64_t rh = db + 8 + 16 * r;
++		uint32_t w0 = rd32(rh), w1 = rd32(rh + 4);
++		uint32_t hoff = w0 >> 16, doff = w1 & 0xffff, cnt = w1 >> 16;
++		if (cnt > 256)
++			continue;
++		for (uint32_t e = 0; e < cnt; e++) {
++			uint64_t ent = data + hoff + 24 * e;
++			char name[9];
++			for (uint32_t i = 0; i < 8; i++)
++				name[i] = (char)(rd32(ent + (i & ~3u)) >> (8 * (i & 3)));
++			name[8] = 0;
++			if (strncmp(name, id, 8))
++				continue;
++			uint32_t w5 = rd32(ent + 20);
++			if (addr)
++				*addr = rd32(ent + 16);
++			if (aux && n) {
++				*aux = data + doff + (w5 >> 16);
++				*n = (w5 & 0xffff) / 2;
++				if ((*aux & 1) || *n > 16)
++					return -2;
++				while (*n && !a618_aux16(*aux, *n - 1))	/* trailing zeros: a6xx_gmu.c:1735-1738 */
++					(*n)--;
++			}
++			return 0;
++		}
++	}
++	return -1;
++}
++
++/* [7]-[13] (probe 2H): GMU bank (SID 5), HFI v1 queues, RSCC/PDC, raw firmware in the ITCM, CM3 start. */
++static int a618_gmu_boot(struct a6_gpu *g)
++{
++	uint32_t cx = 0, mx = 0, gfx = 0;
++	int rc = a618_cmddb("cx.lvl", &cx, NULL, NULL) | a618_cmddb("mx.lvl", &mx, NULL, NULL) |
++	    a618_cmddb("gfx.lvl", &gfx, NULL, NULL);
++	/* the phone's cmd-db says gfx.lvl 0x30050 (probe 2D) where Linux hard-codes 0x30090/0x30080 */
++	bool good = !rc && cx == 0x30000 && mx == 0x30010 && gfx >= 0x30020 && gfx <= 0x300f0 && !(gfx & 0xf);
++	a6_log("A618 [7] cmd-db cx.lvl %x mx.lvl %x gfx.lvl %x %s\n", cx, mx, gfx, good ? "ok" : "UNEXPECTED: stop");
++	if (!good || a618_smmu_clk() || a618_smmu_pick(GMU_SID, &g->gmu_smr, &g->gmu_cb, -1))
++		return -1;
++	zero_pa(g->pool_pa, 0x100000);
++	wr64(GMEM_L1(g) + 8, GMEM_L2_1(g) | 3);				/* VA 1-2 GB */
++	wr64(GMEM_L2_1(g) + 8 * ((VA_DUMMY >> 21) & 0x1ff), GMEM_L3_6(g) | 3);
++	map_gmu_pages(GMEM_L3_6(g), VA_DUMMY, GMEM_DUMMY(g), 0x1000, 1);	/* AP=00 as the probe */
++	map_gmu_pages(GMEM_L3_6(g), VA_LOG, GMEM_LOG(g), A6_GMU_LOG_SIZE, 1);
++	map_gmu_pages(GMEM_L3_6(g), VA_HFI, GMEM_HFI(g), 0x4000, 1);
++	map_gmu_pages(GMEM_L3_6(g), A618_VA_DEBUG, A618_GMEM_DEBUG(g), 0x4000, 1);
++	/* T0SZ 32, non-cacheable walks, TCR2 PA 40 bits: the GMU bank of the probe */
++	if (a618_bank(g->gmu_smr, g->gmu_cb, GMEM_L1(g), GMU_SID, 32u | (1u << 23), 2))
++		return -1;
++
++	uint64_t t = GMEM_HFI(g);		/* HFI v1 queue table, queues 0/4/5 (a6xx_hfi.c:1178-1196) */
++	wr32(t + 0, 0);
++	wr32(t + 4, 6 * 4 + 3 * 12 * 4);
++	wr32(t + 8, 6);
++	wr32(t + 12, 12);
++	wr32(t + 16, 3);
++	wr32(t + 20, 3);
++	for (uint32_t q = 0; q < 3; q++) {
++		uint64_t h = t + 24 + 48 * q;
++		wr32(h + 0, 1);
++		wr32(h + 4, VA_HFI + 0x1000 * (q + 1));
++		wr32(h + 8, (10u << 8) | (q == 0 ? 0u : q == 1 ? 4u : 5u));
++		wr32(h + 12, 0x1000 >> 2);
++		wr32(h + 24, 1);
++		wr32(h + 28, 1);
++		wr32(h + 32, 1);
++	}
++
++	/* [9] a6xx_gmu_rpmh_init, A618 case (a6xx_gmu.c:716-800), rail addresses from cmd-db */
++	static const uint32_t rscc[][2] = {
++		{ 0x0004, 1u << 24 }, { 0x000b, 1 }, { 0x000e, 0 }, { 0x000d, 0 }, { 0x0010, 0 }, { 0x000f, 0 },
++		{ 0x0012, 0x80000000 }, { 0x0011, 0 }, { 0x0100, 0 }, { 0x0008, 0x4520 }, { 0x0009, 0x4510 },
++		{ 0x000a, 0x4514 }, { 0x0180, 0xa7a506a0 }, { 0x0181, 0xa1e6a6e7 }, { 0x0182, 0xa2e081e1 },
++		{ 0x0183, 0xe9a982e2 }, { 0x0184, 0x0020e8a8 },
++	};
++	static const uint32_t seq[] = { 0xfebea1e1, 0xa5a4a3a2, 0x8382a6e0, 0xbce3e284, 0x002081fc };
++	for (unsigned i = 0; i < sizeof(rscc) / sizeof(rscc[0]); i++)
++		wr32(RSCC_REG(rscc[i][0]), rscc[i][1]);
++	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++)
++		wr32(PDC_SEQ + 4 * i, seq[i]);
++	const uint32_t pdc[][2] = {
++		{ 0x1573, 7 }, { 0x1574, 0 }, { 0x1572, 0 }, { 0x1575, 0x10108 }, { 0x1576, mx }, { 0x1577, 1 },
++		{ 0x1579, 0x10108 }, { 0x157a, cx }, { 0x157b, 0 }, { 0x157d, 0x10108 }, { 0x157e, gfx }, { 0x157f, 0 },
++		{ 0x15d7, 7 }, { 0x15d8, 0 }, { 0x15d6, 0 }, { 0x15d9, 0x10108 }, { 0x15da, mx }, { 0x15db, 2 },
++		{ 0x15dd, 0x10108 }, { 0x15de, cx }, { 0x15df, 2 },	/* A618: 2 (a6xx_gmu.c:788-790) */
++		{ 0x15e1, 0x10108 }, { 0x15e2, gfx }, { 0x15e3, 3 },
++		{ 0x1148, 0 }, { 0x1140, 0x80000001 },
++	};
++	for (unsigned i = 0; i < sizeof(pdc) / sizeof(pdc[0]); i++)
++		wr32(PDC_REG(pdc[i][0]), pdc[i][1]);
++	a6_log("A618 [9] rscc st0 %x seq %x ; pdc tcs3 gfx %x en %x\n", rd32(RSCC_REG(0x0004)),
++	       rd32(RSCC_REG(0x0008)), rd32(PDC_REG(0x15e2)), rd32(PDC_REG(0x1140)));
++
++	/* [10] TCM retention, then wake the RSC ONLY if it sleeps (a6xx_gmu.c:620-648, 965-968): at first boot it
++	 * never slept, and asking it to wake timed out on the phone (probe 2G) */
++	wr32(GMU_REG(GMU_GENERAL_7), 1);
++	uint32_t st0 = rd32(RSCC_REG(0x0004));
++	if (st0 & (1u << 16)) {
++		wr32(GMU_REG(GMU_RSCC_REQ), 1u << 1);
++		int r1 = wait_bit(GMU_REG(GMU_RSCC_ACK), 1u << 1, 1, 100);
++		int r2 = wait_bit(RSCC_REG(0x0101), 0xffffffff, 0, 100);
++		wr32(GMU_REG(GMU_RSCC_REQ), 0);
++		a6_log("A618 [10] rsc wake: ack %s seq %s\n", r1 ? "TIMEOUT" : "ok", r2 ? "busy" : "idle");
++		if (r1)
++			return -1;
++	} else {
++		a6_log("A618 [10] rsc awake (st0 %x): no wake (Linux)\n", st0);
++	}
++
++	/* [11] legacy load: the raw image in the ITCM, <= 32 KB (a6xx_gmu.c:894-903) */
++	uint32_t len = 0;
++	const uint8_t *fw = a6_firmware("a618_gmu.bin", &len);
++	if (!fw || !len || len > 0x8000 || (len & 3)) {
++		a6_log("A618 [11] a618_gmu.bin missing or %u bytes: stop\n", len);
++		return -1;
++	}
++	uint32_t bad = 0;
++	for (uint32_t o = 0; o < len; o += 4) {
++		uint32_t w;
++		memcpy(&w, fw + o, 4);
++		wr32(GMU_REG(GMU_ITCM) + o, w);
++	}
++	for (uint32_t o = 0; o < len; o += 4) {
++		uint32_t w;
++		memcpy(&w, fw + o, 4);
++		if (rd32(GMU_REG(GMU_ITCM) + o) != w)
++			bad++;
++	}
++	uint32_t ver = rd32(GMU_REG(GMU_FW_VERSION));
++	a6_log("A618 [11] a618_gmu.bin %u bytes in the ITCM, %u words differ, version %x\n", len, bad, ver);
++	if (bad)
++		return -1;
++
++	/* [12] a6xx_gmu_fw_start + power_config (a6xx_gmu.c:976-1052, 815-875) */
++	wr32(GMU_REG(GMU_INIT_RESULT), 0);
++	wr32(GMU_REG(GMU_BOOT_CFG), 2);
++	wr32(GMU_REG(GMU_QTBL_ADDR), VA_HFI);
++	wr32(GMU_REG(GMU_QTBL_INFO), 1);
++	wr32(GMU_REG(GMU_FENCE0), (1u << 31) | (0xau << 18) | 0xa0);
++	wr32(GMU_REG(GMU_CM3_CFG), 0x4052);
++	wr32(GMU_REG(GMU_SFR_ADDR), A618_GMU_CHIPID);
++	wr32(GMU_REG(GMU_CP_MSG), VA_LOG | (A6_GMU_LOG_SIZE / 0x1000 - 1));
++	wr32(GMU_REG(GMU_SYS_BUS), 1);
++	wr32(GMU_REG(GMU_ICACHE_CFG), 1);
++	wr32(GMU_REG(GMU_DCACHE_CFG), 1);
++	wr32(GMU_REG(GMU_PWRCOL_CTRL), 0x9c40400);
++	wr32(GMU_REG(GMU_RPMH_CTRL), rd32(GMU_REG(GMU_RPMH_CTRL)) |
++	     1 | (1u << 4) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11));
++
++	/* [13] CM3 out of reset, init result (a6xx_gmu.c:304-343) */
++	uint32_t mask = ver <= 0x20010004 ? 0xffffffff : 0x1ff;
++	uint32_t want = ver <= 0x20010004 ? 0xbabeface : 0x100;
++	wr32(GMU_REG(GMU_SYSRESET), 1);
++	wr32(GMU_REG(GMU_CP_RESP), 0);
++	wr32(GMU_REG(GMU_SYSRESET), 0);
++	uint32_t r = 0, ms;
++	bool ok = false;
++	for (ms = 0; ms < 2000 && !ok; ms++) {
++		r = rd32(GMU_REG(GMU_INIT_RESULT));
++		ok = (r & mask) == want;
++		if (!ok)
++			a6_delay_ms(1);
++	}
++	a6_log("A618 [13] gmu init result %x (want %x) %s, %u ms ; cb%d fsr %x\n", r, want,
++	       ok ? "GMU BOOTED" : "TIMEOUT", ms, g->gmu_cb, rd32(SMMU_CB(g->gmu_cb) + CB_FSR));
++	return ok ? 0 : -1;
++}
++
++/* ---- [14]-[22] (probe 3): HFI v1, GX rail, SPTPRAC, OOB GPU_SET ---- */
++
++#define A618_NGPU	7
++static const uint32_t a618_khz[A618_NGPU] = { 0, 180000, 267000, 355000, 430000, 565000, 610000 };
++static const uint32_t a618_lvl[A618_NGPU] = { 0, 48, 64, 128, 192, 256, 320 };	/* MIN_SVS .. NOM_L1, bin 128 */
++#define A618_QH(g, q)	(GMEM_HFI(g) + 24 + 48 * (q))
++#define A618_QD(g, q)	(GMEM_HFI(g) + 0x1000 * ((q) + 1))
++#define A618_QSIZE	0x400u
++
++struct a618_arc {
++	uint64_t a;
++	uint32_t n;
++};
++
++static int a618_arc_index(const struct a618_arc *x, uint32_t level, int clamp)
++{
++	for (uint32_t j = 0; j < x->n; j++)
++		if (a618_aux16(x->a, j) >= level)
++			return (int)j;
++	return clamp && x->n ? (int)x->n - 1 : -1;
++}
++
++/* a6xx_gmu_rpmh_arc_votes_init (a6xx_gmu.c:1789-1810) */
++static int a618_arc_vote(const struct a618_arc *pri, const struct a618_arc *sec, uint32_t level, uint32_t *v)
++{
++	int p = a618_arc_index(pri, level, 0);
++	if (p < 0)
++		return -1;
++	uint32_t pl = a618_aux16(pri->a, (uint32_t)p);
++	int s = a618_arc_index(sec, pl, 1);
++	if (s < 0)
++		return -1;
++	*v = (pl << 16) | ((uint32_t)s << 8) | (uint32_t)p;
++	return 0;
++}
++
++static int a618_oob(uint32_t req, uint32_t ack, unsigned ms, uint32_t *info)
++{
++	wr32(GMU_REG(GMU_H2G_SET), 1u << req);
++	int rc = wait_bit(GMU_REG(GMU_G2H_INFO), 1u << ack, 1, ms);
++	*info = rd32(GMU_REG(GMU_G2H_INFO));
++	wr32(GMU_REG(GMU_G2H_CLR), 1u << ack);
++	return rc;
++}
++
++/* HFI v1 (a6xx_hfi.c:31-233, legacy: no padding nor 4-dword alignment). error field, -1 timeout, < -1 queue. */
++static uint32_t a618_msg[160], a618_hfi_err;
++
++static int a618_hfi(struct a6_gpu *g, uint32_t id, uint32_t dw, uint32_t *payload)
++{
++	uint32_t seq = ++g->hfi_seq % 0xfff;
++	a618_msg[0] = (seq << 20) | (dw << 8) | id;
++	uint64_t h = A618_QH(g, 0);
++	uint32_t w = rd32(h + 44), r = rd32(h + 40);
++	if (w >= A618_QSIZE || r >= A618_QSIZE || ((r - w - 1) & (A618_QSIZE - 1)) < dw)
++		return -2;
++	for (uint32_t i = 0; i < dw; i++) {
++		wr32(A618_QD(g, 0) + 4 * w, a618_msg[i]);
++		w = (w + 1) % A618_QSIZE;
++	}
++	wr32(h + 44, w);
++	wr32(GMU_REG(GMU_H2G_SET), 1);
++	for (unsigned t = 0; t < 1000; t++) {
++		uint64_t rh = A618_QH(g, 1);
++		if (rd32(GMU_REG(GMU_G2H_INFO)) & 1)
++			wr32(GMU_REG(GMU_G2H_CLR), 1);
++		while (rd32(rh + 40) != rd32(rh + 44)) {
++			uint32_t ri = rd32(rh + 40), hdr, n, buf[4] = { 0, 0, 0, 0 };
++			if (ri >= A618_QSIZE)
++				return -3;
++			hdr = rd32(A618_QD(g, 1) + 4 * ri);
++			n = (hdr >> 8) & 0xff;
++			if (!n || n > 64) {
++				wr32(rh + 40, rd32(rh + 44));
++				return -4;
++			}
++			for (uint32_t i = 0; i < n; i++) {
++				if (i < 4)
++					buf[i] = rd32(A618_QD(g, 1) + 4 * ri);
++				ri = (ri + 1) % A618_QSIZE;
++			}
++			wr32(rh + 40, ri);
++			if ((hdr & 0xff) == 100) {		/* HFI_F2H_MSG_ERROR */
++				a618_hfi_err = buf[1];
++				continue;
++			}
++			if (((buf[1] >> 20) & 0xfff) != seq)
++				continue;
++			if (payload)
++				*payload = buf[3];
++			return (int)buf[2];
++		}
++		a6_delay_ms(1);
++	}
++	return -1;
++}
++
++static void a618_msg_zero(void)
++{
++	memset(a618_msg, 0, sizeof(a618_msg));
++}
++
++static int a618_gmu_hfi(struct a6_gpu *g)
++{
++	struct a618_arc gfx, mx, cx, gmxc;
++	if (a618_cmddb("gfx.lvl", NULL, &gfx.a, &gfx.n) || a618_cmddb("mx.lvl", NULL, &mx.a, &mx.n) ||
++	    a618_cmddb("cx.lvl", NULL, &cx.a, &cx.n) || !gfx.n || !mx.n || !cx.n) {
++		a6_log("A618 [14] cmd-db level tables unreadable: stop\n");
++		return -1;
++	}
++	bool has_gmxc = !a618_cmddb("gmxc.lvl", NULL, &gmxc.a, &gmxc.n) && gmxc.n;	/* a6xx_gmu.c:1894-1899 */
++	uint32_t ngpu = a6_a618_speedbin == 128 ? A618_NGPU : A618_NGPU - 1;	/* 610 MHz: bin 128 only */
++	uint32_t gxv[A618_NGPU], cxv[2];
++	int bad = 0;
++	for (uint32_t i = 0; i < ngpu; i++)
++		bad |= a618_arc_vote(&gfx, has_gmxc ? &gmxc : &mx, a618_lvl[i], &gxv[i]);
++	bad |= a618_arc_vote(&cx, &mx, 0, &cxv[0]);
++	bad |= a618_arc_vote(&cx, &mx, 48, &cxv[1]);			/* GMU 200 MHz MIN_SVS */
++	a6_log("A618 [14] gfx %u levels, mx %u, cx %u%s ; [15] vote %u MHz %x gmu %x %s\n", gfx.n, mx.n, cx.n,
++	       has_gmxc ? ", gmxc" : "", a618_khz[ngpu - 1] / 1000, bad ? 0 : gxv[ngpu - 1], bad ? 0 : cxv[1],
++	       bad ? "ABSENT: stop" : "ok");
++	if (bad)
++		return -1;
++
++	uint32_t info;
++	/* [16] gfx_rail_on: highest vote, OOB BOOT_SLUMBER set 22 ack 30 (a6xx_gmu.c:542-557) */
++	wr32(GMU_REG(GMU_BOOT_SLUMBER), 0);
++	wr32(GMU_REG(GMU_GX_VOTE_IDX), gxv[ngpu - 1] & 0xff);
++	wr32(GMU_REG(GMU_MX_VOTE_IDX), (gxv[ngpu - 1] >> 8) & 0xff);
++	int rc = a618_oob(22, 30, 1000, &info);
++	a6_log("A618 [16] slumber gx %u mx %u %s info %x\n", gxv[ngpu - 1] & 0xff, (gxv[ngpu - 1] >> 8) & 0xff,
++	       rc ? "TIMEOUT" : "ack", info);
++	if (rc)
++		return -1;
++
++	/* [17] sptprac_enable (a6xx_gmu.c:495-517); Linux goes on after a timeout, so do we */
++	wr32(GMU_REG(GMU_SPTPRAC_CTRL), 0x778000);
++	uint32_t sp = 0;
++	rc = -1;
++	for (int i = 0; i < 100 && rc; i++) {
++		sp = rd32(GMU_REG(A618_GMU_SPTPRAC_STATUS));
++		if ((sp & 0x38) == 0x28)
++			rc = 0;
++		else
++			a6_delay_us(100);
++	}
++	a6_log("A618 [17] sptprac %x %s\n", sp, rc ? "TIMEOUT (Linux goes on)" : "on");
++
++	/* [18] HFI_CTRL_INIT (a6xx_gmu.c:346-359) */
++	wr32(GMU_REG(GMU_HFI_CTRL_INIT), 1);
++	rc = wait_bit(GMU_REG(GMU_HFI_CTRL), 1, 1, 100);
++	a6_log("A618 [18] hfi ctrl status %x %s\n", rd32(GMU_REG(GMU_HFI_CTRL)), rc ? "TIMEOUT" : "queues ready");
++	if (rc)
++		return -1;
++
++	/* [19] a6xx_hfi_start_v1 (a6xx_hfi.c:1025-1058) */
++	a618_msg_zero();
++	a618_msg[2] = A618_VA_DEBUG;		/* dbg_buffer_addr, size (a6xx_hfi.h:89-95) */
++	a618_msg[3] = 0x4000;
++	a618_msg[4] = 1;			/* GMU_COLD_BOOT (a6xx_gmu.h:44) */
++	int r_init = a618_hfi(g, 0, 5, NULL);
++	a618_msg_zero();
++	a618_msg[1] = (1u << 28) | (1u << 19) | (1u << 17);	/* a6xx_hfi.c:252 */
++	uint32_t fwv = 0;
++	int r_ver = a618_hfi(g, 1, 2, &fwv);
++	a618_msg_zero();			/* PERF_TABLE v1 {vote, kHz} x 16 GX then x 4 CX (a6xx_hfi.h:117-124) */
++	a618_msg[1] = ngpu;
++	a618_msg[2] = 2;
++	for (uint32_t i = 0; i < ngpu; i++) {
++		a618_msg[3 + 2 * i] = gxv[i];
++		a618_msg[4 + 2 * i] = a618_khz[i];
++	}
++	for (uint32_t i = 0; i < 2; i++) {
++		a618_msg[3 + 32 + 2 * i] = cxv[i];
++		a618_msg[4 + 32 + 2 * i] = i ? 200000 : 0;
++	}
++	int r_perf = a618_hfi(g, 4, 3 + 32 + 8, NULL);
++	a618_msg_zero();			/* a618_build_bw_table (a6xx_hfi.c:399-425 ; a6xx_hfi.h:137-148) */
++	a618_msg[1] = 1;
++	a618_msg[2] = 1;
++	a618_msg[3] = 3;
++	a618_msg[4] = 1;
++	a618_msg[5] = 1;
++	a618_msg[6] = 0x5007c;
++	a618_msg[12] = 0x40000000;
++	a618_msg[18] = 0x60000001;
++	a618_msg[24] = 0x50000;
++	a618_msg[25] = 0x5003c;
++	a618_msg[26] = 0x5000c;
++	a618_msg[32] = a618_msg[33] = a618_msg[34] = 0x40000000;
++	int r_bw = a618_hfi(g, 3, 160, NULL);
++	a618_msg_zero();
++	int r_test = a618_hfi(g, 5, 1, NULL);	/* result ignored by Linux (a6xx_hfi.c:1055) */
++	wr32(GMU_REG(GMU_G2H_CLR), 0xffffffff);	/* a6xx_gmu.c:1389 */
++	a6_log("A618 [19] hfi v1: init %d fw_version %d (%x) perf %d bw %d test %d err %u\n", r_init, r_ver, fwv,
++	       r_perf, r_bw, r_test, a618_hfi_err);
++	if (r_init || r_ver || r_perf || r_bw)
++		return -1;
++
++	/* [20] initial frequency, legacy DCVS (a6xx_gmu.c:234-260): perf_level 1..6 = 180..610 MHz */
++	uint32_t lvl = g->perf_level >= 1 && g->perf_level < ngpu ? g->perf_level : ngpu - 1;
++	wr32(GMU_REG(GMU_DCVS_ACK_OPT), 0);
++	wr32(GMU_REG(GMU_DCVS_PERF), (3u << 28) | lvl);
++	wr32(GMU_REG(GMU_DCVS_BW), 0xff);
++	rc = a618_oob(23, 31, 1000, &info);
++	wr32(GMU_REG(GMU_H2G_SET), 1u << 31);	/* clear_oob DCVS (a6xx_gmu.c:397-402) */
++	a6_log("A618 [20] dcvs %u MHz: %s, return %u\n", a618_khz[lvl] / 1000, rc ? "TIMEOUT (Linux goes on)" : "ack",
++	       rd32(GMU_REG(GMU_DCVS_RETURN)));
++
++	/* [21] OOB GPU_SET set 16 ack 24 (a6xx_gmu.c:369-378): the GMU turns GX on and keeps it on */
++	uint32_t gx0 = rd32(GPUCC + GPUCC_GX_GDSCR);
++	rc = a618_oob(16, 24, 1000, &info);
++	uint32_t fence = rd32(GMU_REG(GMU_AHB_FENCE_CTRL));
++	if (fence)				/* AHB fence to "allow" before GX accesses (a6xx_gmu.c:614-615, 1170) */
++		wr32(GMU_REG(GMU_AHB_FENCE_CTRL), 0);
++	bool gx = a6_gx_up();
++	a6_log("A618 [21] gpu_set %s gx %x->%x sptprac %x fence %x %s\n", rc ? "TIMEOUT" : "ack", gx0,
++	       rd32(GPUCC + GPUCC_GX_GDSCR), rd32(GMU_REG(A618_GMU_SPTPRAC_STATUS)), fence, gx ? "GX ON" : "GX OFF");
++	if (rc || !gx)
++		return -1;
++	/* [22] first GX reads */
++	uint32_t st = rd32(GREG(RBBM_STATUS));
++	a6_log("A618 [22] rbbm status %x int %x cp_status1 %x hwfault %x rptr %x wptr %x\n", st,
++	       rd32(GREG(RBBM_INT_STATUS)), rd32(GREG(CP_STATUS_1)), rd32(GREG(CP_HW_FAULT)), rd32(GREG(CP_RB_RPTR)),
++	       rd32(GREG(CP_RB_WPTR)));
++	return st == 0xffffffffu ? -1 : 0;
++}
++
++/* ---- [23]-[29] (probe 4H/4I): GPU bank (SID 0), hw_init, SQE, CP, zap ---- */
++
++/* SMC64 SiP with Linux's INTERRUPTED resume (x0 = 1, same args, x6 from the previous call) and EBUSY retry
++ * (qcom_scm-smc.c:40-57, 147-148): the probe's smc_fn (gpu-etape4-i.c:162-193). */
++static int64_t a618_scm(uint32_t svc, uint32_t cmd, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t *r1)
++{
++	uint64_t fn = 0x42000000ull | ((uint64_t)svc << 8) | cmd, f = fn, x6 = 0, x[8] = { 0 };
++	for (int k = 0; k < 64; k++) {
++		x[0] = f;
++		x[1] = arginfo;
++		x[2] = a;
++		x[3] = b;
++		x[4] = c;
++		x[5] = 0;
++		x[6] = x6;
++		x[7] = 0;
++#ifdef KERNEL
++		a6_smc8(x);
++#else
++		a6_smc(x);
++#endif
++		x6 = x[6];
++		if (x[0] == (uint64_t)-12 && k < 20) {
++			a6_delay_ms(30);
++			f = fn;
++			x6 = 0;
++			continue;
++		}
++		if (x[0] != 1)
++			break;
++		f = 1;
++	}
++	if (r1)
++		*r1 = x[1];
++	return (int64_t)x[0];
++}
++
++static uint32_t a618_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++/* [28] qcom_mdt_load as the probe 4I did it on the phone (ZAP CHARGE): INIT_IMAGE(metadata), MEM_SETUP(region,
++ * extent of the loadable segments), copy of .b02, AUTH_AND_RESET. PAS_IS_SUPPORTED is information only (it
++ * answers 0 on the Mi 9T and the zap loads anyway). */
++static int a618_zap_load(struct a6_gpu *g)
++{
++	uint64_t r1 = 0;
++	int64_t rc = a618_scm(6, 1, 1, (2u << 24) | (6u << 8) | 1u, 0, 0, &r1);	/* INFO IS_CALL_AVAIL */
++	uint64_t sup = 0;
++	int64_t rs = a618_scm(2, 7, 1, 13, 0, 0, &sup);				/* PAS_IS_SUPPORTED(13) */
++	a6_log("A618 [28] scm convention smc64 rc %lld r1 %llx ; pas_supported(13) rc %lld r1 %llx (info only)\n",
++	       (long long)rc, (unsigned long long)r1, (long long)rs, (unsigned long long)sup);
++	uint32_t mlen = 0, blen = 0;
++	const uint8_t *m = a6_firmware("a615_zap.mdt", &mlen), *b02 = a6_firmware("a615_zap.b02", &blen);
++	if (!m || !b02 || mlen < 0x34 || mlen > A618_ZAP_MAX) {
++		a6_log("A618 [28] a615_zap.mdt/.b02 missing: no zap\n");
++		return -1;
++	}
++	uint32_t phoff = a618_le32(m + 0x1c), phnum = (uint32_t)(m[0x2c] | m[0x2d] << 8);
++	uint32_t lo = 0xffffffff, hi = 0, nseg = 0, fsz = 0, msz = 0, reloc = 0;
++	for (uint32_t i = 0; i < phnum && i < 16 && phoff + 32 * (i + 1) <= mlen; i++) {
++		const uint8_t *ph = m + phoff + 32 * i;
++		uint32_t type = a618_le32(ph), pa = a618_le32(ph + 12), fs = a618_le32(ph + 16);
++		uint32_t ms = a618_le32(ph + 20), fl = a618_le32(ph + 24);
++		if (type != 1 || ((fl >> 24) & 7) == 2 || !ms)	/* mdt_phdr_valid: PT_LOAD, not the hash */
++			continue;
++		nseg++;
++		fsz = fs;
++		msz = ms;
++		reloc |= (fl >> 27) & 1;
++		if (pa < lo)
++			lo = pa;
++		if (pa + ms > hi)
++			hi = (pa + ms + 0xfff) & ~0xfffu;
++	}
++	uint32_t size = hi > lo ? hi - lo : 0;
++	bool good = nseg == 1 && reloc && fsz == blen && msz >= fsz && size && size <= A618_ZAP_MAX;
++	a6_log("A618 [28] mdt %u bytes, %u segment, reloc %u, b02 %u/%u, extent %x %s\n", mlen, nseg, reloc, fsz, msz,
++	       size, good ? "ok" : "UNEXPECTED: no zap");
++	if (!good)
++		return -1;
++	zero_pa(a6_pool_pa(g, A6_OFF_ZAP_META), A618_ZAP_MAX);
++	a6_write(a6_pool_pa(g, A6_OFF_ZAP_META), m, mlen);
++	rc = a618_scm(2, 1, 2 | (2u << 6), 13, a6_pool_pa(g, A6_OFF_ZAP_META), 0, &r1);	/* INIT_IMAGE */
++	a6_log("A618 [28] init_image rc %lld r1 %llx\n", (long long)rc, (unsigned long long)r1);
++	if (rc || r1)
++		return -1;
++	rc = a618_scm(2, 2, 3, 13, A618_ZAP_REGION, size, &r1);				/* MEM_SETUP */
++	a6_log("A618 [28] mem_setup %llx +%x rc %lld r1 %llx\n", (unsigned long long)A618_ZAP_REGION, size,
++	       (long long)rc, (unsigned long long)r1);
++	if (rc || r1)
++		return -1;
++	static uint8_t seg[A618_ZAP_MAX];
++	memset(seg, 0, sizeof(seg));
++	memcpy(seg, b02, blen);
++	a6_write(A618_ZAP_REGION, seg, size);
++	rc = a618_scm(2, 5, 1, 13, 0, 0, &r1);						/* AUTH_AND_RESET */
++	a6_log("A618 [28] auth_and_reset rc %lld r1 %llx %s\n", (long long)rc, (unsigned long long)r1,
++	       rc || r1 ? "REFUSED" : "ZAP LOADED");
++	return rc || r1 ? -1 : 0;
++}
++
++static int a618_cp_init(struct a6_gpu *g, bool resume)
++{
++	/* [24] hw_init as the probe ran it (a6xx_gpu.c:1195-1361 on the A618 branches), minus clock gating, CP
++	 * protection and interrupts, like the author's */
++	wr32(GREG(0x3c45), 0);			/* GBIF_HALT (the A618 has a GBIF) */
++	(void)rd32(GREG(0x3c45));
++	wr32(GREG(0x16), 0);			/* RBBM_GBIF_HALT */
++	(void)rd32(GREG(0x16));
++	if (!resume) {				/* qcom,gpu-quirk-secvid-set-once (davinci-miui.dts:17742-17748) */
++		wr32(GREG(0xf803), 0);		/* RBBM_SECVID_TSB_CNTL */
++		wr32(GREG(0xf800), 0);		/* TRUSTED_BASE */
++		wr32(GREG(0xf801), 0);
++		wr32(GREG(0xf802), 0);		/* TRUSTED_SIZE */
++	}
++	static const uint32_t addr_mode[] = { 0x0842, 0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05, 0xa601, 0x9601,
++					      0x0e00, 0xae01, 0xb601, 0xf810 };
++	for (unsigned i = 0; i < sizeof(addr_mode) / sizeof(addr_mode[0]); i++)
++		wr32(GREG(addr_mode[i]), 1);
++	const uint32_t init[][2] = {
++		{ 0x0010, 3 },				/* RBBM_VBIF_CLIENT_QOS_CNTL (a6xx_gpu.c:1256-1257) */
++		{ 0x0e05, 0xffffffc0 }, { 0x0e06, 0x1ffff }, { 0x0e09, 0xfffff000 }, { 0x0e0a, 0x1ffff },
++		{ 0x0e07, 0xfffff000 }, { 0x0e08, 0x1ffff },
++		{ 0x0e0b, 0x100000 }, { 0x0e0c, 0 }, { 0x0e0d, 0x100000 + a6_gmem_bytes - 1 }, { 0x0e0e, 0 },
++		{ 0x0e18, 0x804 }, { 0x0e17, 0x4 },	/* UCHE_FILTER_CNTL, CACHE_WAYS */
++		{ 0x08c2, 0x010000c0 }, { 0x08c1, 0x8040362c }, { 0x08c3, 128 },	/* ROQ (A618), mem pool */
++		{ 0x9e00, 0x00180000 },			/* PC_DBG_ECO_CNTL: prim_fifo (a6xx_catalog.c:837) */
++		{ 0x098d, 1 }, { 0x0500, 1 },		/* CP_AHB_CNTL, RBBM_PERFCTR_CNTL */
++		{ 0x001f, (1u << 30) | 0x1fffff },	/* RBBM_INTERFACE_HANG_INT_CNTL */
++		{ 0x0e19, (1u << 7) | 1 },		/* UCHE_CLIENT_PF */
++		/* Linux hw_init too, not in the probe: busy counter mask, CP perf counter 0 always counts */
++		{ 0x050b, 0xffffffff }, { 0x08d0, 0 },
++		/* a6xx_set_ubwc_config, UBWC 2.0 highest bank bit 14: hbb_lo 1, no AMSBC (linux-mesa-a618.md s.2) */
++		{ 0x8e08, 1u << 1 }, { 0xb604, 1u << 1 }, { 0xae02, 1u << 1 }, { 0x0e01, 1u << 21 },
++	};
++	for (unsigned i = 0; i < sizeof(init) / sizeof(init[0]); i++)
++		wr32(GREG(init[i][0]), init[i][1]);
++	a6_log("A618 [24] hw_init: gbif ack %x status %x\n", rd32(GREG(0x3c46)), rd32(GREG(RBBM_STATUS)));
++
++	/* [25] SQE: a630_sqe.fw minus its first dword, version & 0xfff >= 0x190 (a6xx_gpu.c:1020-1031) */
++	uint32_t len = 0, sver = 0;
++	const uint8_t *sqe = a6_firmware("a630_sqe.fw", &len);
++	if (sqe && len >= 8)
++		memcpy(&sver, sqe + 4, 4);
++	if (!sqe || len < 8 || len - 4 > A6_OFF_RING - A6_OFF_SQE || (sver & 0xfff) < 0x190) {
++		a6_log("A618 [25] a630_sqe.fw missing or refused (%u bytes, version %x)\n", len, sver);
++		return -1;
++	}
++	a6_write(a6_pool_pa(g, A6_OFF_SQE), sqe + 4, (len - 4 + 3) & ~3u);
++	uint32_t rp0 = rd32(GREG(CP_RB_RPTR)), wp0 = rd32(GREG(CP_RB_WPTR));
++	wr32(GREG(CP_SQE_INSTR_BASE), (uint32_t)a6_pool_va(A6_OFF_SQE));
++	wr32(GREG(CP_SQE_INSTR_BASE + 1), 0);
++	wr32(GREG(CP_RB_BASE), (uint32_t)a6_pool_va(A6_OFF_RING));
++	wr32(GREG(CP_RB_BASE + 1), 0);
++	wr32(GREG(CP_RB_CNTL), 0x0800020c);	/* 32 KB, 32-byte blocks, no rptr update (a6xx_gpu.c:1443-1456) */
++	g->wptr = 0;
++	a6_log("A618 [25] sqe %u bytes v%x rptr %x wptr %x -> rb %llx\n", len - 4, sver, rp0, wp0,
++	       (unsigned long long)a6_pool_va(A6_OFF_RING));
++	wr32(GREG(CP_SQE_CNTL), 1);
++
++	/* [26] CP_ME_INIT (a6xx_gpu.c:901-928), [27] NOP + MEM_WRITE 0xcafef00d read back by the CPU */
++	uint32_t me_init[] = { a6_pkt7(A6_CP_ME_INIT, 8), 0x2f, 3, 0x20000000, 0, 0, 0, 0, 0 };
++	if (a6_ring(g, me_init, 9, "A618 [26] me_init", 1000))
++		return -1;
++	uint64_t tva = a6_pool_va(A6_OFF_SCRATCH + 0x100), tpa = a6_pool_pa(g, A6_OFF_SCRATCH + 0x100);
++	uint32_t v = 0x11111111;
++	a6_write(tpa, &v, 4);
++	uint32_t wr[] = { a6_pkt7(A6_CP_NOP, 1), 0, a6_pkt7(A6_CP_MEM_WRITE, 3), (uint32_t)tva, (uint32_t)(tva >> 32),
++			  0xcafef00d };
++	int rc = a6_ring(g, wr, 6, "A618 [27] nop+mem_write", 1000);
++	a6_read(tpa, &v, 4);
++	a6_log("A618 [27] control word %x (want cafef00d) %s\n", v, v == 0xcafef00d ? "WRITTEN BY THE GPU" : "MISSING");
++	if (rc || v != 0xcafef00d) {
++		uint64_t far = 0;
++		uint32_t fsr = a6_fault_status(g, &far, NULL);
++		a6_log("A618 [27] cb%d fsr %x far %llx\n", g->gpu_cb, fsr, (unsigned long long)far);
++		return -1;
++	}
++
++	/* [28]-[29] zap, then out of secure mode; without it (davincizap=0 or refused) the CP stays secure (it
++	 * ran [26]-[27] that way on the phone) unless davincisecvid=1: RBBM_SECVID_TRUST_CNTL = 0, Linux's
++	 * "Zap shader not enabled" path (a6xx_gpu.c:1492-1517), which TZ may punish with a permission fault. */
++	bool zap = false;
++	if (resume)
++		zap = a618_zap_loaded && !zap_resume();
++	else if (a6_a618_zap)
++		zap = a618_zap_loaded = !a618_zap_load(g);
++	if (zap) {
++		uint32_t secure[] = { a6_pkt7(A6_CP_SET_SECURE_MODE, 1), 0 };
++		if (a6_ring(g, secure, 2, "A618 [29] secure mode off", 1000))
++			return -1;
++		v = 0x22222222;
++		a6_write(tpa, &v, 4);
++		wr[5] = 0x5ec0ff00;
++		rc = a6_ring(g, wr, 6, NULL, 1000);
++		a6_read(tpa, &v, 4);
++		a6_log("A618 [29] word %x (want 5ec0ff00) %s\n", v, v == 0x5ec0ff00 ? "OUT OF SECURE MODE" : "MISSING");
++		return rc || v != 0x5ec0ff00 ? -1 : 0;
++	}
++	if (a6_a618_secvid) {
++		wr32(GREG(RBBM_SECVID_TRUST_CNTL), 0);
++		a6_log("A618 [29] no zap: RBBM_SECVID_TRUST_CNTL = 0 (davincisecvid=1)\n");
++	} else {
++		a6_log("A618 [29] no zap (davincizap=%u): CP stays in secure mode\n", a6_a618_zap);
++	}
++	return 0;
++}
++
++static int a618_power_up(struct a6_gpu *g)
++{
++	if (a618_power_cx() || a618_gmu_boot(g) || a618_gmu_hfi(g))
++		return -1;
++	if (a618_smmu_clk() || a618_smmu_pick(GPU_SID, &g->gpu_smr, &g->gpu_cb, g->gmu_cb))
++		return -1;
++	map_gpu_low(g);				/* pool at 0x10000000, panel (0x9c000000) at 0x20000000, 2 MB blocks */
++	/* [23] the GPU's own bank: T0SZ 25 (39-bit iovas, as a6_unmap_high leaves it), non-cacheable walks */
++	if (a618_bank(g->gpu_smr, g->gpu_cb, a6_pool_pa(g, A6_OFF_GT_L1), GPU_SID, 25u | (1u << 23), TCR2_VAL))
++		return -1;
++	return a618_cp_init(g, false);
++}
++
+ int a6_power_up(struct a6_gpu *g)
+ {
++	if (a6_a618)
++		return a618_power_up(g);
+ 	if (power_cx() || gmu_boot(g) || gmu_hfi(g) || gpu_cp(g))
+ 		return -1;
+ 	return 0;
+diff --git a/bsd/dev/sweet_a6xx.h b/bsd/dev/sweet_a6xx.h
+index e4f04ef..ef28c57 100644
+--- a/bsd/dev/sweet_a6xx.h
++++ b/bsd/dev/sweet_a6xx.h
+@@ -48,11 +48,22 @@
+ #define A6_RING_SIZE		0x8000u
+ #define A6_RING_DW		(A6_RING_SIZE / 4)
+ 
+-#define A6_FB_PA		0x9d000000ull
++/*
++ * Board values the kernel may switch at boot (a6_select_a618, boot-arg davincigpu=1, patch 0155):
++ * the defaults are the author's Adreno 640 ones, unchanged.
++ */
++extern uint64_t a6_fb_pa;		/* 0x9d000000 (RMX1931) ; davinci 0x9c000000 */
++extern uint32_t a6_gpu_id;		/* 640 ; 618 */
++extern uint32_t a6_chip_id;		/* 0x06040001 ; 0x06010800 */
++extern uint32_t a6_gmem_bytes;		/* 1 MB ; 512 KB */
++extern uint32_t a6_hbb;			/* highest bank bit: 15 ; 14 */
++extern uint32_t a6_ubwc_version;	/* 3 ; 2 */
++extern uint32_t a6_ubwc_swizzle;	/* level 2 + 3 (6) on both */
++#define A6_FB_PA		a6_fb_pa
+ #define A6_FB_SIZE		0xa00000ull	/* mapped for the GPU: 5 x 2 MB */
+ 
+-#define A6_GPU_ID		640
+-#define A6_CHIP_ID		0x06040001ull
++#define A6_GPU_ID		a6_gpu_id
++#define A6_CHIP_ID		a6_chip_id
+ 
+ struct a6_gpu {
+ 	uint64_t pool_pa;
+@@ -73,6 +84,9 @@ void a6_delay_ms(unsigned ms);
+ void a6_delay_us(unsigned us);
+ void a6_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+ void a6_smc(uint64_t x[8]);				/* x0..x7 in, x0..x3 out */
++#ifdef KERNEL
++void a6_smc8(uint64_t x[8]);				/* x0..x7 in and out (A618 zap: SCM INTERRUPTED resume, x6) */
++#endif
+ const uint8_t *a6_firmware(const char *name, uint32_t *len);	/* NULL if missing */
+ uint64_t a6_pt_extra(uint32_t n);	/* PA of the nth 4K page table beyond the pool's arena; 0 = none */
+ 
+@@ -156,15 +170,28 @@ uint32_t a6_blit_ib(const struct a6_gpu *g, const struct a6_blit *b, uint32_t *d
+ #define A6_CP_SET_SECURE_MODE	0x66
+ #define A6_CP_MEMCPY		0x75
+ 
+-/* Register/state access for status and dumps */
+-#define A6_GPU_BASE		0x02c00000ull
++/* Register/state access for status and dumps (SM8150 defaults; SM7150 after a6_select_a618) */
++extern uint64_t a6_gpu_base, a6_gpucc_base, a6_smmu_base;
++#define A6_GPU_BASE		a6_gpu_base
+ #define A6_GREG(o)		(A6_GPU_BASE + 4ull * (o))
+-#define A6_GPUCC		0x02c90000ull
+-#define A6_SMMU			0x02ca0000ull
++#define A6_GPUCC		a6_gpucc_base
++#define A6_SMMU			a6_smmu_base
+ #define A6_SMMU_CB(n)		(A6_SMMU + 0x8000 + 0x1000ull * (n))
+ #define A6_FSR_FAULT		0xc00001feu
+ #define A6_GMEM_LOG_OFF		0x91000ull
+ #define A6_GMU_LOG_VA		0x60001000u
+ #define A6_GMU_LOG_SIZE		0x4000u
+ 
++/*
++ * Adreno 618 (Xiaomi Mi 9T davinci, SM7150), patch 0155, boot-arg davincigpu=1: the same core with the
++ * SM7150 addresses and the A618's legacy GMU path (raw a618_gmu.bin in the ITCM, HFI v1, OOB 16/24,
++ * SPTPRAC), the sequences proven on the phone by the davinci probe shim on 27/11/2026 (init BABEFACE,
++ * GX on, SQE + ME_INIT, CAFEF00D written by the GPU). Call a6_select_a618 before a6_power_up.
++ */
++extern int a6_a618;
++extern uint32_t a6_a618_zap;		/* 1 (default): zap shader if TZ supports PAS 13; 0: never */
++extern uint32_t a6_a618_secvid;		/* 1: without zap, RBBM_SECVID_TRUST_CNTL = 0 (Linux's -ENODEV path) */
++extern uint32_t a6_a618_speedbin;	/* fuse bin read by a6_power_up (128 on the Mi 9T: 610 MHz max) */
++void a6_select_a618(void);
++
+ #endif
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index 1765fc2..d3f2434 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -68,6 +68,7 @@ static vm_offset_t pt_kva;
+ static uint64_t pt_pa;
+ static volatile bool gpu_ready;
+ static bool gpu_enabled_arg;
++static bool gpu_a618_use;		/* davincigpuuse=1: the A618 is handed over once up (0155) */
+ static bool gpu_ddr_arg = true;
+ static LCK_GRP_DECLARE(sweet_gpu_grp, "sweet_gpu");
+ static LCK_MTX_DECLARE(sweet_gpu_lock, &sweet_gpu_grp);
+@@ -213,6 +214,32 @@ a6_smc(uint64_t x[8])
+ 	sweet_smc(x);
+ }
+ 
++/* All eight registers back: the A618 zap needs x6 to resume an INTERRUPTED SCM call (qcom_scm-smc.c:44-55). */
++void
++a6_smc8(uint64_t x[8])
++{
++	register uint64_t x0 __asm__("x0") = x[0];
++	register uint64_t x1 __asm__("x1") = x[1];
++	register uint64_t x2 __asm__("x2") = x[2];
++	register uint64_t x3 __asm__("x3") = x[3];
++	register uint64_t x4 __asm__("x4") = x[4];
++	register uint64_t x5 __asm__("x5") = x[5];
++	register uint64_t x6 __asm__("x6") = x[6];
++	register uint64_t x7 __asm__("x7") = x[7];
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++	    :
++	    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	x[0] = x0;
++	x[1] = x1;
++	x[2] = x2;
++	x[3] = x3;
++	x[4] = x4;
++	x[5] = x5;
++	x[6] = x6;
++	x[7] = x7;
++}
++
+ const uint8_t *
+ a6_firmware(const char *name, uint32_t *len)
+ {
+@@ -264,14 +291,21 @@ gpu_thread(void *arg __unused, wait_result_t wr __unused)
+ 	gpu_bus_vote();
+ 	lck_mtx_lock(&sweet_gpu_lock);
+ 	int rc = a6_power_up(&gpu);
+-	if (!rc) {
++	bool use = !rc && (!a6_a618 || gpu_a618_use);
++	if (use) {
+ 		a6_unmap_high(&gpu);
+ 		gpu_ready = true;
+ 	}
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	a6_log("bring-up %s in %llu ms (pool 0x%llx)\n", rc ? "FAILED" : "done, GPU ready", ns / 1000000,
+-	    gpu.pool_pa);
++	if (a6_a618) {
++		a6_log("A618 bring-up %s in %llu ms (pool 0x%llx)%s\n", rc ? "FAILED" : "done", ns / 1000000, gpu.pool_pa,
++		    rc ? "" : use ? ": GPU ready, used (davincigpuuse=1)" :
++		    ": GPU NOT used, display and Metal stay on the CPU (davincigpuuse=0)");
++	} else {
++		a6_log("bring-up %s in %llu ms (pool 0x%llx)\n", rc ? "FAILED" : "done, GPU ready", ns / 1000000,
++		    gpu.pool_pa);
++	}
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+@@ -279,8 +313,33 @@ gpu_thread(void *arg __unused, wait_result_t wr __unused)
+ void
+ sweet_gpu_init(void)
+ {
+-	uint32_t on = 0;
++	uint32_t on = 0, dav = 0;
+ 	PE_parse_boot_argn("sweetgpu", &on, sizeof(on));
++	/*
++	 * davincigpu=1 (patch 0155): the Mi 9T's Adreno 618 (SM7150) instead of the Adreno 640, brought up even
++	 * with sweetgpu=0 (which keeps SweetFramebuffer as without GPU). davincigpuuse=1 (default 0) then hands it
++	 * to the display/Metal paths; davincizap=0 skips the zap shader; davincisecvid=1 clears
++	 * RBBM_SECVID_TRUST_CNTL when there is no zap.
++	 */
++	PE_parse_boot_argn("davincigpu", &dav, sizeof(dav));
++	if (dav) {
++		uint32_t v;
++		a6_select_a618();
++		v = 1;
++		PE_parse_boot_argn("davincizap", &v, sizeof(v));
++		a6_a618_zap = v;
++		v = 0;
++		PE_parse_boot_argn("davincisecvid", &v, sizeof(v));
++		a6_a618_secvid = v;
++		v = 0;
++		PE_parse_boot_argn("davincigpuuse", &v, sizeof(v));
++		gpu_a618_use = (v != 0);
++		printf("SWEET GPU: davincigpu=%u: Adreno 618 (SM7150) chip %x, GPU %llx, GPU_CC %llx, SMMU %llx, "
++		    "zap %u secvid %u use %u\n", dav, a6_chip_id, (unsigned long long)A6_GPU_BASE,
++		    (unsigned long long)A6_GPUCC, (unsigned long long)A6_SMMU, a6_a618_zap, a6_a618_secvid,
++		    gpu_a618_use ? 1u : 0u);
++		on = 1;
++	}
+ 	gpu_enabled_arg = (on != 0);
+ 	if (!on) {
+ 		return;
+diff --git a/iokit/Kernel/arm/SweetAccelerator.cpp b/iokit/Kernel/arm/SweetAccelerator.cpp
+index 10d7cf2..e46e03b 100644
+--- a/iokit/Kernel/arm/SweetAccelerator.cpp
++++ b/iokit/Kernel/arm/SweetAccelerator.cpp
+@@ -75,6 +75,8 @@ int sweet_gpu_pool_try_alloc(uint64_t bytes, uint64_t *pa);
+ int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
+ uint64_t sweet_gpu_pool_avail(void);
+ void sweet_gpu_pool_free(uint64_t pa, uint64_t bytes);
++/* bsd/dev/sweet_a6xx.c: the Adreno 640's values, or the Adreno 618's with davincigpu=1 (patch 0155) */
++extern uint32_t a6_gpu_id, a6_chip_id, a6_gmem_bytes, a6_hbb, a6_ubwc_version, a6_ubwc_swizzle;
+ }
+ 
+ #define SWEET_V2_OPEN_TYPE      0x4147  /* the darwin backend's default ('AG', as the AGX plugin's) */
+@@ -460,8 +462,8 @@ SweetAcceleratorUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
+ 		if (args->scalarOutputCount < 3) {
+ 			return kIOReturnBadArgument;
+ 		}
+-		out[0] = 640;
+-		out[1] = 0x06040001;
++		out[0] = a6_gpu_id;
++		out[1] = a6_chip_id;
+ 		out[2] = sweet_gpu_ready();
+ 		return kIOReturnSuccess;
+ 	case 1: {
+@@ -944,17 +946,18 @@ SweetAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t i
+ 	}
+ 	case NativeAdrenoMethodGetDeviceInfo: {
+ 		V2_OUT(NativeAdrenoAbiDeviceInfo);
+-		/* what bsd/dev/sweet_a6xx.c's hw_init programs: GMEM 1 MB at 0x100000, UBWC 3 (hbb 15, lvl 2+3 swizzle) */
+-		rp->chip_id = 0x06040001;
+-		rp->gmem_bytes = 0x100000;
++		/* what bsd/dev/sweet_a6xx.c's hw_init programs: A640 GMEM 1 MB at 0x100000, UBWC 3 (hbb 15, lvl 2+3
++		 * swizzle) ; A618 (davincigpu=1) GMEM 512 KB, UBWC 2 (hbb 14) */
++		rp->chip_id = a6_chip_id;
++		rp->gmem_bytes = a6_gmem_bytes;
+ 		rp->gmem_base = 0x100000;
+ 		rp->uche_trap_base = 0x1fffffffff000ULL;
+ 		rp->va_start = fWinBase;
+ 		rp->va_size = fWinSize;
+-		rp->highest_bank_bit = 15;
+-		rp->ubwc_swizzle = 0x6;
++		rp->highest_bank_bit = a6_hbb;
++		rp->ubwc_swizzle = a6_ubwc_swizzle;
+ 		rp->macrotile_mode = 0;
+-		rp->ubwc_version = 3;
++		rp->ubwc_version = a6_ubwc_version;
+ 		rp->flags = NativeAdrenoDeviceClientIova;
+ 		return kIOReturnSuccess;
+ 	}
