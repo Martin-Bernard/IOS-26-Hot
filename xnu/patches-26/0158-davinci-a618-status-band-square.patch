@@ -1,0 +1,422 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index f42051e..19a09d8 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -72,6 +72,10 @@ static bool gpu_a618_use;		/* davincigpuuse=1: the A618 is handed over once up (
+ static uint32_t sweet_panel_h = 2400;	/* panel rows the present fits into (PANEL_H): davinci 2340 (0156) */
+ static char gpu_summary[96];		/* davincigpu=1: bring-up result for SweetFramebuffer's 5 s line (0157) */
+ const char *sweet_gpu_summary(void);
++static volatile int gpu_a618_state;	/* davincigpu=1: 0 bring-up running, 1 OK, 2 FAILED (0158) */
++int sweet_gpu_a618_state(void);
++uint32_t sweet_gpu_panel_band(void);
++static bool gpu_present_sync = true;	/* davinci: SwapEnd waits for its blit (davincipresentsync=0: async) (0158) */
+ static bool gpu_ddr_arg = true;
+ static LCK_GRP_DECLARE(sweet_gpu_grp, "sweet_gpu");
+ static LCK_MTX_DECLARE(sweet_gpu_lock, &sweet_gpu_grp);
+@@ -302,6 +306,7 @@ gpu_thread(void *arg __unused, wait_result_t wr __unused)
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+ 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 	if (a6_a618) {
++		gpu_a618_state = rc ? 2 : 1;
+ 		if (rc) {
+ 			snprintf(gpu_summary, sizeof(gpu_summary), "A618 FAILED at [%u] (%llu ms)", a6_a618_step,
+ 			    ns / 1000000);
+@@ -345,6 +350,9 @@ sweet_gpu_init(void)
+ 		v = 0;
+ 		PE_parse_boot_argn("davincigpuuse", &v, sizeof(v));
+ 		gpu_a618_use = (v != 0);
++		v = 1;
++		PE_parse_boot_argn("davincipresentsync", &v, sizeof(v));
++		gpu_present_sync = (v != 0);
+ 		/*
+ 		 * 0156: the present (palier 6, sweetfb_direct=1) switches the panel to 4352-byte rows; SweetFramebuffer maps
+ 		 * that much only with sweetgpu=1 (SweetFramebuffer.cpp start, 4352 x rows bzero'd at the switch): without
+@@ -412,6 +420,16 @@ sweet_gpu_summary(void)
+ 	return gpu_summary[0] ? gpu_summary : "A618 bring-up running or not started";
+ }
+ 
++/* -1 unless davincigpu=1; then 0 while the A618 bring-up runs, 1 OK, 2 FAILED (SweetFramebuffer's square, 0158). */
++int
++sweet_gpu_a618_state(void)
++{
++	if (!a6_a618) {
++		return -1;
++	}
++	return gpu_a618_state;
++}
++
+ /* ---- hangs and resets (all with sweet_gpu_lock held) ---- */
+ 
+ /*
+@@ -697,8 +715,27 @@ present_wait_locked(uint32_t k, const char *why)
+ 	}
+ 	return 0;
+ }
++/*
++ * davinci (0158): rows kept at the bottom of the panel for SweetFramebuffer's status band (console tail and the
++ * SWEET FB line, drawn by the CPU): the present fits the frame above them, so the GPU never writes there.
++ * davinciband=<rows> (default 168, 0 = none); parsed here, not in sweet_gpu_init, so that AppleCLCD::start
++ * gets the same value whatever the init order. 0 without davincigpu=1 (other phones unchanged).
++ */
++uint32_t
++sweet_gpu_panel_band(void)
++{
++	static int band_rows = -1;
++	if (band_rows < 0) {
++		uint32_t dav = 0, v = 168;
++		PE_parse_boot_argn("davincigpu", &dav, sizeof(dav));
++		PE_parse_boot_argn("davinciband", &v, sizeof(v));
++		band_rows = (dav != 0 && v <= 600) ? (int)v : 0;
++	}
++	return (uint32_t)band_rows;
++}
++
+ #define PANEL_W		1080
+-#define PANEL_H		sweet_panel_h	/* 2400 (RMX1931, Pixel 4) ; davinci 2340 (0156) */
++#define PANEL_H		(sweet_panel_h - sweet_gpu_panel_band())	/* 2400 (RMX1931, Pixel 4) ; davinci 2340 (0156) - band (0158) */
+ #define DISPLAY_DIM_OFF		0x410000ULL	/* 256 x 16x16 (64B pitch) black alpha tiles for backlight dimming */
+ #define DISPLAY_DIM_TILE	16u
+ #define DISPLAY_DIM_PITCH	(DISPLAY_DIM_TILE * 4)
+@@ -921,6 +958,14 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+ 		gpu_owner_locked(present_fence[k], 0);
+ 		rc = present_fence[k] ? 0 : -1;
+ 		present_next++;
++		/*
++		 * davinci (0158): CoreAnimation renders on the CPU there (no Metal client in the ring) and may draw the
++		 * next frame into this surface as soon as SwapEnd returns: a blit still queued would read a half-redrawn
++		 * frame (torn, mixed frames). Wait for this blit (a few ms) unless davincipresentsync=0.
++		 */
++		if (rc == 0 && a6_a618 && gpu_present_sync) {
++			rc = present_wait_locked(k, "present (sync)");
++		}
+ 	}
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+ 	uint64_t t2 = mach_absolute_time();
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 30bcc22..1618676 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -50,6 +50,11 @@ int sweet_gpu_present(int slot, uintptr_t kva, uint32_t offset, uint32_t w, uint
+ 	uint32_t *out_dw, uint32_t *out_dh);
+ void sweet_gpu_panel_stride(uint32_t stride);
+ const char *sweet_gpu_summary(void);	/* "" except davincigpu=1 (0157): "A618 OK ..." / "A618 FAILED at [N] ..." */
++int sweet_gpu_a618_state(void);		/* -1 not davinci, 0 bring-up running, 1 OK, 2 FAILED (0158) */
++uint32_t sweet_gpu_panel_band(void);	/* davinci: bottom rows the GPU present leaves to the status band (0158) */
++uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);	/* bsd/dev/sweet_ufs.c: console log ring */
++uint64_t sweet_log_position(void);
++extern unsigned char iso_font[256 * 16];	/* osfmk/console/video_console.c (iso_font.c): 8x16, bit 0 = left */
+ extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;
+ extern volatile uint32_t sweet_backlight_alpha;
+ }
+@@ -68,6 +73,7 @@ extern volatile uint32_t sweet_backlight_alpha;
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+ #include <sys/proc.h>
++#include <libkern/libkern.h>	/* snprintf, strlcpy (0158) */
+ 
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+@@ -156,6 +162,14 @@ public:
+ 	bool          fPowerOff;	/* RequestPowerChange(0) */
+ 	bool          fGPU;		/* panel switched to the GPU's stride; frames scaled to fit */
+ 	uint32_t      fFadeStep;	/* fade-out steps done while off */
++	/* davinci (0158): status band at the bottom of the panel and the bring-up square, drawn by the CPU */
++	bool          fDavinci;	/* davincigpu=1 */
++	uint32_t      fBand;		/* bottom rows no frame is copied into (sweet_gpu_panel_band) */
++	bool          fBandRedraw;	/* panel cleared: draw the band at the next tick */
++	bool          fSquareDone;
++	uint64_t      fFirstSwapAbs;	/* first SwapEnd: the display server is up */
++	uint64_t      fTenSecAbs;
++	char          fBandText[224];	/* latest SWEET FB 5 s line, drawn at scale 2 */
+ 
+ 	void fillDiag(struct sweet_diag_display *out);
+ 	int  setPresentMode(const char *mode);
+@@ -168,6 +182,10 @@ public:
+ 	void present(const uint8_t *rec);
+ 	bool presentGPU(const uint8_t *rec);
+ 	void copyRow(uint32_t x, uint32_t y, const uint32_t *src, uint32_t n);
++	uint32_t stateColor(void);
++	void drawBand(void);
++	void drawSquare(uint32_t argb);
++	void statusTick(uint64_t count, uint64_t now);
+ };
+ 
+ static AppleCLCD *gMainFB;
+@@ -253,6 +271,14 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetgpu", &gpu, sizeof(gpu));
+ 	uint32_t mapRowBytes = gpu && fRowBytes < SWEET_FB_GPU_ROWBYTES ? SWEET_FB_GPU_ROWBYTES : fRowBytes;
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, mapRowBytes, SWEET_FB_FORMAT_BGRA);
++	uint32_t dav = 0;
++	PE_parse_boot_argn("davincigpu", &dav, sizeof(dav));
++	fDavinci = (dav != 0);
++	fBand = fDavinci ? sweet_gpu_panel_band() : 0;
++	if (fBand >= fHeight / 2) {
++		fBand = 0;
++	}
++	strlcpy(fBandText, "SWEET FB: first 5 s line not printed yet", sizeof(fBandText));
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fPresentLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+@@ -323,8 +349,12 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		 * last lines of the console say it without reading the boot log */
+ 		const char *gs = sweet_gpu_summary();
+ 		if (gs != NULL && gs[0] != 0) {
+-			IOLog("SWEET FB: 5s: %llu swaps (%llu.%llu fps), %llu panel copies by the %s, avg copy %llu us ; %s\n",
++			/* 0158: the same line also goes to the status band, at scale 2 */
++			snprintf(fb->fBandText, sizeof(fb->fBandText),
++			    "SWEET FB: 5s: %llu swaps (%llu.%llu fps), %llu panel copies by the %s, avg copy %llu us ; %s",
+ 			    swaps, swaps / 5, (swaps * 2) % 10, presents, fb->fGPU ? "GPU" : "CPU", avg_us, gs);
++			IOLog("%s\n", fb->fBandText);
++			fb->fBandRedraw = true;
+ 		} else if (swaps || presents) {
+ 			IOLog("SWEET FB: 5s: %llu swaps (%llu.%llu fps), %llu panel copies, avg copy %llu us\n",
+ 			    swaps, swaps / 5, (swaps * 2) % 10, presents, avg_us);
+@@ -388,6 +418,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		IOLockUnlock(fb->fLock);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
++	if (fb->fDavinci) {
++		fb->statusTick(count, now);
++	}
+ }
+ 
+ void
+@@ -437,6 +470,9 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	fLastSwapAbs = now;
+ 	fSwapRingAbs[fSwapRingIdx & 127u] = now;
+ 	fSwapRingIdx++;
++	if (fFirstSwapAbs == 0) {
++		fFirstSwapAbs = now;
++	}
+ 	if (fDirectPresent && !fForceCPU && fFlushTicks == 1 && !fPowerOff && sweet_gpu_ready()) {
+ 		fDirty = false;
+ 		direct = true;
+@@ -636,12 +672,18 @@ AppleCLCD::presentGPU(const uint8_t *rec)
+ 		fRowBytes = SWEET_FB_GPU_ROWBYTES;
+ 		bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
+ 		fGPU = true;
++		fBandRedraw = true;
+ 		IOLockUnlock(fLock);
+ 		IOLog("SWEET FB: frames now scaled to fit by the GPU (panel stride %u)\n", fRowBytes);
+ 	}
+ 	static int always_clean = -1;
+ 	if (always_clean < 0) {
+-		uint32_t v = 0;
++		/*
++		 * davinci (0158): CoreAnimation renders on the CPU there and does not always IOSurfaceLock the
++		 * surface it draws into (SweetSurface marks it dirty only on lock/unlock): unwritten cache lines
++		 * would reach the GPU as stale 64-byte runs. Clean every frame by default (sweetfb_alwaysclean=0: off).
++		 */
++		uint32_t v = fDavinci ? 1 : 0;
+ 		PE_parse_boot_argn("sweetfb_alwaysclean", &v, sizeof(v));
+ 		always_clean = (int)(v != 0);
+ 	}
+@@ -673,10 +715,16 @@ AppleCLCD::present(const uint8_t *rec)
+ 	if (!fConsolePaused) {
+ 		int quiet = 0;
+ 		fConsolePaused = true;
+-		if (PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
++		/*
++		 * davinci (0158): with the status band the console stops drawing too. It drew with the boot stride
++		 * (4320) into a panel the GPU path switches to 4352-byte rows (sheared text), and its scroll moved the
++		 * whole panel, iOS frame included, until the next present. Its last lines go to the band instead.
++		 */
++		if ((PE_parse_boot_argn("sweetfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) || fBand != 0) {
+ 			/* Not PE_initialize_console(kPEDisableScreen): its console switch
+ 			 * writes the read-only-late cons_ops_index and panics. */
+ 			sweet_console_muted = 1;
++			fBandRedraw = true;
+ 		}
+ 	}
+ 
+@@ -697,6 +745,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		sweet_display_fit_w = 0;        /* touch back to the crop mapping */
+ 		sweet_display_fit_x = sweet_display_fit_y = sweet_display_fit_h = 0;
+ 		bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
++		fBandRedraw = true;
+ 	}
+ 
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+@@ -764,6 +813,9 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (h > (int32_t)fHeight - dy) {
+ 			h = (int32_t)fHeight - dy;
+ 		}
++		if (h > (int32_t)(fHeight - fBand) - dy) {
++			h = (int32_t)(fHeight - fBand) - dy;	/* davinci: the status band stays (0158) */
++		}
+ 		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+ 		    (uint64_t)(sx + w) * 4;
+ 		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
+@@ -781,6 +833,172 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ }
+ 
++/*
++ * davinci (0158): what the phone's screen says without reading the boot log.
++ * - Status band, the bottom fBand rows (davinciband=, default 168), which neither the GPU present (it fits the
++ *   frame above them) nor the CPU copy writes: the last 2 console lines (8x16, grey), then the latest SWEET FB
++ *   5 s line at scale 2 (16x32), wrapped over 3 lines, in the colour of the square, then the frame counters.
++ *   Redrawn by the CPU every 0.5 s and after each 5 s line, with the panel's current stride (4320 on the CPU
++ *   path, 4352 once the GPU path switched it); the panel mapping is write-combined, no cache to clean.
++ * - Square, 120 x 120 at the top left, for 10 s from the first SwapEnd (the display server is up), redrawn
++ *   at each vsync: GREEN A618 OK and the last frame presented by the GPU, ORANGE A618 OK but the last frame
++ *   copied by the CPU, RED A618 FAILED, WHITE bring-up not finished. Then cleared and the frame shown again.
++ */
++#define SWEET_BAND_SMALL_LINES  2
++#define SWEET_BAND_BIG_LINES    3
++#define SWEET_SQUARE            120u
++#define SWEET_ARGB_BLACK        0xff000000u
++#define SWEET_ARGB_GREEN        0xff00e000u
++#define SWEET_ARGB_ORANGE       0xffff8c00u
++#define SWEET_ARGB_RED          0xffff0000u
++#define SWEET_ARGB_WHITE        0xffffffffu
++#define SWEET_ARGB_GREY         0xffb4b4b4u
++
++static void
++sweet_band_fill(uintptr_t pixels, uint32_t rowBytes, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb)
++{
++	for (uint32_t r = 0; r < h; r++) {
++		uint32_t *row = (uint32_t *)(pixels + (uint64_t)(y + r) * rowBytes) + x;
++		for (uint32_t c = 0; c < w; c++) {
++			row[c] = argb;
++		}
++	}
++}
++
++/* Text at (x, y) in iso_font glyphs scaled by `scale`, up to column maxw (pixels). Returns the characters drawn. */
++static uint32_t
++sweet_band_text(uintptr_t pixels, uint32_t rowBytes, uint32_t x, uint32_t y, uint32_t maxw, const char *t,
++    uint32_t len, uint32_t scale, uint32_t argb)
++{
++	uint32_t cw = 8 * scale, n = 0;
++	for (; n < len && x + cw <= maxw; n++, x += cw) {
++		unsigned char ch = (unsigned char)t[n];
++		if (ch < 0x20 || ch > 0x7e) {
++			ch = ' ';
++		}
++		const unsigned char *g = iso_font + (uint32_t)ch * 16;
++		for (uint32_t r = 0; r < 16 * scale; r++) {
++			uint32_t *row = (uint32_t *)(pixels + (uint64_t)(y + r) * rowBytes) + x;
++			uint32_t bits = g[r / scale];
++			for (uint32_t c = 0; c < cw; c++) {
++				row[c] = (bits & (1u << (c / scale))) ? argb : SWEET_ARGB_BLACK;
++			}
++		}
++	}
++	return n;
++}
++
++uint32_t
++AppleCLCD::stateColor(void)
++{
++	int st = sweet_gpu_a618_state();
++	if (st == 2) {
++		return SWEET_ARGB_RED;
++	}
++	if (st == 1) {
++		return fLastPresentGPU ? SWEET_ARGB_GREEN : SWEET_ARGB_ORANGE;
++	}
++	return SWEET_ARGB_WHITE;
++}
++
++void
++AppleCLCD::drawBand(void)
++{
++	char tail[1024];
++	const char *line[SWEET_BAND_SMALL_LINES] = { NULL, NULL };
++	uint32_t llen[SWEET_BAND_SMALL_LINES] = { 0, 0 };
++	char stats[96];
++
++	/* The console's last lines, from its log ring (the console itself no longer draws). */
++	uint64_t pos = sweet_log_position();
++	pos = pos > sizeof(tail) ? pos - sizeof(tail) : 0;
++	uint32_t end = sweet_log_copy(&pos, tail, sizeof(tail));
++	for (uint32_t k = SWEET_BAND_SMALL_LINES; k > 0 && end > 0;) {
++		while (end > 0 && (tail[end - 1] == '\n' || tail[end - 1] == '\r')) {
++			end--;
++		}
++		if (end == 0) {
++			break;
++		}
++		uint32_t start = end;
++		while (start > 0 && tail[start - 1] != '\n') {
++			start--;
++		}
++		k--;
++		line[k] = tail + start;
++		llen[k] = end - start;
++		end = start;
++	}
++	snprintf(stats, sizeof(stats), "GPU %llu / CPU %llu frames ; CPU: %s", fGpuPresents,
++	    fCpuPresents, sweet_fb_last_fallback);
++	uint32_t color = stateColor();
++
++	IOLockLock(fLock);
++	if (fPowerOff || fBand == 0 || fPixels == 0) {
++		IOLockUnlock(fLock);
++		return;
++	}
++	uint32_t rb = fRowBytes, y = fHeight - fBand;
++	sweet_band_fill(fPixels, rb, 0, y, fWidth, fBand, SWEET_ARGB_BLACK);
++	y += 2;
++	for (uint32_t k = 0; k < SWEET_BAND_SMALL_LINES && y + 16 <= fHeight; k++, y += 16) {
++		if (line[k] != NULL) {
++			sweet_band_text(fPixels, rb, 0, y, fWidth, line[k], llen[k], 1, SWEET_ARGB_GREY);
++		}
++	}
++	y += 4;
++	const char *t = fBandText;
++	uint32_t len = (uint32_t)strlen(fBandText);
++	for (uint32_t k = 0; k < SWEET_BAND_BIG_LINES && len > 0 && y + 32 <= fHeight; k++, y += 32) {
++		uint32_t n = sweet_band_text(fPixels, rb, 0, y, fWidth, t, len, 2, color);
++		if (n == 0) {
++			break;
++		}
++		t += n;
++		len -= n;
++	}
++	if (y + 32 <= fHeight) {
++		sweet_band_text(fPixels, rb, 0, y, fWidth, stats, (uint32_t)strlen(stats), 2,
++		    SWEET_ARGB_WHITE);
++	}
++	IOLockUnlock(fLock);
++}
++
++void
++AppleCLCD::drawSquare(uint32_t argb)
++{
++	IOLockLock(fLock);
++	if (!fPowerOff && fPixels != 0 && fWidth >= SWEET_SQUARE && fHeight > SWEET_SQUARE + fBand) {
++		sweet_band_fill(fPixels, fRowBytes, 0, 0, SWEET_SQUARE, SWEET_SQUARE, argb);
++	}
++	IOLockUnlock(fLock);
++}
++
++/* Each vsync with davincigpu=1 (not while the display is off). */
++void
++AppleCLCD::statusTick(uint64_t count, uint64_t now)
++{
++	/* the band only once the console stopped drawing (first present): before, its scroll would move it */
++	if (fBand != 0 && fConsolePaused && (fBandRedraw || (count % 30) == 0)) {
++		fBandRedraw = false;
++		drawBand();
++	}
++	uint64_t first = fFirstSwapAbs;
++	if (first == 0 || fSquareDone) {
++		return;
++	}
++	if (fTenSecAbs == 0) {
++		nanoseconds_to_absolutetime(10000000000ULL, &fTenSecAbs);
++	}
++	if (now - first < fTenSecAbs) {
++		drawSquare(stateColor());
++		return;
++	}
++	fSquareDone = true;
++	drawSquare(SWEET_ARGB_BLACK);
++	refreshBrightness();		/* the latest frame again over the square's place */
++}
++
+ bool
+ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
