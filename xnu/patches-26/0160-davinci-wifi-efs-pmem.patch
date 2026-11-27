@@ -1,0 +1,433 @@
+diff --git a/bsd/dev/sweet_pmem.c b/bsd/dev/sweet_pmem.c
+index c7fb5dd..0632604 100644
+--- a/bsd/dev/sweet_pmem.c
++++ b/bsd/dev/sweet_pmem.c
+@@ -76,6 +76,7 @@ struct pmem_rpmh {
+ };
+ #define PMEM_RPMH       _IOW('P', 5, struct pmem_rpmh)
+ extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
++extern int sweet_davinci_wifi(void);
+ 
+ #define PMEM_MAPS       16              /* 2 MB device windows, round robin */
+ #define PMEM_WIN        0x200000ULL
+@@ -112,9 +113,23 @@ static LCK_MTX_DECLARE(sweet_pmem_lock, &sweet_pmem_grp);
+ #define PMEM_ADSP_PA    0x9b200000ULL
+ #define PMEM_ADSP_END   0x9d000000ULL
+ 
++/*
++ * davinci (Mi 9T, SM7150) with boot-arg davinciwifi=1 (0160): its modem_region
++ * is 0x8b000000..0x93400000 (132 MiB, davinci-miui.dts modem_region@8b000000),
++ * 2 MiB aligned and below the RAM XNU manages there (from 0x100000000). That
++ * window only: on davinci the SM8150 ones would cover pil_video, cdsp and
++ * pil_adsp (0x95700000, not 2 MiB aligned).
++ */
++#define PMEM_DAVINCI_MPSS_PA    0x8b000000ULL
++#define PMEM_DAVINCI_MPSS_END   0x93400000ULL
++static bool pm_davinci_wifi;
++
+ static inline bool
+ pm_is_wcomb(uint64_t pa)
+ {
++	if (pm_davinci_wifi) {
++		return pa >= PMEM_DAVINCI_MPSS_PA && pa < PMEM_DAVINCI_MPSS_END;
++	}
+ 	return (pa >= PMEM_MPSS_PA && pa < PMEM_MPSS_END) ||
+ 	       (pa >= PMEM_ADSP_PA && pa < PMEM_ADSP_END);
+ }
+@@ -407,5 +422,10 @@ sweet_pmem_init(void)
+ 	}
+ 	devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "pmem");
+ 	printf("SWEET PMEM: /dev/pmem ready (major %d)\n", major);
++	if (sweet_davinci_wifi()) {
++		pm_davinci_wifi = true;
++		printf("SWEET PMEM: davinciwifi: write-combining 0x%llx..0x%llx (davinci modem_region) instead of the SM8150 windows\n",
++		    PMEM_DAVINCI_MPSS_PA, PMEM_DAVINCI_MPSS_END);
++	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index d4fd921..335955e 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -39,6 +39,9 @@
+ #include <pexpert/device_tree.h>
+ #include <libkern/libkern.h>
+ #include <machine/atomic.h>
++#include <sys/fcntl.h>
++#include <sys/vnode.h>
++#include <kern/kalloc.h>
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+@@ -112,6 +115,7 @@ static struct {
+ 	vm_offset_t dma;                        /* kernel VA of the DMA allocation */
+ 	uint64_t dma_pa;
+ 	uint8_t lun;
++	uint8_t part_lun;                       /* LUN of the named partition: the only one written */
+ 	uint8_t tag;
+ 	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
+ 	uint32_t secsize;                       /* logical sector size for the BSD layer */
+@@ -162,6 +166,15 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	uint64_t ucd_pa = su.dma_pa + DMA_UCD, bounce_pa = su.dma_pa + DMA_BOUNCE;
+ 
+ 	assert(len <= BOUNCE_SIZE);
++	/*
++	 * su.lun leaves the partition's LUN only while sweet_wifi_efs_seed()
++	 * reads the modem EFS (davinciwifi=1): there, nothing but TEST UNIT READY
++	 * and READ(10) goes out, never a data-out command.
++	 */
++	if (su.lun != su.part_lun && (write || (cdb[0] != 0x00 && cdb[0] != 0x28))) {
++		printf("SWEET UFS: refusing command 0x%02x to read-only LUN %u\n", cdb[0], su.lun);
++		return EPERM;
++	}
+ 	bzero(utrd, sizeof(*utrd));
+ 	bzero(ucd, sizeof(*ucd));
+ 
+@@ -287,7 +300,7 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
+ static int
+ ufs_write_blocks(uint64_t lba, uint32_t count)
+ {
+-	if (!su.writable || !su.nblocks || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
++	if (!su.writable || !su.nblocks || su.lun != su.part_lun || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
+ 	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
+ 	    count > su.nblocks - (lba - su.first_block) || lba + count - 1 > UINT32_MAX) {
+ 		printf("SWEET UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
+@@ -640,6 +653,31 @@ sweet_davinci(void)
+ 	return board;
+ }
+ 
++/*
++ * davinci Wi-Fi bring-up (patch 0160), boot-arg davinciwifi=0|1, default 0:
++ * without it nothing changes. With it, /dev/pmem maps davinci's modem_region
++ * write-combining (bsd/dev/sweet_pmem.c) and sweet_wifi_efs_seed() (below)
++ * copies the modem EFS partitions for wland's rmtfs, read-only, before launchd.
++ */
++int sweet_davinci_wifi(void);
++
++int
++sweet_davinci_wifi(void)
++{
++	static int wifi = -1;
++	if (wifi >= 0) {
++		return wifi;
++	}
++	uint32_t v = 0;
++	bool given = PE_parse_boot_argn("davinciwifi", &v, sizeof(v));
++	wifi = (given && v != 0) ? 1 : 0;
++	printf("SWEET WIFI: davinciwifi=%d (%s)\n", wifi, given ? "boot-arg davinciwifi" : "default");
++	if (wifi && !sweet_davinci()) {
++		printf("SWEET WIFI: davinciwifi=1 on a board that is not davinci: davinci modem window and EFS copy anyway\n");
++	}
++	return wifi;
++}
++
+ static int
+ sweet_ufs_init(void)
+ {
+@@ -676,6 +714,7 @@ sweet_ufs_init(void)
+ 	}
+ 	su.dma_pa = ptoa_64(pn);
+ 	su.lun = 0;
++	su.part_lun = su.lun;
+ 	su.secsize = DEV_BSIZE;
+ 
+ 	lck_mtx_lock(&sweet_ufs_lock);
+@@ -711,6 +750,7 @@ sweet_ufs_init(void)
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
++	(void)sweet_davinci_wifi();
+ 	sweet_log_start();
+ 	sweet_sample_start();
+ 	sweet_cpufreq_init();
+@@ -996,4 +1036,274 @@ sweet_ufs_rootdev(dev_t *dev)
+ 	*dev = su.bdev;
+ 	return 0;
+ }
++
++/*
++ * davinciwifi=1: first copies of the modem's EFS for wland's rmtfs
++ * (phone/wifi/rmtfs.c: RMTFS_DIR /var/local/fw/rmtfs, files modemst1.img,
++ * modemst2.img, fsg.img, fsc.img), read from the phone's own partitions.
++ * Mi 9T: LUN 5, 4 KiB blocks (ROM partition.xml + rawprogram5.xml: fsg 0x6
++ * +2048, fsc 0x806 +64, modemst1 0xa00 +2048, modemst2 0x1200 +2048); found
++ * here by GPT name, LUN 5 first then LUNs 0-4, never by address.
++ * Read only: while su.lun is not the partition's LUN, ufs_scsi() sends
++ * nothing but TEST UNIT READY and READ(10), ufs_write_blocks() refuses, and
++ * su.lun is back before sweet_ufs_lock is released. A copy that exists is
++ * kept, never replaced: the modem writes its EFS into these files from then
++ * on. Only a copy this function left unfinished (its ".<name>.seeding" marker
++ * still there, so wland never ran on it) is made again.
++ * Called once from bsdinit_task: root read-write, after the overlay, before launchd.
++ */
++#define EFS_DIR                 "/private/var/local/fw/rmtfs"
++#define EFS_NPARTS              4u
++#define EFS_MAX_BLOCKS          4096u           /* 16 MiB: anything larger is not an EFS partition */
++#define EFS_CHUNK_BLOCKS        64u             /* 256 KiB per READ(10) */
++#define EFS_NO_LUN              0xffu
++
++static const struct {
++	const char *name;
++	uint32_t blocks;                        /* Mi 9T size in 4 KiB blocks (partition.xml) */
++} efs_parts[EFS_NPARTS] = {
++	{ "modemst1", 2048 }, { "modemst2", 2048 }, { "fsg", 2048 }, { "fsc", 64 },
++};
++
++static struct {
++	uint8_t lun;
++	uint64_t first, nblocks;
++} efs_found[EFS_NPARTS];
++
++extern int sweet_ensure_dir_mode(const char *path, mode_t mode);
++extern int sweet_vfs_unlink(const char *path);
++void sweet_wifi_efs_seed(void);
++
++/* sweet_ufs_lock held, su.lun on lun: note the EFS partitions in its GPT. */
++static void
++efs_scan_gpt(uint8_t lun)
++{
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	if (ufs_read_blocks(1, 1) != 0 || memcmp(b, "EFI PART", 8) != 0) {
++		printf("SWEET WIFI: efs: LUN %u: no GPT\n", lun);
++		return;
++	}
++	uint64_t entry_lba;
++	uint32_t nent, esz;
++	memcpy(&entry_lba, b + 72, 8);
++	memcpy(&nent, b + 80, 4);
++	memcpy(&esz, b + 84, 4);
++	if (esz != 128 || nent == 0 || nent > BOUNCE_SIZE / 128 ||
++	    ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK) != 0) {
++		printf("SWEET WIFI: efs: LUN %u: GPT entries %u x %u not read\n", lun, nent, esz);
++		return;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		const uint8_t *e = b + i * esz;
++		char name[37];
++		unsigned c;
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		name[c] = 0;
++		for (unsigned k = 0; k < EFS_NPARTS; k++) {
++			uint64_t first, last;
++			if (efs_found[k].lun != EFS_NO_LUN || strcmp(name, efs_parts[k].name) != 0) {
++				continue;
++			}
++			memcpy(&first, e + 32, 8);
++			memcpy(&last, e + 40, 8);
++			if (last < first) {
++				continue;
++			}
++			efs_found[k].lun = lun;
++			efs_found[k].first = first;
++			efs_found[k].nblocks = last - first + 1;
++		}
++	}
++}
++
++/* Copy partition k into path (created here, O_EXCL: never over a file). 0 or an errno. */
++static int
++efs_copy(unsigned k, const char *path, uint8_t *buf, uint32_t *fnv, bool *blank)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	uint32_t h = 0x811c9dc5u;               /* FNV-1a 32 */
++	bool all_blank = true;
++	int err = vnode_open(path, O_CREAT | O_EXCL | FWRITE, 0644, 0, &vp, ctx);
++
++	for (uint64_t done = 0; !err && done < efs_found[k].nblocks;) {
++		uint32_t n = (uint32_t)MIN((uint64_t)EFS_CHUNK_BLOCKS, efs_found[k].nblocks - done);
++		lck_mtx_lock(&sweet_ufs_lock);
++		su.lun = efs_found[k].lun;
++		err = ufs_read_blocks(efs_found[k].first + done, n);
++		if (!err) {
++			memcpy(buf, (const void *)(su.dma + DMA_BOUNCE), n * UFS_BLOCK);
++		}
++		su.lun = su.part_lun;
++		lck_mtx_unlock(&sweet_ufs_lock);
++		if (err) {
++			break;
++		}
++		for (uint32_t i = 0; i < n * UFS_BLOCK; i++) {
++			h = (h ^ buf[i]) * 0x01000193u;
++			if (buf[i] != 0x00 && buf[i] != 0xff) {
++				all_blank = false;
++			}
++		}
++		int resid = 0;
++		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)buf, (int)(n * UFS_BLOCK), (off_t)(done * UFS_BLOCK),
++		    UIO_SYSSPACE, IO_UNIT | IO_SYNC, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (!err && resid) {
++			err = EIO;
++		}
++		done += n;
++	}
++	if (vp != NULLVP) {
++		(void)vnode_close(vp, FWRITE, ctx);
++	}
++	*fnv = h;
++	*blank = all_blank;
++	return err;
++}
++
++void
++sweet_wifi_efs_seed(void)
++{
++	static const uint8_t luns[] = { 5, 0, 1, 2, 3, 4 };
++	static char path[96], mark[96];
++	vfs_context_t ctx = vfs_context_kernel();
++	bool need[EFS_NPARTS], redo[EFS_NPARTS];
++	unsigned missing = 0, copied = 0, kept = 0, failed = 0;
++
++	if (!sweet_davinci_wifi()) {
++		return;
++	}
++	if (!su.ready) {
++		printf("SWEET WIFI: efs: UFS not ready, no copy\n");
++		return;
++	}
++	int derr = sweet_ensure_dir_mode(EFS_DIR, 0755);
++	for (unsigned k = 0; k < EFS_NPARTS; k++) {
++		vnode_t vp = NULLVP;
++		uint64_t size = 0;
++		snprintf(path, sizeof(path), EFS_DIR "/%s.img", efs_parts[k].name);
++		snprintf(mark, sizeof(mark), EFS_DIR "/.%s.seeding", efs_parts[k].name);
++		bool have = vnode_lookup(path, 0, &vp, ctx) == 0;
++		if (have) {
++			struct vnode_attr va;
++			VATTR_INIT(&va);
++			VATTR_WANTED(&va, va_data_size);
++			if (vnode_getattr(vp, &va, ctx) == 0) {
++				size = va.va_data_size;
++			}
++			vnode_put(vp);
++		}
++		redo[k] = false;
++		vp = NULLVP;
++		if (have && vnode_lookup(mark, 0, &vp, ctx) == 0) {
++			vnode_put(vp);
++			redo[k] = true;
++		}
++		need[k] = !have || redo[k];
++		if (need[k]) {
++			missing++;
++		} else {
++			printf("SWEET WIFI: efs %s deja present (%llu octets), garde\n", efs_parts[k].name, size);
++			kept++;
++		}
++		efs_found[k].lun = EFS_NO_LUN;
++	}
++	if (missing == 0) {
++		printf("SWEET WIFI: efs: 0 copies, %u gardees, 0 echecs (%s)\n", kept, EFS_DIR);
++		return;
++	}
++
++	/* GPTs, read only (ufs_scsi() refuses anything else off the partition's LUN). */
++	lck_mtx_lock(&sweet_ufs_lock);
++	for (unsigned i = 0; i < sizeof(luns); i++) {
++		static const uint8_t tur[6] = { 0x00 };
++		bool all = true;
++		int err = 0;
++		for (unsigned k = 0; k < EFS_NPARTS; k++) {
++			if (need[k] && efs_found[k].lun == EFS_NO_LUN) {
++				all = false;
++			}
++		}
++		if (all) {
++			break;
++		}
++		su.lun = luns[i];
++		/* The first command to a LUN may report a unit attention. */
++		for (int t = 0; t < 3 && (err = ufs_scsi(tur, sizeof(tur), 0, false)); t++) {
++		}
++		if (err) {
++			printf("SWEET WIFI: efs: LUN %u not ready (%d)\n", luns[i], err);
++		} else {
++			efs_scan_gpt(luns[i]);
++		}
++	}
++	su.lun = su.part_lun;
++	lck_mtx_unlock(&sweet_ufs_lock);
++
++	uint8_t *buf = kalloc_data(EFS_CHUNK_BLOCKS * UFS_BLOCK, Z_WAITOK);
++	if (buf == NULL) {
++		printf("SWEET WIFI: efs: no memory, no copy\n");
++		return;
++	}
++	for (unsigned k = 0; k < EFS_NPARTS; k++) {
++		const char *nm = efs_parts[k].name;
++		vnode_t mvp = NULLVP;
++		uint32_t fnv = 0;
++		bool blank = false;
++		if (!need[k]) {
++			continue;
++		}
++		snprintf(path, sizeof(path), EFS_DIR "/%s.img", nm);
++		snprintf(mark, sizeof(mark), EFS_DIR "/.%s.seeding", nm);
++		if (efs_found[k].lun == EFS_NO_LUN) {
++			printf("SWEET WIFI: efs %s: no GPT partition of that name (LUN 5, 0-4), no copy\n", nm);
++			failed++;
++			continue;
++		}
++		if (efs_found[k].nblocks == 0 || efs_found[k].nblocks > EFS_MAX_BLOCKS) {
++			printf("SWEET WIFI: efs %s LUN %u: %llu blocs refused (max %u), no copy\n", nm,
++			    efs_found[k].lun, efs_found[k].nblocks, EFS_MAX_BLOCKS);
++			failed++;
++			continue;
++		}
++		if (efs_found[k].nblocks != efs_parts[k].blocks) {
++			printf("SWEET WIFI: efs %s LUN %u: %llu blocs, %u in the Mi 9T ROM; copied anyway\n", nm,
++			    efs_found[k].lun, efs_found[k].nblocks, efs_parts[k].blocks);
++		}
++		/* The marker first: a copy cut short is made again next boot, a finished one never. */
++		int err = vnode_open(mark, O_CREAT | FWRITE, 0600, 0, &mvp, ctx);
++		if (!err) {
++			(void)vnode_close(mvp, FWRITE, ctx);
++			if (redo[k]) {
++				err = sweet_vfs_unlink(path);   /* our own unfinished copy */
++			}
++		}
++		if (!err) {
++			err = efs_copy(k, path, buf, &fnv, &blank);
++		}
++		if (err) {
++			printf("SWEET WIFI: efs %s LUN %u lba 0x%llx %llu blocs -> %s: echec %d\n", nm,
++			    efs_found[k].lun, efs_found[k].first, efs_found[k].nblocks, path, err);
++			failed++;
++			continue;
++		}
++		int uerr = sweet_vfs_unlink(mark);
++		printf("SWEET WIFI: efs %s LUN %u lba 0x%llx %llu blocs -> %s (fnv1a 0x%08x%s%s)\n", nm,
++		    efs_found[k].lun, efs_found[k].first, efs_found[k].nblocks, path, fnv,
++		    blank ? ", vide" : "", redo[k] ? ", copie inachevee refaite" : "");
++		if (uerr) {
++			printf("SWEET WIFI: efs %s: marker %s not removed (%d)\n", nm, mark, uerr);
++		}
++		copied++;
++	}
++	kfree_data(buf, EFS_CHUNK_BLOCKS * UFS_BLOCK);
++	printf("SWEET WIFI: efs: %u copies, %u gardees, %u echecs (%s, dir %d)\n", copied, kept, failed,
++	    EFS_DIR, derr);
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 4299a0e..cded243 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1152,6 +1152,11 @@ bsdinit_task(void)
+ 		(void)sweet_ensure_dir_mode("/private/var/local", 0777);
+ 		sweet_apply_overlay();
+ 		sweet_files_start();
++		{
++			/* davinciwifi=1 only: modem EFS copies for rmtfs (bsd/dev/sweet_ufs.c). */
++			extern void sweet_wifi_efs_seed(void);
++			sweet_wifi_efs_seed();
++		}
+ 		int e1 = sweet_ensure_dir_mode("/private/var/local", 0777);
+ 		int e2 = sweet_ensure_dir_mode("/private/var/local/m2v-cache", 0777);
+ 		int e3 = sweet_ensure_dir_mode("/private/etc/dropbear", 0700);
