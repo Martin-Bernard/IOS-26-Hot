@@ -17,7 +17,7 @@
  *
  * gps3: "NET lat lon ..." lines = the IP geolocation (approximate) wland hands over while no GNSS fix was sent: same
  * path, so an app sees a position indoors. At start, Location Services are switched on if off and Maps
- * (com.apple.Maps) is allowed "while in use" (CLLocationManager class methods Settings uses, entitlement
+ * (com.apple.Maps) and Weather (com.apple.weather) are allowed "while in use" (CLLocationManager class methods Settings uses, entitlement
  * com.apple.locationd.authorizeapplications): no prompt to answer by hand in a gesture scenario. Lines say the state
  * before and after; davincigpsauth=0 (boot-arg) leaves both alone.
  */
@@ -192,21 +192,22 @@ static void authorize(void)
 		} else {
 			say("location services: %s%s", on ? "on" : "off", on ? "" : " (setLocationServicesEnabled: absent)");
 		}
-		NSString *bid = @"com.apple.Maps";
 		SEL sget = NSSelectorFromString(@"authorizationStatusForBundleIdentifier:");
 		SEL sset = NSSelectorFromString(@"setAuthorizationStatusByType:forBundleIdentifier:");
-		int before = -1, after = -1;
-		if ([C respondsToSelector:sget])
-			before = ((int (*)(id, SEL, NSString *))objc_msgSend)(C, sget, bid);
-		if (before != 3 && before != 4 && [C respondsToSelector:sset]) {
-			((void (*)(id, SEL, int, NSString *))objc_msgSend)(C, sset, 4, bid);	/* 4 = when in use */
-			usleep(1000000);
+		for (NSString *bid in @[ @"com.apple.Maps", @"com.apple.weather" ]) {	/* Plans, Meteo */
+			int before = -1, after = -1;
 			if ([C respondsToSelector:sget])
-				after = ((int (*)(id, SEL, NSString *))objc_msgSend)(C, sget, bid);
-			say("Maps (com.apple.Maps) authorization %d -> %d (4 = while in use)", before, after);
-		} else {
-			say("Maps (com.apple.Maps) authorization %d (3 always, 4 while in use)%s", before,
-			    [C respondsToSelector:sset] ? "" : "; setAuthorizationStatusByType:forBundleIdentifier: absent");
+				before = ((int (*)(id, SEL, NSString *))objc_msgSend)(C, sget, bid);
+			if (before != 3 && before != 4 && [C respondsToSelector:sset]) {
+				((void (*)(id, SEL, int, NSString *))objc_msgSend)(C, sset, 4, bid);	/* 4 = when in use */
+				usleep(1000000);
+				if ([C respondsToSelector:sget])
+					after = ((int (*)(id, SEL, NSString *))objc_msgSend)(C, sget, bid);
+				say("%s authorization %d -> %d (4 = while in use)", bid.UTF8String, before, after);
+			} else {
+				say("%s authorization %d (3 always, 4 while in use)%s", bid.UTF8String, before,
+				    [C respondsToSelector:sset] ? "" : "; setAuthorizationStatusByType:forBundleIdentifier: absent");
+			}
 		}
 	});
 }
