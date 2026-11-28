@@ -2219,6 +2219,16 @@ unsigned radio_ssid(uint8_t ssid[32], uint8_t bssid[6])
 	return s_ssid_len;
 }
 
+/* the PMK of the network joined (WPA2-PSK): 1 and the 32 bytes, or 0 (open network, idle) */
+int radio_pmk(uint8_t pmk[32])
+{
+	static const uint8_t zero[32];
+	if (s_state != S_UP || !memcmp(s_pmk, zero, sizeof(zero)))
+		return 0;
+	memcpy(pmk, s_pmk, 32);
+	return 1;
+}
+
 /* a scan as soon as the radio can, also while joined (radio_rescan is only for an idle radio) */
 void radio_scan_now(void)
 {

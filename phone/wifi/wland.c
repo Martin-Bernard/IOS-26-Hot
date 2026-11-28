@@ -687,13 +687,21 @@ static void net_cb(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
 /* the network to join: "ssid=NAME" and "psk=PASSPHRASE" lines (on the phone only, never in a repo) */
 #define WLAN_CONF	"/var/local/wlan.conf"
 static char conf_ssid[33], conf_psk[65];
+static int conf_known;		/* v9: 1 = conf_* is the network iOS joined before (bridge.c), not wlan.conf; 2 = joining */
+#define KNOWN_WAIT_MS	60000	/* wifid's own join first: wland's only if none 60 s after the first scan */
 
 static void read_conf(void)
 {
 	char line[128];
 	FILE *f = fopen(WLAN_CONF, "r");
-	if (!f)
+	if (!f) {
+		if (known_load(conf_ssid, conf_psk)) {
+			conf_known = 1;
+			printf("net: remembered network '%s' (PMK): wland joins it if wifid asks for no network %u s after the "
+			       "first scan\n", conf_ssid, KNOWN_WAIT_MS / 1000);
+		}
 		return;
+	}
 	while (fgets(line, sizeof(line), f)) {
 		line[strcspn(line, "\r\n")] = 0;
 		if (!strncmp(line, "ssid=", 5))
@@ -713,9 +721,21 @@ static void join_poll(void)
 {
 	static int asked, joined, fails;
 	static uint64_t next;
-	if (!conf_ssid[0] || !radio_scans() || bridge_joins)
+	if (!conf_ssid[0] || !radio_scans())
+		return;
+	if (conf_known ? bridge_wifid_join || bridge_left : bridge_joins)
 		return;				/* (wifid has taken over: bridge.c) */
 	uint64_t now = link_ms();
+	if (conf_known == 1) {
+		static uint64_t first_scan;
+		if (!first_scan)
+			first_scan = now;
+		if (now - first_scan < KNOWN_WAIT_MS)
+			return;
+		conf_known = 2;
+		printf("[%6llu] WIFI no join from wifid %u s after the first scan: wland joins '%s' itself (the network iOS "
+		       "joined before, PMK kept on the phone)\n", (unsigned long long)now, KNOWN_WAIT_MS / 1000, conf_ssid);
+	}
 	int r = radio_join_result();
 	if (asked) {
 		if (r == -1)
@@ -746,9 +766,10 @@ static void join_poll(void)
 	if (next && now < next)
 		return;
 	r = radio_join(conf_ssid, conf_psk);
-	printf("[%6llu] net: join '%s' (try %d) -> %d\n", (unsigned long long)now, conf_ssid, fails + 1, r);
+	printf("[%6llu] %s join '%s' (try %d) -> %d\n", (unsigned long long)now, conf_known ? "WIFI wland's" : "net:",
+	       conf_ssid, fails + 1, r);
 	if (r == EINVAL || r == EIO) {
-		printf("net: cannot join with this wlan.conf; not trying again\n");
+		printf("net: cannot join with this %s; not trying again\n", conf_known ? "remembered network" : "wlan.conf");
 		conf_ssid[0] = 0;
 		return;
 	}

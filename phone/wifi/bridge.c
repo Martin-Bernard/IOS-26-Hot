@@ -16,6 +16,7 @@
 #include <netinet/in.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include "flamewlan.h"
 #include "link.h"
@@ -28,6 +29,7 @@ static int scan_pending, join_pending;
 static unsigned scans_at;
 static uint64_t hello_ms, scan_deadline, join_deadline, last_bg_scan;
 int bridge_joins;	/* wifid has asked for a network (or to leave): wland's own wlan.conf join stands down */
+int bridge_wifid_join, bridge_left;
 
 #define SC_PREFS	"/private/var/preferences/SystemConfiguration/preferences.plist"
 #define SC_NETIF	"/private/var/preferences/SystemConfiguration/NetworkInterfaces.plist"
@@ -394,6 +396,127 @@ static void bridge_list(int32_t status)
 	printf("[%6llu] bridge: scan done, %u/%u networks for wifid\n", (unsigned long long)link_ms(), n, count);
 }
 
+/*
+ * davinci v9: the network iOS joined. When a join asked by wifid with a key (passphrase or PMK) succeeds, wland
+ * keeps that network's SSID and PMK (never the passphrase) in KNOWN_FILE: on the phone only, root, 0600, in a 0700
+ * folder; rewritten only when it changes. At the next boots, if wifid has asked for no network 60 s after the
+ * first scan, wland joins it itself (wland.c join_poll) and iOS takes the link as usual (configd's DHCP on en0).
+ * The PMK never reaches the log, the console or the PC: lines say only the SSID and "PMK".
+ */
+#define KNOWN_DIR	"/private/var/local/wland"
+#define KNOWN_FILE	KNOWN_DIR "/known-network"
+
+static void to_hex(char *out, const uint8_t *in, unsigned n)
+{
+	static const char d[] = "0123456789abcdef";
+	for (unsigned i = 0; i < n; i++) {
+		out[2 * i] = d[in[i] >> 4];
+		out[2 * i + 1] = d[in[i] & 15];
+	}
+	out[2 * n] = 0;
+}
+
+static int from_hex(const char *in, uint8_t *out, unsigned max)
+{
+	unsigned n = 0;
+	for (; in[0] && in[1] && n < max; in += 2) {
+		unsigned v;
+		if (sscanf(in, "%2x", &v) != 1)
+			return -1;
+		out[n++] = (uint8_t)v;
+	}
+	return in[0] ? -1 : (int)n;
+}
+
+static void known_save(void)
+{
+	uint8_t ssid[32], pmk[32];
+	char text[192], old[192];
+	unsigned sl = radio_ssid(ssid, NULL);
+	if (!sl || sl > 32 || !radio_pmk(pmk))
+		return;				/* open network: nothing to keep */
+	int n = snprintf(text, sizeof(text), "v1\nssid=");
+	to_hex(text + n, ssid, sl);
+	n += (int)(2 * sl);
+	n += snprintf(text + n, sizeof(text) - (size_t)n, "\npmk=");
+	to_hex(text + n, pmk, 32);
+	n += 64;
+	text[n++] = '\n';
+	memset(pmk, 0, sizeof(pmk));
+	int fd = open(KNOWN_FILE, O_RDONLY | O_NOFOLLOW);
+	if (fd >= 0) {
+		ssize_t r = read(fd, old, sizeof(old));
+		close(fd);
+		int same = r == n && !memcmp(old, text, (size_t)n);
+		memset(old, 0, sizeof(old));
+		if (same) {
+			memset(text, 0, sizeof(text));
+			return;
+		}
+	}
+	(void)mkdir(KNOWN_DIR, 0700);
+	(void)chown(KNOWN_DIR, 0, 0);
+	(void)chmod(KNOWN_DIR, 0700);
+	(void)unlink(KNOWN_FILE ".new");
+	fd = open(KNOWN_FILE ".new", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	int ok = fd >= 0;
+	if (ok) {
+		(void)fchown(fd, 0, 0);
+		ok = fchmod(fd, 0600) == 0 && write(fd, text, (size_t)n) == n && fsync(fd) == 0;
+		close(fd);
+	}
+	memset(text, 0, sizeof(text));
+	if (!ok || rename(KNOWN_FILE ".new", KNOWN_FILE) != 0) {
+		int e = errno;
+		(void)unlink(KNOWN_FILE ".new");
+		printf("[%6llu] WIFI could not keep '%.*s' for the next boots: %s\n", (unsigned long long)link_ms(), (int)sl, ssid,
+		       strerror(e));
+		return;
+	}
+	printf("[%6llu] WIFI remembered '%.*s' for the next boots (SSID + PMK in %s, root 0600, on the phone only)\n",
+	       (unsigned long long)link_ms(), (int)sl, ssid, KNOWN_FILE);
+}
+
+int known_load(char ssid[33], char pmk_hex[65])
+{
+	char text[192], *s, *p;
+	struct stat st;
+	uint8_t raw[32];
+	int fd = open(KNOWN_FILE, O_RDONLY | O_NOFOLLOW);
+	if (fd < 0)
+		return 0;
+	if (fstat(fd, &st) != 0 || st.st_uid != 0 || (st.st_mode & 077) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		printf("net: %s is not root 0600: ignored\n", KNOWN_FILE);
+		return 0;
+	}
+	ssize_t r = read(fd, text, sizeof(text) - 1);
+	close(fd);
+	if (r <= 0)
+		return 0;
+	text[r] = 0;
+	s = strstr(text, "\nssid=");
+	p = strstr(text, "\npmk=");
+	int ok = !strncmp(text, "v1\n", 3) && s && p;
+	if (ok) {
+		s += 6;
+		p += 5;
+		s[strcspn(s, "\n")] = 0;
+		p[strcspn(p, "\n")] = 0;
+		int sl = from_hex(s, raw, 32);
+		ok = sl > 0 && memchr(raw, 0, (size_t)sl) == NULL && strlen(p) == 64 && from_hex(p, (uint8_t[32]){0}, 32) == 32;
+		if (ok) {
+			memcpy(ssid, raw, (size_t)sl);
+			ssid[sl] = 0;
+			memcpy(pmk_hex, p, 65);
+		}
+	}
+	memset(text, 0, sizeof(text));
+	if (!ok)
+		printf("net: %s unreadable: ignored\n", KNOWN_FILE);
+	return ok;
+}
+
 int bridge_open(void)
 {
 	bfd = open("/dev/wlan", O_RDWR | O_NONBLOCK);
@@ -418,6 +541,7 @@ static void on_join(const struct fw_join *j)
 	ssid[j->ssid_len] = 0;
 	if (radio_joined() && cl == j->ssid_len && !memcmp(cur, j->ssid, cl)) {
 		printf("[%6llu] bridge: join '%s': joined already\n", (unsigned long long)link_ms(), ssid);
+		bridge_wifid_join = 1;
 		bridge_link(1);
 		bridge_status(FW_JOIN_DONE, 0);
 		return;
@@ -501,7 +625,10 @@ void bridge_poll(void)
 			break;
 		case FW_LEAVE:
 			bridge_joins = 1;
-			printf("[%6llu] bridge: leave\n", (unsigned long long)link_ms());
+			if (radio_joined() || radio_join_result() == -1 || join_pending)
+				bridge_left = 1;	/* (a leave while idle does not stop the remembered network) */
+			printf("[%6llu] %s\n", (unsigned long long)link_ms(), bridge_left ? "WIFI wifid asked to leave the network" :
+			       "bridge: leave (idle)");
 			radio_disconnect();
 			bridge_status(FW_LEFT, 0);
 			break;
@@ -523,6 +650,10 @@ void bridge_poll(void)
 		int r = radio_join_result();
 		if (r != -1 || now > join_deadline) {
 			join_pending = 0;
+			if (r == 0) {
+				bridge_wifid_join = 1;	/* wifid is in charge now: wland's remembered-network join stands down */
+				known_save();		/* v9: the next boots join it even if wifid does not */
+			}
 			bridge_status(FW_JOIN_DONE, r == -1 ? ETIMEDOUT : r);
 			if (r == -1)
 				printf("[%6llu] WIFI join timed out for the kernel (35 s): told wifid\n", (unsigned long long)now);
