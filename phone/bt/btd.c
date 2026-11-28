@@ -290,6 +290,7 @@ static u8 g_rx[1024];      /* received bytes not yet consumed */
 static unsigned g_rxn;
 static u8 g_nvm[8192];
 static u8 g_seg[256 + 8];
+static u8 g_nvmbd[7];      /* tag 2 of the NVM, [6] = 1 when seen */
 
 static int wait_clr(u64 pa, u32 mask, long ms)
 {
@@ -878,47 +879,71 @@ static int send_nvm(const char *path)
 	}
 	long n = sc6(SYS_read, fd, (long)g_nvm, sizeof(g_nvm), 0, 0, 0);
 	sc6(SYS_close, fd, 0, 0, 0, 0, 0);
-	if (n < 8 || g_nvm[0] != 2) {
-		say("NVM : en-tete TLV illisible (type != 2)");
+	if (n < 8 || (g_nvm[0] != 2 && g_nvm[0] != 4)) {
+		say("NVM : en-tete TLV illisible (type ni 2 ni 4)");
 		return -1;
 	}
-	/* btqca qca_tlv_check_data: walk the tags. Tag 17 (HCI): byte 0 bit 7 = software in-band sleep, which this
-	 * daemon does not answer -> kept OFF; byte 2 = UART speed after the download -> 115200 (code 0), the speed
-	 * we stay at. Tag 27 (deep sleep) left as shipped, logged. */
-	u32 len = (u32)g_nvm[1] | (u32)g_nvm[2] << 8 | (u32)g_nvm[3] << 16;
-	u32 i = 4, end = len + 4 < (u32)n ? len + 4 : (u32)n;
-	while (i + 12 <= end) {
-		u32 tag = g_nvm[i] | (u32)g_nvm[i + 1] << 8, tl = g_nvm[i + 2] | (u32)g_nvm[i + 3] << 8;
-		u8 *d = g_nvm + i + 12;
-		if (i + 12 + tl > end)
-			break;
-		if (tag == 17 && tl >= 3) {
-			lbegin();
-			ls("NVM tag 17 (HCI) : ");
-			lx(d[0], 2);
-			ls(" ");
-			lx(d[2], 2);
-			d[0] &= 0x7f;
-			d[2] = 0x00;
-			ls(" -> ");
-			lx(d[0], 2);
-			ls(" ");
-			lx(d[2], 2);
-			ls(" (IBS coupe, 115200 apres chargement)");
-			lend();
-		} else if (tag == 27 && tl >= 1) {
-			lbegin();
-			ls("NVM tag 27 (sommeil profond) : ");
-			lx(d[0], 2);
-			ls(" laisse tel quel");
-			lend();
-		} else if (tag == 2 && tl >= 6) {
-			lbegin();
-			ls("NVM tag 2 (adresse BD) :");
-			lbytes(d, 6);
-			lend();
+	/* btqca qca_tlv_check_data: a type 4 header encloses several tag sets (crnv21.bin of the ROM: set type 2 of
+	 * 3627 o with tags 2/17/27, then set type 3 of 1071 o); the whole file is sent, tags are patched in place.
+	 * Tag 17 (HCI): byte 0 bit 7 = software in-band sleep (0x82 in the file), which this daemon does not answer ->
+	 * OFF; byte 2 = UART speed after the download (0x11 = 3.2 Mbit/s in the file) -> 115200 (code 0), the speed we
+	 * stay at. Tag 27 bit 0 = deep sleep (on in the file) -> OFF for this first step. Tag 2 = BD address. */
+	u32 o = 4, oend = 4 + ((u32)g_nvm[1] | (u32)g_nvm[2] << 8 | (u32)g_nvm[3] << 16);
+	if (oend > (u32)n)
+		oend = (u32)n;
+	if (g_nvm[0] == 2)
+		o = 0; /* a single set: the file header is the set header */
+	while (o + 4 <= oend) {
+		u32 st = g_nvm[o], sl = (u32)g_nvm[o + 1] | (u32)g_nvm[o + 2] << 8 | (u32)g_nvm[o + 3] << 16;
+		u32 i = o + 4, end = o + 4 + sl;
+		if (end > oend)
+			end = oend;
+		lbegin();
+		ls("NVM jeu type ");
+		ld(st);
+		ls(" : ");
+		ld(sl);
+		ls(" o");
+		lend();
+		while (i + 12 <= end) {
+			u32 tag = g_nvm[i] | (u32)g_nvm[i + 1] << 8, tl = g_nvm[i + 2] | (u32)g_nvm[i + 3] << 8;
+			u8 *d = g_nvm + i + 12;
+			if (i + 12 + tl > end)
+				break;
+			if (tag == 17 && tl >= 3) {
+				lbegin();
+				ls("NVM tag 17 (HCI) : ");
+				lx(d[0], 2);
+				ls(" ");
+				lx(d[2], 2);
+				d[0] &= 0x7f;
+				d[2] = 0x00;
+				ls(" -> ");
+				lx(d[0], 2);
+				ls(" ");
+				lx(d[2], 2);
+				ls(" (IBS coupe, 115200 apres chargement)");
+				lend();
+			} else if (tag == 27 && tl >= 1) {
+				lbegin();
+				ls("NVM tag 27 (sommeil profond) : ");
+				lx(d[0], 2);
+				d[0] &= 0xfe;
+				ls(" -> ");
+				lx(d[0], 2);
+				lend();
+			} else if (tag == 2 && tl >= 6) {
+				for (int k = 0; k < 6; k++)
+					g_nvmbd[k] = d[k];
+				g_nvmbd[6] = 1;
+				lbegin();
+				ls("NVM tag 2 (adresse BD par defaut) :");
+				lbytes(d, 6);
+				lend();
+			}
+			i += 12 + tl;
 		}
-		i += 12 + tl;
+		o = o + 4 + sl;
 	}
 	unsigned idx = 0;
 	for (long s = 0; s < n; s += 243, idx++) {
@@ -1127,7 +1152,11 @@ int main(int argc, char **argv)
 			if (i)
 				ls(":");
 		}
-		ls(ev[6] == 0xad && ev[7] == 0x5a && !ev[8] && !ev[9] && !ev[10] && !ev[11] ? " (adresse par defaut du NVM)" : "");
+		int same_nvm = g_nvmbd[6];
+		for (int k = 0; k < 6; k++)
+			if (ev[6 + k] != g_nvmbd[k])
+				same_nvm = 0;
+		ls(same_nvm ? " (= adresse par defaut du NVM : la vraie est dans persist, a poser par 0xFC14 plus tard)" : "");
 		lend();
 	} else {
 		ok = 0;
