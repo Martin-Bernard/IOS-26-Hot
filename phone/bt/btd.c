@@ -16,8 +16,10 @@
  * Constants: davinci-miui.dts (ROM V12.1.4.0) + msm-4.14 sdmmagpie sources + Linux btqca/hci_qca/qcom_geni_serial
  * (periph/bt/CONSTANTES-BT.md on Martin's PC, every value with its source line).
  *
- * Size: the boot image has ~28 KB left, so this binary imports NOTHING from libSystem (raw syscalls, no
- * writable initialised data, no pointer tables) and fits in one __TEXT page + __LINKEDIT.
+ * Imports NOTHING from libSystem (raw syscalls, no writable initialised data, no pointer tables): first written
+ * to fit the ~28 KB left in the boot image, but any iOS arm64 executable from this toolchain is >= 32 KB, so btd is
+ * delivered in the cust partition (SWEETPOV overlay, kernel 0162) with the firmware; the boot image only adds the
+ * launchd job org.iosonpixel.btd (/private/var/local/bin/btd).
  * Boot-args: davincibt=0 (do nothing), davincibtdelay=N (seconds before starting, default 30),
  * davincibtfw=0 (never download the firmware), davincibtflow=0 (CTS ignored for HCI too).
  */
