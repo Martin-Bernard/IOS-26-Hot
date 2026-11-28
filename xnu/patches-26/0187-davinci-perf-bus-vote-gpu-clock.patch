@@ -1,8 +1,8 @@
 diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
-index 5a96dc5..266c400 100644
+index 5a96dc5..825e042 100644
 --- a/bsd/dev/sweet_gpu.c
 +++ b/bsd/dev/sweet_gpu.c
-@@ -78,6 +78,17 @@ uint32_t sweet_gpu_panel_band(void);
+@@ -78,6 +78,18 @@ uint32_t sweet_gpu_panel_band(void);
  void sweet_accel_a618_done(int ok);	/* SweetAccelerator.cpp (0159): publishes IOAcceleratorES with davincimtl=1 */
  static bool gpu_present_sync = true;	/* davinci: SwapEnd waits for its blit (davincipresentsync=0: async) (0158) */
  static bool gpu_ddr_arg = true;
@@ -12,7 +12,8 @@ index 5a96dc5..266c400 100644
 + * each OPP) and davinci images carry sweetddr=0, so DDR (BCM MC0) and the memory NoC (SH0) are voted to the top as
 + * 0122 does, whatever sweetddr says; (b) the 5 s GPU line gets the core clock measured over the window: CP perf
 + * counter 0 (PERF_CP_ALWAYS_COUNT, a618_cp_init) against CP_ALWAYS_ON (19.2 MHz), read like a6_timestamp while
-+ * the A618 is up (its clock gating is never turned on: the counter runs at the core clock). Default 0 = unchanged.
++ * the A618 is up (its clock gating is never turned on: the counter runs at the core clock). davinciperf=2 = (b)
++ * only (clock measured, bus left at the ABL level: A/B); default 0 = unchanged.
 + */
 +static uint32_t gpu_perf_arg;
 +static int gpu_bus_rc = -1;		/* 0 = both BCM votes sent */
@@ -20,7 +21,7 @@ index 5a96dc5..266c400 100644
  static LCK_GRP_DECLARE(sweet_gpu_grp, "sweet_gpu");
  static LCK_MTX_DECLARE(sweet_gpu_lock, &sweet_gpu_grp);
  
-@@ -280,15 +291,22 @@ gpu_bus_vote(void)
+@@ -280,15 +292,22 @@ gpu_bus_vote(void)
  {
  	uint32_t on = 1;
  	PE_parse_boot_argn("sweetddr", &on, sizeof(on));
@@ -46,7 +47,7 @@ index 5a96dc5..266c400 100644
  	}
  }
  
-@@ -320,6 +338,11 @@ gpu_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -320,6 +339,11 @@ gpu_thread(void *arg __unused, wait_result_t wr __unused)
  		    rc ? "" : use ? ": GPU ready, used (davincigpuuse=1)" :
  		    ": GPU NOT used, display and Metal stay on the CPU (davincigpuuse=0)");
  		sweet_accel_a618_done(use);	/* 0159: Metal (davincimtl=1) only on a used A618 */
@@ -58,7 +59,7 @@ index 5a96dc5..266c400 100644
  	} else {
  		a6_log("bring-up %s in %llu ms (pool 0x%llx)\n", rc ? "FAILED" : "done, GPU ready", ns / 1000000,
  		    gpu.pool_pa);
-@@ -471,6 +494,40 @@ gpu_owner_locked(uint32_t fence, int pid)
+@@ -471,6 +495,40 @@ gpu_owner_locked(uint32_t fence, int pid)
  	}
  }
  
@@ -81,7 +82,7 @@ index 5a96dc5..266c400 100644
 +gpu_clock_sample_locked(char *out, size_t len, uint64_t busy_ticks)
 +{
 +	out[0] = 0;
-+	if (!(gpu_perf_arg & 1) || !a6_a618 || !gpu_ready) {
++	if (gpu_perf_arg == 0 || !a6_a618 || !gpu_ready) {
 +		return;
 +	}
 +	uint64_t cyc = gpu_rd64(0x0400), aon = a6_timestamp(&gpu);
@@ -99,7 +100,7 @@ index 5a96dc5..266c400 100644
  static void
  gpu_stats_locked(void)
  {
-@@ -509,6 +566,8 @@ gpu_stats_locked(void)
+@@ -509,6 +567,8 @@ gpu_stats_locked(void)
  	gstat_last_longest_us = gstat_longest * 10ULL / 192ULL;
  	gstat_last_mean_us = gstat_n ? (gstat_busy * 10ULL / 192ULL / gstat_n) : 0;
  	gstat_last_owner_count = 0;
@@ -108,7 +109,7 @@ index 5a96dc5..266c400 100644
  	if (gstat_n) {
  		char who[160] = "", name[24];
  		size_t w = 0;
-@@ -530,9 +589,9 @@ gpu_stats_locked(void)
+@@ -530,9 +590,9 @@ gpu_stats_locked(void)
  				    gstat_own[o].busy / 19200);
  			}
  		}
