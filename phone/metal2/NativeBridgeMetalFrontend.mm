@@ -10,6 +10,7 @@
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <algorithm>
 #include <memory>
 #include <set>
@@ -2770,6 +2771,20 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
  if(!url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}
  return [(id<MTLDevice>)self newLibraryWithFile:url.path error:error];
 }
+// davinci photos1: Photos' grid (Tungsten, -[PXGMetalRenderer _createPipelineStateForColorProgram:...]) builds its shaders from Metal
+// source text at run time and asserts "Failed to create library:%@" on nil. This runtime translates AIR, not source: the call still goes
+// to the base class's own implementation (_MTLDevice, the same as before this method existed), only journaled with what it answered.
+- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
+ Class base=class_getSuperclass(object_getClass(self));
+ NBLOG(@"native-metal: newLibraryWithSource: %lu chars, given to %s's own implementation",(unsigned long)source.length,base?class_getName(base):"?");
+ struct objc_super up={self,base};
+ // A new-family method returns +1: take it as a raw pointer, then hand that reference to ARC (no extra retain).
+ void *raw=base?((void *(*)(struct objc_super *,SEL,NSString *,MTLCompileOptions *,NSError **))objc_msgSendSuper)(&up,_cmd,source,options,error):nullptr;
+ id library=(__bridge_transfer id)raw;
+ NSString *why=(!library && error && *error)?[*error localizedDescription]:@"";
+ NBLOG(@"native-metal: newLibraryWithSource: -> %s%s%@",library?class_getName(object_getClass(library)):"nil",why.length?" : ":"",why.length>160?[why substringToIndex:160]:why);
+ return library;
+}
 - (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(NSError **)error {
  NSURL *url=[bundle URLForResource:@"default" withExtension:@"metallib"];
  if(!url){if(error)*error=nbError(@"the bundle has no default.metallib");return nil;}
@@ -3064,6 +3079,67 @@ static void installAnswers(Class cls) {
  }
 }
 
+// davinci photos1: Metal's base class keeps a structure of limits inside the device (-[_MTLDevice limits] returns self+8; on iOS 26.5.2
+// its accessors read 32-bit fields at +0x00..+0xfc, offsets read in Metal's own -[_MTLDevice max...] methods, apps/photos/limits-map.txt).
+// initLimits stays empty (no Apple GPU profile is claimed), so the structure stayed 0, and a framework that reads it directly instead of
+// sending the selector saw a 0 x 0 largest 2D texture: Photos' Tungsten (createTextureFromCGImage:, PXGMaxTextureSize...: ldp [limits,#0x84])
+// asserted !PXPixelSizeAreaIsZero. Each field is filled with what this device itself answers for the same selector (installAnswers or this
+// file's methods), else, for the texture sides alone, Turnip's own Vulkan limits on the Adreno 6xx (tu_device.cc: maxImageDimension1D/2D/Cube
+// 1<<14, 3D 1<<11, maxImageArrayLayers 1<<11); a field nothing answers stays 0. Every write is read back through the base class's own
+// accessor (the proof the offset is right), and put back if it does not match.
+struct NBLimitField {const char *sel;uint16_t offset;uint32_t turnip;};
+static const NBLimitField kLimitFields[]={
+ {"maxFramebufferStorageBits",0x00,0},{"linearTextureArrayAlignmentBytes",0x04,0},{"linearTextureArrayAlignmentSlice",0x08,0},
+ {"maxTileBuffers",0x0c,0},{"maxTileTextures",0x10,0},{"maxTileSamplers",0x14,0},{"maxTileInlineDataSize",0x18,0},{"minTilePixels",0x1c,0},
+ {"maxColorAttachments",0x20,0},{"maxVertexAttributes",0x24,0},{"maxVertexBuffers",0x28,0},{"maxVertexTextures",0x2c,0},
+ {"maxVertexSamplers",0x30,0},{"maxVertexInlineDataSize",0x34,0},{"maxInterpolants",0x38,0},{"maxFragmentBuffers",0x3c,0},
+ {"maxFragmentTextures",0x40,0},{"maxFragmentSamplers",0x44,0},{"maxFragmentInlineDataSize",0x48,0},{"maxComputeBuffers",0x4c,0},
+ {"maxComputeTextures",0x50,0},{"maxComputeSamplers",0x54,0},{"maxComputeInlineDataSize",0x58,0},{"maxComputeLocalMemorySizes",0x5c,0},
+ {"maxTotalComputeThreadsPerThreadgroup",0x60,0},{"maxComputeThreadgroupMemory",0x64,0},
+ // +0x68 maxLineWidth and +0x6c maxPointSize are floats nothing here answers: left 0.
+ {"maxVisibilityQueryOffset",0x70,0},{"minConstantBufferAlignmentBytes",0x78,0},{"minBufferNoCopyAlignmentBytes",0x7c,0},
+ {"maxTextureWidth1D",0x80,1u<<14},{"maxTextureWidth2D",0x84,1u<<14},{"maxTextureHeight2D",0x88,1u<<14},{"maxTextureWidth3D",0x8c,1u<<11},
+ {"maxTextureHeight3D",0x90,1u<<11},{"maxTextureDepth3D",0x94,1u<<11},{"maxTextureDimensionCube",0x98,1u<<14},{"maxTextureLayers",0x9c,1u<<11},
+ {"linearTextureAlignmentBytes",0xa0,0},{"iosurfaceTextureAlignmentBytes",0xa4,0},{"iosurfaceReadOnlyTextureAlignmentBytes",0xa8,0},
+ {"deviceLinearTextureAlignmentBytes",0xac,0},{"deviceLinearReadOnlyTextureAlignmentBytes",0xb0,0},{"maxFunctionConstantIndices",0xb4,0},
+ {"maxComputeThreadgroupMemoryAlignmentBytes",0xb8,0},{"maxInterpolatedComponents",0xbc,0},{"maxTessellationFactor",0xc0,0},
+ {"maxIndirectBuffers",0xc4,0},{"maxIndirectTextures",0xc8,0},{"maxIndirectSamplers",0xcc,0},{"maxIndirectSamplersPerDevice",0xd0,0},
+ {"maxFenceInstances",0xd4,0},{"maxViewportCount",0xd8,0},{"maxCustomSamplePositions",0xdc,0},{"maxVertexAmplificationFactor",0xe0,0},
+ {"maxVertexAmplificationCount",0xe4,0},{"maxTextureBufferWidth",0xe8,0},{"maxComputeAttributes",0xec,0},{"maxIOCommandsInFlight",0xf0,0},
+ {"maxPredicatedNestingDepth",0xf4,0},{"maxAccelerationStructureLevels",0xf8,0},{"maxConstantBufferArguments",0xfc,0},
+};
+static void fillLimits(id device,Class cls,Class base) {
+ SEL limitsSel=sel_registerName("limits");
+ if(!base||!class_getInstanceMethod(base,limitsSel)){NBLOG(@"native-metal: limits: %s has no -limits, left as is",base?class_getName(base):"no base");return;}
+ uint8_t *object=(uint8_t *)(__bridge void *)device;
+ uint8_t *limits=((uint8_t *(*)(id,SEL))objc_msgSend)(device,limitsSel);
+ const size_t size=class_getInstanceSize(base);
+ if(!limits||limits<object+sizeof(void *)||limits+0x100>object+size) {
+  NBLOG(@"native-metal: limits: at %+td, outside the %zu-byte device: left as is",limits?limits-object:(ptrdiff_t)0,size);return;
+ }
+ unsigned own=0,turnip=0,proved=0,putBack=0,none=0;
+ for(const NBLimitField &f:kLimitFields) {
+  SEL sel=sel_registerName(f.sel);
+  Method mine=class_getInstanceMethod(cls,sel),theirs=class_getInstanceMethod(base,sel);
+  uint64_t value=0;
+  if(mine&&mine!=theirs){value=((NSUInteger (*)(id,SEL))objc_msgSend)(device,sel);own++;}
+  else if(f.turnip){value=f.turnip;turnip++;}
+  else{none++;continue;}
+  const uint32_t v=value>UINT32_MAX?UINT32_MAX:(uint32_t)value;
+  uint32_t before=0;memcpy(&before,limits+f.offset,4);
+  memcpy(limits+f.offset,&v,4);
+  if(theirs) {
+   struct objc_super up={device,base};
+   const uint64_t back=((NSUInteger (*)(struct objc_super *,SEL))objc_msgSendSuper)(&up,sel);
+   if(back==v)proved++;
+   else{memcpy(limits+f.offset,&before,4);putBack++;NBLOG(@"native-metal: limits: %s at +0x%x reads back %llu, not %u: put back",f.sel,f.offset,(unsigned long long)back,v);}
+  }
+ }
+ uint32_t w=0,h=0;memcpy(&w,limits+0x84,4);memcpy(&h,limits+0x88,4);
+ NBLOG(@"native-metal: limits filled: %u from this device's answers, %u Turnip texture sides, %u read back by %s's accessors, %u put back, %u left 0 ; maxTextureWidth2D %u maxTextureHeight2D %u",
+       own,turnip,proved,class_getName(base),putBack,none,w,h);
+}
+
 extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
  if(gDeviceObject)return gDeviceObject;
  gMissing=missing;gInFlight=[NSMutableSet set];
@@ -3129,6 +3205,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   NBLOG(@"native-metal: MTLTextureImplementation %s",tp?([NBTexture conformsToProtocol:tp]?"adopted":"not adopted"):"missing");}
  objc_registerClassPair(cls);
  gDeviceObject=[cls new];
+ fillLimits(gDeviceObject,cls,class_getSuperclass(cls));
  return gDeviceObject;
 }
 

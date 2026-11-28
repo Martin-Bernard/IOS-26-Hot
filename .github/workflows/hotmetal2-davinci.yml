@@ -111,6 +111,9 @@ jobs:
           strings -a "$B/HotMetal2" | grep -c "E elide%d elided%llu" || { echo "elision telemetry missing"; exit 1; }
           strings -a "$B/HotMetal2" | grep -c "X ok%llu other%llu x3%s" || { echo "perf10 index-read telemetry missing"; exit 1; }
           strings -a "$B/HotMetal2" | grep -c "K none%llu range%llu tail%llu whole%llu nopipe%llu" || { echo "perf11 compute write-window telemetry missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "native-metal: limits filled: %u from this device's answers" || { echo "photos1 limits fill missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "native-metal: newLibraryWithSource: -> " || { echo "photos1 source-library journal missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "maxTextureHeight2D" || { echo "photos1 limits table missing"; exit 1; }
           if cmp -s rel/Extensions/HotMetal2.bundle/_CodeSignature/CodeResources "$B/_CodeSignature/CodeResources"; then echo "CodeResources: same as the release"; else echo "CodeResources: changed"; fi
           ls -la "$B" "$B/_CodeSignature"
           (cd dist && shasum -a 256 HotMetal2.bundle/HotMetal2 HotMetal2.bundle/Info.plist HotMetal2.bundle/libvulkan_freedreno.dylib HotMetal2.bundle/_CodeSignature/CodeResources | tee SHA256SUMS)
