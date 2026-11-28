@@ -1,32 +1,42 @@
 /*
- * btd — first step of Bluetooth on the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990), userland, like wland.
+ * btd — Bluetooth on the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990), userland, like wland. Version 2.
  *
  * What it does, once per boot (launchd job org.iosonpixel.btd, KeepAlive false), every step logged as a
  * "BT: ..." line on /dev/console (kernel journal, disk journal, netlog) and on stdout (/var/local/btd.log):
  *   1. RPMh votes for the 4 WCN3990 BT rails of the ROM's DT (bt_wcn3990: vdd-io ldoa10, vdd-core ldoc2,
  *      vdd-pa ldoc10, vdd-xtal ldoc1 ; ldoc1/2/10 carry the same values as wland's WLAN votes);
- *   2. GCC votes for QUPv3 wrapper 0 + SE3 clocks (0x15200c bits 6,7,8,9,13), DFS table of the SE3 RCG read;
+ *   2. GCC votes for QUPv3 wrapper 0 + SE3 clocks (0x15200c bits 6,7,8,9,13), SE3 RCG programmed per speed;
  *   3. TLMM gpio38..41 to function qup03 (CTS, RTS, TX, RX), as the DT's qupv3_se3_4uart pins;
  *   4. GENI SE3 (0x88c000) as a UART in FIFO mode, polled (no IRQ line, no DMA), 8N1;
  *   5. WCN3990 power pulses (0xC0 at 2400 Bd, then 0xFC at 115200 Bd, flow control off), as hci_qca.c;
- *   6. HCI H4 at 115200: vendor "get SoC version" (0xFC00 / 0x19), optional rampatch + NVM download from
- *      /private/var/local/fw/bt/crbtfwXX.tlv + crnvXX.bin (skipped when absent), HCI_Reset,
- *      Read_Local_Version_Information, Read_BD_ADDR.
+ *   6. HCI H4, in the order of Linux hci_qca.c qca_setup() for the WCN3990:
+ *      SoC version (0xFC00/0x19, vendor event 0xFF) at 115200; operating speed (0xFC48, default 3 Mbit/s: RTS
+ *      held, command, host switched, RTS released, the vendor event of the change dropped); rampatch
+ *      crbtfwXX.tlv then NVM crnvXX.bin in segments of 243 bytes (0xFC00/0x1E) acknowledged as btqca.c does
+ *      (download mode of the TLV header; an acknowledged segment = vendor event ff 03 00 04 <result> plus a
+ *      Command Complete carrying a credit, opcode 0x0000 or 0xFC00); HCI_Reset; Read_Local_Version; Read_BD_ADDR.
+ *      Incoming bytes go through an H4 framer (events 0x04, ACL 0x02 = the chip's debug log on handle 0x2EDC,
+ *      SCO 0x03, ISO 0x05, IBS bytes 0xFC/0xFD/0xFE): nothing is parsed out of the middle of a packet.
+ *   All timeouts are real time (gettimeofday), nothing sleeps in the transfer paths (a 100 us select() sleep
+ *   lasted ~6 ms for this launchd job in the bt1 test: 100 ms timeouts took 3.3 s).
  *
  * Constants: davinci-miui.dts (ROM V12.1.4.0) + msm-4.14 sdmmagpie sources + Linux btqca/hci_qca/qcom_geni_serial
  * (periph/bt/CONSTANTES-BT.md on Martin's PC, every value with its source line).
  *
- * Imports NOTHING from libSystem (raw syscalls, no writable initialised data, no pointer tables): first written
- * to fit the ~28 KB left in the boot image, but any iOS arm64 executable from this toolchain is >= 32 KB, so btd is
- * delivered in the cust partition (SWEETPOV overlay, kernel 0162) with the firmware; the boot image only adds the
- * launchd job org.iosonpixel.btd (/private/var/local/bin/btd).
+ * Imports NOTHING from libSystem (raw syscalls, no writable initialised data, no pointer tables); delivered in the
+ * cust partition (SWEETPOV overlay, kernel 0162) with the firmware; the boot image only adds the launchd job.
  * Boot-args: davincibt=0 (do nothing), davincibtdelay=N (seconds before starting, default 30),
- * davincibtfw=0 (never download the firmware), davincibtflow=0 (CTS ignored for HCI too).
+ * davincibtfw=0 (never download the firmware), davincibtflow=0 (CTS ignored, stays at 115200),
+ * davincibtbaud=N (operating speed: 115200, 921600, 1000000, 2000000, 3000000 = default, 3200000).
  */
 #include <stdint.h>
 #include <stddef.h>
 #include <fcntl.h>
+#ifdef BTD_SIM
+#include <sys/ioctl.h>
+#else
 #include <sys/ioccom.h>
+#endif
 #include <sys/time.h>
 
 typedef uint32_t u32;
@@ -44,8 +54,13 @@ typedef uint16_t u16;
 #define SYS_select 93
 #define SYS_pread 153
 #define SYS_pwrite 154
+#define SYS_gettimeofday 116
 #define SYS_sysctlbyname 274
+#define MACH_swtch_pri (-59)
 
+#ifdef BTD_SIM /* offline test harness (periph/bt/sim on Martin's PC): syscalls and MMIO simulated */
+long sc6(long n, long a, long b, long c, long d, long e, long f);
+#else
 __attribute__((noinline)) static long sc6(long n, long a, long b, long c, long d, long e, long f)
 {
 	register long x0 __asm__("x0") = a;
@@ -61,6 +76,7 @@ __attribute__((noinline)) static long sc6(long n, long a, long b, long c, long d
 			 : "memory", "cc", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x17");
 	return x0;
 }
+#endif
 
 /* The compiler may still emit these for struct copies / zeroing: local definitions, so nothing is imported. */
 void *memset(void *d, int c, size_t n)
@@ -279,30 +295,102 @@ static long rpmh_ldo(const char *res, u32 mv)
 #define R(o) rd(SE + (o))
 #define W(o, v) wr(SE + (o), (v))
 
+/* ---------- real time (gettimeofday copies out a user64_timeval; a jump of the wall clock is ignored) ---------- */
+static u64 g_mono, g_last;
+static u64 now_us(void)
+{
+	struct {
+		long sec;
+		int usec;
+		int pad;
+	} tv;
+	tv.sec = 0, tv.usec = 0;
+	sc6(SYS_gettimeofday, (long)&tv, 0, 0, 0, 0, 0);
+	u64 t = (u64)tv.sec * 1000000ULL + (u64)tv.usec;
+	if (g_last && t > g_last && t - g_last < 2000000ULL)
+		g_mono += t - g_last;
+	g_last = t;
+	return g_mono;
+}
+static void yield(void)
+{
+	sc6(MACH_swtch_pri, 0, 0, 0, 0, 0, 0);
+}
+static void spin_us(long us) /* busy wait, real time (select() sleeps last >= ~6 ms for this job) */
+{
+	u64 end = now_us() + (u64)us;
+	while (now_us() < end)
+		;
+}
+
 /* ---------- state (bss only: no file bytes) ---------- */
 static u32 g_dfs_hz[8];
 static int g_dfs;          /* 1 = RCG in DFS mode (levels selected by SE_GENI_CLK_SEL) */
-static u32 g_os;      /* UART oversampling: 32, or 16 when the QUP is >= 2.5 (set in geni_init) */
-static u32 g_txdepth; /* words (set in geni_init) */
-static u32 g_noise;   /* bytes outside an event packet */
+static u32 g_rcg_hz;       /* frequency programmed in the SE3 RCG (non-DFS) */
+static u32 g_os;           /* UART oversampling: 32, or 16 when the QUP is >= 2.5 (set in geni_init) */
+static u32 g_txdepth;      /* words (set in geni_init) */
+static u32 g_rxdepth;
+static u32 g_baud;         /* current host speed */
 static int g_flow;         /* 1 = CTS honoured */
-static u8 g_rx[1024];      /* received bytes not yet consumed */
+static u8 g_rx[4096];      /* received bytes not yet framed */
 static unsigned g_rxn;
+static u32 g_skip;         /* payload bytes of an ACL/SCO/ISO packet still to drop */
+static u32 g_noise, g_acl, g_aclbytes, g_dbg, g_ibs, g_nop, g_unexp;
 static u8 g_nvm[8192];
-static u8 g_seg[256 + 8];
+static u8 g_tx[256 + 16];
 static u8 g_nvmbd[7];      /* tag 2 of the NVM, [6] = 1 when seen */
 
 static int wait_clr(u64 pa, u32 mask, long ms)
 {
-	for (long i = 0; i < ms * 10; i++) {
+	u64 end = now_us() + (u64)ms * 1000;
+	for (;;) {
 		if (!(rd(pa) & mask))
 			return 0;
-		sleep_us(100);
+		if (now_us() > end)
+			return -1;
 	}
-	return -1;
 }
 
 /* ---------- clocks ---------- */
+/* SE3 RCG frequencies used (ftbl_gcc_qupv3_wrap0_s0_clk_src, GPLL0_OUT_EVEN = 300 MHz, pre-div 1) */
+static const u32 k_hz[6] = { 7372800, 29491200, 32000000, 64000000, 96000000, 102400000 };
+static const u16 k_m[6] = { 384, 1536, 8, 16, 8, 128 };
+static const u16 k_n[6] = { 15625, 15625, 75, 75, 25, 375 };
+
+static int rcg_set(u32 hz)
+{
+	int k = -1;
+	for (int i = 0; i < 6; i++)
+		if (k_hz[i] == hz)
+			k = i;
+	if (k < 0)
+		return -1;
+	if (g_rcg_hz == hz)
+		return 0;
+	u32 m = k_m[k], n = k_n[k], d = n;
+	if (d > 2 * (n - m))
+		d = 2 * (n - m);
+	if (d < m)
+		d = m;
+	/* CFG: SRC_SEL 6 (GPLL0_OUT_EVEN) [10:8], SRC_DIV 2*1-1 [4:0], MODE dual edge [13:12]; MND as clk-rcg2.c */
+	wr(GCC_S3_RCG + 4, (6u << 8) | 1u | (2u << 12));
+	wr(GCC_S3_RCG + 8, m);
+	wr(GCC_S3_RCG + 0xc, ~(n - m) & 0xffff);
+	wr(GCC_S3_RCG + 0x10, ~d & 0xffff);
+	wr(GCC_S3_RCG, rd(GCC_S3_RCG) | 1);
+	int t = wait_clr(GCC_S3_RCG, 1, 5);
+	g_rcg_hz = hz;
+	g_dfs_hz[0] = hz;
+	if (t) {
+		lbegin();
+		ls("RCG SE3 ");
+		ld(hz);
+		ls(" Hz : UPDATE PAS ACQUITTE");
+		lend();
+	}
+	return t;
+}
+
 static void clocks_on(void)
 {
 	u32 v0 = rd(GCC_VOTE1);
@@ -318,14 +406,8 @@ static void clocks_on(void)
 	lx(rd(GCC_VOTE1), 8);
 	ls(" ; CBCR s3 ");
 	lx(rd(cb[0]), 8);
-	ls(" m_ahb ");
-	lx(rd(cb[1]), 8);
-	ls(" s_ahb ");
-	lx(rd(cb[2]), 8);
 	ls(" core ");
 	lx(rd(cb[3]), 8);
-	ls(" core2x ");
-	lx(rd(cb[4]), 8);
 	ls(bad ? " : ARRETEE(S) (bit31)" : " : toutes en marche");
 	lend();
 
@@ -338,7 +420,7 @@ static void clocks_on(void)
 	lx(rd(GCC_S3_RCG + 4), 8);
 	ls(" DFSR ");
 	lx(dfsr, 8);
-	ls(g_dfs ? " (DFS)" : " (sans DFS)");
+	ls(g_dfs ? " (DFS)" : " (sans DFS : programme par btd selon le debit)");
 	if (g_dfs) {
 		ls(" niveaux :");
 		for (int l = 0; l < 8; l++) {
@@ -360,20 +442,6 @@ static void clocks_on(void)
 		}
 	}
 	lend();
-	if (!g_dfs) {
-		/* program 7.3728 MHz (GPLL0_OUT_EVEN 300 MHz * 384/15625, ftbl_gcc_qupv3_wrap0_s0_clk_src) */
-		wr(GCC_S3_RCG + 4, 0x2601);
-		wr(GCC_S3_RCG + 8, 0x0180);
-		wr(GCC_S3_RCG + 0xc, 0xC476);
-		wr(GCC_S3_RCG + 0x10, 0xC2F6);
-		wr(GCC_S3_RCG, rd(GCC_S3_RCG) | 1);
-		int t = wait_clr(GCC_S3_RCG, 1, 5);
-		g_dfs_hz[0] = 7372800;
-		lbegin();
-		ls("RCG SE3 programme a 7372800 Hz : UPDATE ");
-		ls(t ? "PAS ACQUITTE" : "ok");
-		lend();
-	}
 }
 
 /* ---------- pins ---------- */
@@ -397,80 +465,10 @@ static void pins_qup03(void)
 		ls(" ");
 		lx(rd(TLMM_GPIO(38 + i)), 3);
 	}
-	ls(" niveaux");
-	for (int i = 0; i < 4; i++) {
-		ls(" ");
-		ld(rd(TLMM_GPIO(38 + i) + 4) & 1);
-	}
 	lend();
 }
 
 /* ---------- GENI UART ---------- */
-static int set_baud(u32 baud)
-{
-	u32 want = baud * g_os;
-	int best = -1;
-	u32 bdiv = 0, berr = 0xffffffff;
-	int nlev = g_dfs ? 8 : 1;
-	for (int l = 0; l < nlev; l++) {
-		u32 hz = g_dfs_hz[l];
-		if (!hz || hz < want)
-			continue;
-		u32 div = (hz + want / 2) / want;
-		if (div < 1 || div > 4095)
-			continue;
-		u32 got = hz / div;
-		u32 err = got > baud * g_os ? got - want : want - got;
-		err = (u32)((u64)err * 10000 / want); /* 1/100 % */
-		if (err < berr) {
-			berr = err, best = l, bdiv = div;
-			if (!err)
-				break;
-		}
-	}
-	lbegin();
-	ls("debit ");
-	ld(baud);
-	if (best < 0 || berr > 200) {
-		ls(" : aucun niveau d horloge ne convient (meilleure erreur ");
-		ld(berr);
-		ls(" / 10000)");
-		lend();
-		return -1;
-	}
-	W(SE_GENI_CLK_SEL, (u32)best & 7);
-	u32 v = 1u | (bdiv << 4);
-	W(GENI_SER_M_CLK_CFG, v);
-	W(GENI_SER_S_CLK_CFG, v);
-	ls(" : niveau ");
-	ld(best);
-	ls(" (");
-	ld(g_dfs_hz[best]);
-	ls(" Hz) div ");
-	ld(bdiv);
-	ls(" sur-ech ");
-	ld(g_os);
-	ls(" erreur ");
-	ld(berr);
-	ls("/10000");
-	lend();
-	return 0;
-}
-
-static void flow(int on)
-{
-	if (on) {
-		W(SE_UART_TX_TRANS_CFG, 0); /* CTS honoured */
-		W(SE_UART_MANUAL_RFR, 0);   /* RFR (our RTS) by hardware */
-	} else {
-		W(SE_UART_TX_TRANS_CFG, 1u << 1); /* UART_CTS_MASK: CTS ignored */
-		W(SE_UART_MANUAL_RFR, 1u << 31);
-		sleep_us(10);
-		W(SE_UART_MANUAL_RFR, (1u << 31) | (1u << 1)); /* RTS not ready */
-	}
-	g_flow = on;
-}
-
 static void rx_start(void)
 {
 	if (!(R(SE_GENI_STATUS) & (1u << 12)))
@@ -495,17 +493,101 @@ static void rx_stop(void)
 	W(SE_GENI_S_IRQ_CLEAR, 0xffffffff);
 }
 
+static void rx_flush(void)
+{
+	rx_stop();
+	g_rxn = 0, g_skip = 0;
+	rx_start();
+}
+
+/* host speed: RCG frequency (non-DFS: first table entry that is an exact multiple of baud*oversampling, as
+ * msm_geni_serial get_clk_cfg; DFS: closest level), SE clock divider. */
+static int set_baud(u32 baud, int quiet)
+{
+	u32 want = baud * g_os, hz = 0, div = 0;
+	int lev = 0;
+	if (g_dfs) {
+		u32 berr = 0xffffffff;
+		for (int l = 0; l < 8; l++) {
+			u32 h = g_dfs_hz[l];
+			if (!h || h < want)
+				continue;
+			u32 dv = (h + want / 2) / want, got = h / dv;
+			u32 err = got > want ? got - want : want - got;
+			err = (u32)((u64)err * 10000 / want);
+			if (dv >= 1 && dv <= 4095 && err < berr && err <= 200)
+				berr = err, lev = l, hz = h, div = dv;
+		}
+	} else {
+		for (int i = 0; i < 6; i++)
+			if (k_hz[i] % want == 0 && k_hz[i] / want <= 4095) {
+				hz = k_hz[i], div = k_hz[i] / want;
+				break;
+			}
+	}
+	if (!hz) {
+		lbegin();
+		ls("debit ");
+		ld(baud);
+		ls(" : aucune horloge ne convient");
+		lend();
+		return -1;
+	}
+	if (!g_dfs && rcg_set(hz))
+		return -1;
+	W(SE_GENI_CLK_SEL, (u32)lev & 7);
+	u32 v = 1u | (div << 4);
+	W(GENI_SER_M_CLK_CFG, v);
+	W(GENI_SER_S_CLK_CFG, v);
+	g_baud = baud;
+	if (!quiet) {
+		lbegin();
+		ls("debit ");
+		ld(baud);
+		ls(" : horloge ");
+		ld(hz);
+		ls(" Hz");
+		if (g_dfs) {
+			ls(" (niveau DFS ");
+			ld(lev);
+			ls(")");
+		}
+		ls(" div ");
+		ld(div);
+		ls(" sur-ech ");
+		ld(g_os);
+		lend();
+	}
+	return 0;
+}
+
+static void flow(int on)
+{
+	if (on) {
+		W(SE_UART_TX_TRANS_CFG, 0); /* CTS honoured */
+		W(SE_UART_MANUAL_RFR, 0);   /* RFR (our RTS) by hardware */
+	} else {
+		W(SE_UART_TX_TRANS_CFG, 1u << 1); /* UART_CTS_MASK: CTS ignored */
+		W(SE_UART_MANUAL_RFR, 1u << 31);
+		spin_us(10);
+		W(SE_UART_MANUAL_RFR, (1u << 31) | (1u << 1)); /* RTS not ready */
+	}
+	g_flow = on;
+}
+
 static int geni_init(void)
 {
 	u32 fw = R(GENI_FW_REVISION_RO), ver = rd(QUP0_HW_VER);
 	u32 p0 = R(SE_HW_PARAM_0), p1 = R(SE_HW_PARAM_1), st = R(SE_GENI_STATUS);
 	u32 proto = (fw >> 8) & 0xff;
-	g_os = 32, g_txdepth = 16;
+	g_os = 32, g_txdepth = 16, g_rxdepth = 16;
 	if (ver != 0xdeadbeef && ver >= 0x20050000)
 		g_os = 16;
 	u32 txd = (p0 >> 16) & 0x3f, rxd = (p1 >> 16) & 0x3f;
 	if (txd >= 4)
 		g_txdepth = txd;
+	if (rxd >= 4)
+		g_rxdepth = rxd;
 	lbegin();
 	ls("SE3 0x88c000 : fw ");
 	lx(fw, 4);
@@ -544,7 +626,7 @@ static int geni_init(void)
 	W(GENI_FORCE_DEFAULT, 1);
 	W(SE_GENI_DMA_MODE_EN, R(SE_GENI_DMA_MODE_EN) & ~1u);
 	W(SE_GENI_RX_WATERMARK, 2);
-	W(SE_GENI_RX_RFR_WATERMARK, (rxd >= 4 ? rxd : 16) - 2);
+	W(SE_GENI_RX_RFR_WATERMARK, g_rxdepth - 2);
 	W(SE_GENI_M_IRQ_EN, R(SE_GENI_M_IRQ_EN) | 0x33C0007E);
 	W(SE_GENI_S_IRQ_EN, R(SE_GENI_S_IRQ_EN) | 0x03003E3E);
 	/* packing: 8 bits x 4 per FIFO word, LSB first (geni_se_config_packing(8, 4, false)) */
@@ -567,35 +649,44 @@ static int geni_init(void)
 	return 0;
 }
 
-/* send n bytes; 0 = sent, -1 = stuck (logged) */
+/* send n bytes, busy-polling the TX FIFO (no sleep: at 3 Mbit/s the 64-byte FIFO drains in 0.2 ms);
+ * 0 = sent, -1 = stuck (logged) */
 static int tx(const u8 *b, unsigned n, long ms)
 {
-	if (wait_clr(SE + SE_GENI_STATUS, 1u, 50)) {
-		W(SE_GENI_M_CMD_CTRL, 1u << 1);
-		wait_clr(SE + SE_GENI_STATUS, 1u, 20);
+	u64 end = now_us() + (u64)ms * 1000;
+	if (R(SE_GENI_STATUS) & 1u) {
+		if (wait_clr(SE + SE_GENI_STATUS, 1u, ms)) {
+			W(SE_GENI_M_CMD_CTRL, 1u << 1);
+			wait_clr(SE + SE_GENI_STATUS, 1u, 20);
+		}
 	}
 	W(SE_GENI_M_IRQ_CLEAR, 0xffffffff);
 	W(SE_UART_TX_TRANS_LEN, n);
 	W(SE_GENI_M_CMD0, 1u << 27); /* UART_START_TX */
 	unsigned i = 0;
-	long spin = 0, lim = ms * 10;
+	int stuck = 0;
 	while (i < n) {
 		u32 wc = R(SE_GENI_TX_FIFO_STATUS) & 0x0fffffff;
-		if (wc + 1 < g_txdepth) {
+		u32 room = wc + 1 < g_txdepth ? g_txdepth - 1 - wc : 0;
+		if (!room) {
+			if (now_us() > end) {
+				stuck = 1;
+				break;
+			}
+			continue;
+		}
+		while (room-- && i < n) {
 			u32 w = 0;
 			for (unsigned k = 0; k < 4 && i + k < n; k++)
 				w |= (u32)b[i + k] << (8 * k);
 			W(SE_GENI_TX_FIFO, w);
 			i += 4;
-			continue;
 		}
-		if (++spin > lim)
-			break;
-		sleep_us(100);
 	}
-	while (i >= n && (R(SE_GENI_STATUS) & 1u) && ++spin <= lim)
-		sleep_us(100);
-	if (spin > lim) {
+	while (!stuck && (R(SE_GENI_STATUS) & 1u))
+		if (now_us() > end)
+			stuck = 1;
+	if (stuck) {
 		lbegin();
 		ls("emission bloquee (");
 		ld(n);
@@ -620,27 +711,36 @@ static int tx(const u8 *b, unsigned n, long ms)
 	return 0;
 }
 
-/* pull whatever the RX FIFO holds into g_rx */
-static void rx_poll(void)
+/* pull whatever the RX FIFO holds into g_rx; returns the number of bytes added */
+static unsigned rx_poll(void)
 {
-	rx_start();
 	u32 st = R(SE_GENI_RX_FIFO_STATUS);
 	if (st == 0xdeadbeef)
-		return;
+		return 0;
 	u32 wc = st & 0x1ffffff;
-	if (!wc)
-		return;
+	if (!wc) {
+		rx_start();
+		return 0;
+	}
+	unsigned before = g_rxn;
 	u32 lbv = (st >> 28) & 7;
 	for (u32 i = 0; i < wc; i++) {
 		u32 w = R(SE_GENI_RX_FIFO);
 		u32 nb = 4;
 		if (i == wc - 1 && (st & (1u << 31)) && lbv)
 			nb = lbv;
-		for (u32 k = 0; k < nb; k++)
+		for (u32 k = 0; k < nb; k++) {
+			if (g_skip) { /* payload of a packet we drop: never stored */
+				g_skip--;
+				continue;
+			}
 			if (g_rxn < sizeof(g_rx))
 				g_rx[g_rxn++] = (u8)(w >> (8 * k));
+		}
 	}
 	W(SE_GENI_S_IRQ_CLEAR, R(SE_GENI_S_IRQ_STATUS));
+	rx_start();
+	return g_rxn - before + 1;
 }
 
 static void rx_drop(unsigned n)
@@ -654,44 +754,131 @@ static void rx_drop(unsigned n)
 	g_rxn -= n;
 }
 
-/* one H4 event: ev[0] = code, ev[1] = length, ev[2..] = parameters. 0 = ok, -1 = timeout */
-static int read_event(u8 *ev, long ms)
+/* H4 framer: 1 = one event in ev (ev[0] = code, ev[1] = length, ev[2..] = parameters), 0 = nothing complete.
+ * ACL (0x02: handle 2, length 2), SCO (0x03: handle 2, length 1) and ISO (0x05) packets are skipped whole:
+ * after HCI_Reset the WCN3990 sends its debug log as ACL packets on handle 0x2EDC (hci_qca.c QCA_DEBUG_HANDLE).
+ * IBS bytes (0xFD wake, 0xFE sleep, 0xFC wake ack) are counted; a wake indication is acknowledged. */
+static int h4_next(u8 *ev)
 {
-	for (long t = 0; t <= ms * 5; t++) {
-		rx_poll();
-		/* skip anything that is not an event packet indicator (IBS bytes 0xfc/0xfd/0xfe, noise) */
-		while (g_rxn && g_rx[0] != 0x04) {
-			if (g_noise++ < 12) {
+	for (;;) {
+		if (!g_rxn)
+			return 0;
+		u8 t = g_rx[0];
+		if (t == 0x04) {
+			if (g_rxn < 3)
+				return 0;
+			unsigned need = 3u + g_rx[2];
+			if (g_rxn < need)
+				return 0;
+			for (unsigned i = 0; i < need - 1; i++)
+				ev[i] = g_rx[1 + i];
+			rx_drop(need);
+			return 1;
+		}
+		if (t == 0x02 || t == 0x05) {
+			if (g_rxn < 5)
+				return 0;
+			u32 h = g_rx[1] | (u32)g_rx[2] << 8, len = g_rx[3] | (u32)g_rx[4] << 8;
+			if (t == 0x05)
+				len &= 0x3fff;
+			if ((h & 0x0fff) == 0x0edc) {
+				if (!g_dbg) {
+					lbegin();
+					ls("journal de la puce (ACL 0x2edc, ignore) : 1er paquet ");
+					ld(len);
+					ls(" o :");
+					lbytes(g_rx + 5, g_rxn - 5 < len ? g_rxn - 5 : len);
+					lend();
+				}
+				g_dbg++;
+			}
+			g_acl++, g_aclbytes += len;
+			rx_drop(5);
+			if (len <= g_rxn)
+				rx_drop(len);
+			else {
+				g_skip = len - g_rxn;
+				g_rxn = 0;
+			}
+			continue;
+		} else if (t == 0x03) {
+			if (g_rxn < 4)
+				return 0;
+			u32 len = g_rx[3];
+			g_acl++, g_aclbytes += len;
+			rx_drop(4);
+			if (len <= g_rxn)
+				rx_drop(len);
+			else {
+				g_skip = len - g_rxn;
+				g_rxn = 0;
+			}
+			continue;
+		} else if (t == 0xfd || t == 0xfe || t == 0xfc) {
+			g_ibs++;
+			rx_drop(1);
+			if (t == 0xfd) {
+				u8 ack = 0xfc;
+				tx(&ack, 1, 50);
+			}
+			continue;
+		} else {
+			if (g_noise++ < 8) {
 				lbegin();
 				ls("octet hors paquet ");
-				lx(g_rx[0], 2);
+				lx(t, 2);
 				lend();
 			}
 			rx_drop(1);
+			continue;
 		}
-		if (g_rxn >= 3 && g_rxn >= 3u + g_rx[2]) {
-			unsigned len = g_rx[2];
-			for (unsigned i = 0; i < 2u + len; i++)
-				ev[i] = g_rx[1 + i];
-			rx_drop(3 + len);
-			return 0;
-		}
-		sleep_us(200);
 	}
-	return -1;
+}
+
+/* one event within ms (real time). 0 = ok, -1 = timeout */
+static int read_event(u8 *ev, long ms)
+{
+	u64 end = now_us() + (u64)ms * 1000;
+	for (;;) {
+		if (h4_next(ev))
+			return 0;
+		if (!rx_poll()) {
+			if (now_us() > end)
+				return h4_next(ev) ? 0 : -1;
+			yield();
+		}
+	}
 }
 
 static int cmd(u16 op, const u8 *p, unsigned plen)
 {
-	u8 *b = g_seg;
+	u8 *b = g_tx;
 	b[0] = 0x01, b[1] = (u8)op, b[2] = (u8)(op >> 8), b[3] = (u8)plen;
 	for (unsigned i = 0; i < plen; i++)
 		b[4 + i] = p[i];
 	return tx(b, 4 + plen, 500);
 }
 
-/* send a command, wait for its Command Complete (or any event when want_vse) */
-static int cmd_cc(u16 op, const u8 *p, unsigned plen, u8 *ev, long ms, const char *what, int vse_ok)
+static void log_unexp(const char *what, const u8 *ev)
+{
+	if (g_unexp++ < 12) {
+		lbegin();
+		ls(what);
+		ls(" : evenement inattendu");
+		lbytes(ev, 2u + ev[1]);
+		lend();
+	}
+}
+
+/* Command Complete with opcode 0x0000 = NOP: the controller only gives a command credit (ready again). */
+static int is_nop_cc(const u8 *ev)
+{
+	return ev[0] == 0x0e && ev[1] >= 3 && ev[3] == 0 && ev[4] == 0;
+}
+
+/* send a command, wait (real time) for its Command Complete, skipping NOP credits and unrelated events.
+ * vse_ok: a vendor event 0xFF answers it (WCN3990 answers 0xFC00/0x19 this way) -> returns 1. */
+static int cmd_cc(u16 op, const u8 *p, unsigned plen, u8 *ev, long ms, const char *what, int vse_ok, int logev)
 {
 	if (cmd(op, p, plen)) {
 		lbegin();
@@ -700,8 +887,10 @@ static int cmd_cc(u16 op, const u8 *p, unsigned plen, u8 *ev, long ms, const cha
 		lend();
 		return -1;
 	}
-	for (int k = 0; k < 4; k++) {
-		if (read_event(ev, ms)) {
+	u64 end = now_us() + (u64)ms * 1000;
+	for (;;) {
+		u64 t = now_us();
+		if (t > end || read_event(ev, (long)((end - t) / 1000) + 1)) {
 			lbegin();
 			ls(what);
 			ls(" : AUCUNE REPONSE en ");
@@ -714,19 +903,26 @@ static int cmd_cc(u16 op, const u8 *p, unsigned plen, u8 *ev, long ms, const cha
 			lend();
 			return -1;
 		}
-		lbegin();
-		ls(what);
-		ls(" <-");
-		lbytes(ev, 2u + ev[1]);
-		lend();
+		if (is_nop_cc(ev)) {
+			g_nop++;
+			continue;
+		}
+		if (logev) {
+			lbegin();
+			ls(what);
+			ls(" <-");
+			lbytes(ev, 2u + ev[1]);
+			lend();
+		}
 		if (ev[0] == 0x0e && ev[1] >= 3 && ev[3] == (u8)op && ev[4] == (u8)(op >> 8))
 			return 0;
 		if (ev[0] == 0x0f && ev[1] >= 4 && ev[4] == (u8)op && ev[5] == (u8)(op >> 8) && ev[2] != 0)
 			return -1; /* Command Status with an error */
-		if (ev[0] == 0xff && vse_ok) /* vendor event (WCN3990 answers 0xFC00 with it) */
+		if (ev[0] == 0xff && vse_ok)
 			return 1;
+		if (!logev)
+			log_unexp(what, ev);
 	}
-	return -1;
 }
 
 /* ---------- boot-args ---------- */
@@ -755,32 +951,206 @@ static long arg_num(const char *key, long def)
 	return def;
 }
 
-/* ---------- firmware (rampatch TLV + NVM), streamed in segments of <= 243 bytes as btqca.c ---------- */
+/* ---------- power pulses, SoC version, speed ---------- */
+static u32 g_romfv; /* rom version of the file names (0x21 -> crbtfw21.tlv) */
+
+static int power_pulses(void)
+{
+	/* hci_qca.c qca_regulator_init: off pulse 0xC0 at 2400, on pulse 0xFC at 115200, flow control off while
+	 * sending, 100 ms for the controller to boot */
+	u8 off = 0xC0, on = 0xFC;
+	flow(0);
+	rx_stop();
+	if (set_baud(2400, 0) || tx(&off, 1, 100))
+		say("impulsion d arret 0xC0 @2400 : ECHEC");
+	else
+		say("impulsion d arret 0xC0 @2400 envoyee");
+	spin_us(10000);
+	if (set_baud(115200, 0) || tx(&on, 1, 100)) {
+		say("impulsion de marche 0xFC @115200 : ECHEC : ETAPE 1 ECHEC (UART)");
+		return -1;
+	}
+	spin_us(100000);
+	lbegin();
+	ls("impulsion de marche 0xFC @115200 envoyee ; IOS ");
+	lx(R(SE_GENI_IOS), 2);
+	ls(" (bit1 = CTS : 0 = la puce accepte)");
+	lend();
+	return 0;
+}
+
+/* btqca qca_read_soc_version: 0xFC00 / EDL_PATCH_VER_REQ_CMD 0x19 -> vendor event ff 0e 00 02 <12 bytes> */
+static int soc_version(int hciflow, int quiet)
+{
+	u8 ev[260];
+	u8 vreq = 0x19;
+	rx_flush();
+	flow(hciflow ? 1 : 0);
+	int r = cmd_cc(0xFC00, &vreq, 1, ev, 300, "version SoC", 1, !quiet);
+	if (r < 0 && g_flow) {
+		say("nouvel essai CTS ignore");
+		flow(0);
+		rx_flush();
+		r = cmd_cc(0xFC00, &vreq, 1, ev, 300, "version SoC", 1, !quiet);
+	}
+	if (r != 1 || ev[1] < 14 || ev[2] != 0x00 || ev[3] != 0x02)
+		return -1;
+	u8 *v = ev + 4;
+	u32 prod = v[0] | v[1] << 8 | (u32)v[2] << 16 | (u32)v[3] << 24;
+	u32 patch = v[4] | v[5] << 8;
+	u32 rom = v[6] | v[7] << 8;
+	u32 soc = v[8] | v[9] << 8 | (u32)v[10] << 16 | (u32)v[11] << 24;
+	u32 sv = (soc << 16) | rom;
+	g_romfv = ((sv & 0xf00) >> 4) | (sv & 0xf);
+	/* a NOP Command Complete may follow the vendor event: take it now (short wait, real time) */
+	u64 end = now_us() + 20000;
+	while (now_us() < end) {
+		if (h4_next(ev)) {
+			if (is_nop_cc(ev) || (ev[0] == 0x0e && ev[3] == 0x00 && ev[4] == 0xfc))
+				g_nop++;
+			else
+				log_unexp("version SoC", ev);
+			break;
+		}
+		rx_poll();
+	}
+	if (quiet)
+		return 0;
+	lbegin();
+	ls("PUCE REPOND : produit ");
+	lx(prod, 8);
+	ls(" patch ");
+	lx(patch, 4);
+	ls(" ROM ");
+	lx(rom, 4);
+	ls(" SoC ");
+	lx(soc, 8);
+	ls(" -> fichiers crbtfw");
+	lh(g_romfv, 2);
+	ls(".tlv / crnv");
+	lh(g_romfv, 2);
+	ls(".bin");
+	lend();
+	return 0;
+}
+
+static int baud_code(u32 baud)
+{
+	switch (baud) {
+	case 115200: return 0x00;
+	case 921600: return 0x0A;
+	case 1000000: return 0x0B;
+	case 2000000: return 0x0D;
+	case 3000000: return 0x0E;
+	case 3200000: return 0x11;
+	}
+	return -1;
+}
+
+/* hci_qca.c qca_set_speed(QCA_OPER_SPEED) for the WCN3990: RTS held (flow off), 01 48 FC 01 <code> sent at the old
+ * speed, 1-10 ms, host switched, flow on, then the controller sends a vendor event at the NEW speed (the driver
+ * drops it, QCA_DROP_VENDOR_EVENT, and fails after 100 ms without it). Then the SoC version is read again at the
+ * new speed to prove the link. */
+static int oper_speed(u32 baud)
+{
+	int code = baud_code(baud);
+	if (code < 0)
+		return -1;
+	u64 t0 = now_us();
+	flow(0);
+	u8 c[5] = { 0x01, 0x48, 0xFC, 0x01, (u8)code };
+	if (tx(c, 5, 100))
+		return -1;
+	spin_us(5000);
+	rx_stop();
+	if (set_baud(baud, 0))
+		return -1;
+	g_rxn = 0, g_skip = 0;
+	rx_start();
+	flow(1);
+	u8 ev[260];
+	int got = 0;
+	u64 end = now_us() + 300000;
+	while (!got && now_us() < end) {
+		if (read_event(ev, 10))
+			continue;
+		if (ev[0] == 0xff) {
+			got = 1;
+			lbegin();
+			ls("changement de debit 0xFC48 code ");
+			lx((u32)code, 2);
+			ls(" : evenement fabricant au nouveau debit <-");
+			lbytes(ev, 2u + ev[1]);
+			ls(" (");
+			ld((long)((now_us() - t0) / 1000));
+			ls(" ms)");
+			lend();
+		} else if (is_nop_cc(ev)) {
+			g_nop++;
+		} else {
+			log_unexp("changement de debit", ev);
+		}
+	}
+	if (!got) {
+		lbegin();
+		ls("changement de debit ");
+		ld(baud);
+		ls(" : pas d evenement fabricant en 300 ms");
+		lend();
+	}
+	if (soc_version(1, 1)) {
+		lbegin();
+		ls("version SoC @");
+		ld(baud);
+		ls(" : PAS DE REPONSE");
+		lend();
+		return -1;
+	}
+	lbegin();
+	ls("version SoC relue @");
+	ld(baud);
+	ls(" : OK, lien au nouveau debit prouve");
+	lend();
+	return 0;
+}
+
+/* ---------- firmware (rampatch TLV + NVM), segments of <= 243 bytes as btqca.c qca_download_firmware ---------- */
 static long fw_open(const char *path)
 {
 	return sc6(SYS_open, (long)path, O_RDONLY, 0, 0, 0, 0);
 }
 
-static int seg_send(const u8 *d, unsigned n, int wait_vse, int wait_cc, const char *what, unsigned idx)
+/* After an acknowledged segment the WCN3990 sends the vendor event ff 03 00 04 <result> (EDL_TVL_DNLD_RES_EVT,
+ * what btqca waits for) and a Command Complete giving the command credit back: opcode 0x0000 (NOP, seen in bt1)
+ * or 0xFC00. Order free; the credit is waited for at most 100 ms after the vendor event. */
+static u32 g_seg_vse, g_seg_cc;
+static int seg_ack(int want_vse, int want_cc, const char *what, unsigned idx, long ms)
 {
-	u8 p[2 + 243], ev[260];
-	p[0] = 0x1E, p[1] = (u8)n;
-	for (unsigned i = 0; i < n; i++)
-		p[2 + i] = d[i];
-	if (cmd(0xFC00, p, 2 + n))
-		return -1;
-	int got_vse = !wait_vse, got_cc = !wait_cc;
+	u8 ev[260];
+	int got_vse = !want_vse, got_cc = !want_cc;
+	u64 end = now_us() + (u64)ms * 1000, cc_end = 0;
 	while (!got_vse || !got_cc) {
-		if (read_event(ev, got_vse ? 100 : 2000)) {
-			if (got_vse) /* the CC did not come: btqca waits for the VSE only */
-				return 0;
+		u64 t = now_us();
+		if (got_vse) {
+			if (!cc_end)
+				cc_end = t + 100000;
+			if (t > cc_end)
+				break;
+		} else if (t > end) {
 			lbegin();
 			ls(what);
 			ls(" segment ");
 			ld(idx);
-			ls(" : pas d acquittement");
+			ls(" : pas d acquittement en ");
+			ld(ms);
+			ls(" ms");
 			lend();
 			return -1;
+		}
+		if (!h4_next(ev)) {
+			if (!rx_poll())
+				yield();
+			continue;
 		}
 		if (ev[0] == 0xff && ev[1] >= 3 && ev[2] == 0x00 && ev[3] == 0x04) {
 			if (ev[4] != 0) {
@@ -793,18 +1163,66 @@ static int seg_send(const u8 *d, unsigned n, int wait_vse, int wait_cc, const ch
 				lend();
 				return -1;
 			}
-			got_vse = 1;
-		} else if (ev[0] == 0x0e && ev[1] >= 4 && ev[3] == 0x00 && ev[4] == 0xFC) {
-			got_cc = 1;
+			got_vse = 1, g_seg_vse++;
+		} else if (is_nop_cc(ev)) {
+			got_cc = 1, g_seg_cc++;
+		} else if (ev[0] == 0x0e && ev[1] >= 3 && ev[3] == 0x00 && ev[4] == 0xFC) {
+			if (ev[1] >= 4 && ev[5] != 0) {
+				lbegin();
+				ls(what);
+				ls(" segment ");
+				ld(idx);
+				ls(" : Command Complete statut ");
+				lx(ev[5], 2);
+				lend();
+				return -1;
+			}
+			got_cc = 1, g_seg_cc++;
 		} else {
-			lbegin();
-			ls(what);
-			ls(" evenement inattendu");
-			lbytes(ev, 2u + ev[1]);
-			lend();
+			log_unexp(what, ev);
 		}
 	}
 	return 0;
+}
+
+static int seg_send(const u8 *d, unsigned n, int want_vse, int want_cc, const char *what, unsigned idx, long ms)
+{
+	u8 p[2 + 243];
+	p[0] = 0x1E, p[1] = (u8)n;
+	for (unsigned i = 0; i < n; i++)
+		p[2 + i] = d[i];
+	if (cmd(0xFC00, p, 2 + n)) {
+		lbegin();
+		ls(what);
+		ls(" segment ");
+		ld(idx);
+		ls(" : emission impossible");
+		lend();
+		return -1;
+	}
+	if (!want_vse && !want_cc) {
+		/* not acknowledged: only look at what may have come (an error would be a vendor event) */
+		u8 ev[260];
+		rx_poll();
+		while (h4_next(ev)) {
+			if (ev[0] == 0xff && ev[1] >= 3 && ev[2] == 0x00 && ev[3] == 0x04 && ev[4] != 0) {
+				lbegin();
+				ls(what);
+				ls(" segment ");
+				ld(idx);
+				ls(" refuse : code ");
+				lx(ev[4], 2);
+				lend();
+				return -1;
+			}
+			if (is_nop_cc(ev))
+				g_nop++;
+			else
+				log_unexp(what, ev);
+		}
+		return 0;
+	}
+	return seg_ack(want_vse, want_cc, what, idx, ms);
 }
 
 static int send_patch(const char *path)
@@ -826,7 +1244,7 @@ static int send_patch(const char *path)
 		return -1;
 	}
 	u32 total = (u32)hdr[1] | (u32)hdr[2] << 8 | (u32)hdr[3] << 16;
-	u32 mode = hdr[14]; /* tlv_type_patch.download_mode */
+	u32 mode = hdr[14]; /* tlv_type_patch.download_mode: 0 none skipped, 1 skip VSE, 2 skip CC, 3 skip both */
 	int vse = !(mode == 1 || mode == 3), cc = !(mode == 2 || mode == 3);
 	lbegin();
 	ls("rampatch ");
@@ -835,24 +1253,27 @@ static int send_patch(const char *path)
 	ld(total + 4);
 	ls(" o, mode d acquittement ");
 	ld(mode);
+	ls(" @");
+	ld(g_baud);
 	lend();
 	/* rewind: btqca sends the whole file, header included */
 	sc6(SYS_close, fd, 0, 0, 0, 0, 0);
 	fd = fw_open(path);
+	u64 t0 = now_us();
+	g_seg_vse = g_seg_cc = 0;
 	unsigned idx = 0, sent = 0, size = total + 4;
 	while (sent < size) {
 		unsigned want = size - sent > 243 ? 243 : size - sent;
-		long r = sc6(SYS_read, fd, (long)g_seg + 8, want, 0, 0, 0);
+		u8 d[243];
+		long r = sc6(SYS_read, fd, (long)d, want, 0, 0, 0);
 		if (r != (long)want) {
 			say("rampatch : lecture courte");
 			sc6(SYS_close, fd, 0, 0, 0, 0, 0);
 			return -1;
 		}
-		u8 d[243];
-		for (unsigned i = 0; i < want; i++)
-			d[i] = g_seg[8 + i];
-		int last = sent + want >= size;
-		if (seg_send(d, want, vse || last, cc && !last ? cc : 0, "rampatch", idx)) {
+		/* btqca: "the last segment is always acked regardless download mode" -> mode NONE for it (VSE + CC) */
+		int last = sent + want >= size || want < 243;
+		if (seg_send(d, want, vse || last, cc || last, "rampatch", idx, last ? 3000 : 2000)) {
 			sc6(SYS_close, fd, 0, 0, 0, 0, 0);
 			return -1;
 		}
@@ -862,7 +1283,13 @@ static int send_patch(const char *path)
 	lbegin();
 	ls("rampatch envoye : ");
 	ld(idx);
-	ls(" segments");
+	ls(" segments en ");
+	ld((long)((now_us() - t0) / 1000));
+	ls(" ms (acquittements : ");
+	ld(g_seg_vse);
+	ls(" VSE, ");
+	ld(g_seg_cc);
+	ls(" CC)");
 	lend();
 	return 0;
 }
@@ -886,8 +1313,11 @@ static int send_nvm(const char *path)
 	/* btqca qca_tlv_check_data: a type 4 header encloses several tag sets (crnv21.bin of the ROM: set type 2 of
 	 * 3627 o with tags 2/17/27, then set type 3 of 1071 o); the whole file is sent, tags are patched in place.
 	 * Tag 17 (HCI): byte 0 bit 7 = software in-band sleep (0x82 in the file), which this daemon does not answer ->
-	 * OFF; byte 2 = UART speed after the download (0x11 = 3.2 Mbit/s in the file) -> 115200 (code 0), the speed we
-	 * stay at. Tag 27 bit 0 = deep sleep (on in the file) -> OFF for this first step. Tag 2 = BD address. */
+	 * OFF; byte 2 = UART speed after the download -> the operating speed already in use (btqca writes
+	 * config->user_baud_rate there). Tag 27 bit 0 = deep sleep -> OFF for this step. Tag 2 = BD address. */
+	int code = baud_code(g_baud);
+	if (code < 0)
+		code = 0;
 	u32 o = 4, oend = 4 + ((u32)g_nvm[1] | (u32)g_nvm[2] << 8 | (u32)g_nvm[3] << 16);
 	if (oend > (u32)n)
 		oend = (u32)n;
@@ -898,14 +1328,7 @@ static int send_nvm(const char *path)
 		u32 i = o + 4, end = o + 4 + sl;
 		if (end > oend)
 			end = oend;
-		lbegin();
-		ls("NVM jeu type ");
-		ld(st);
-		ls(" : ");
-		ld(sl);
-		ls(" o");
-		lend();
-		while (i + 12 <= end) {
+		while (st == 2 && i + 12 <= end) {
 			u32 tag = g_nvm[i] | (u32)g_nvm[i + 1] << 8, tl = g_nvm[i + 2] | (u32)g_nvm[i + 3] << 8;
 			u8 *d = g_nvm + i + 12;
 			if (i + 12 + tl > end)
@@ -917,12 +1340,14 @@ static int send_nvm(const char *path)
 				ls(" ");
 				lx(d[2], 2);
 				d[0] &= 0x7f;
-				d[2] = 0x00;
+				d[2] = (u8)code;
 				ls(" -> ");
 				lx(d[0], 2);
 				ls(" ");
 				lx(d[2], 2);
-				ls(" (IBS coupe, 115200 apres chargement)");
+				ls(" (IBS coupe, debit garde ");
+				ld(g_baud);
+				ls(")");
 				lend();
 			} else if (tag == 27 && tl >= 1) {
 				lbegin();
@@ -945,10 +1370,13 @@ static int send_nvm(const char *path)
 		}
 		o = o + 4 + sl;
 	}
+	/* NVM download: no download mode in its header -> every segment acknowledged (VSE + CC) */
+	u64 t0 = now_us();
+	g_seg_vse = g_seg_cc = 0;
 	unsigned idx = 0;
 	for (long s = 0; s < n; s += 243, idx++) {
 		unsigned want = n - s > 243 ? 243 : (unsigned)(n - s);
-		if (seg_send(g_nvm + s, want, 1, 1, "NVM", idx))
+		if (seg_send(g_nvm + s, want, 1, 1, "NVM", idx, 2000))
 			return -1;
 	}
 	lbegin();
@@ -956,7 +1384,13 @@ static int send_nvm(const char *path)
 	ld(n);
 	ls(" o, ");
 	ld(idx);
-	ls(" segments");
+	ls(" segments en ");
+	ld((long)((now_us() - t0) / 1000));
+	ls(" ms (acquittements : ");
+	ld(g_seg_vse);
+	ls(" VSE, ");
+	ld(g_seg_cc);
+	ls(" CC)");
 	lend();
 	return 0;
 }
@@ -972,9 +1406,14 @@ int main(int argc, char **argv)
 		g_args[0] = 0;
 	long en = arg_num("davincibt", 1), delay = arg_num("davincibtdelay", 30);
 	long usefw = arg_num("davincibtfw", 1), hciflow = arg_num("davincibtflow", 1);
+	long obaud = arg_num("davincibtbaud", 3000000);
+	if (baud_code((u32)obaud) < 0 || !hciflow)
+		obaud = 115200;
 	lbegin();
-	ls("btd davinci 1 (WCN3990 par UART QUP0 SE3) : davincibt=");
+	ls("btd davinci 2 (WCN3990 par UART QUP0 SE3) : davincibt=");
 	ld(en);
+	ls(", debit de travail ");
+	ld(obaud);
 	ls(", depart dans ");
 	ld(delay);
 	ls(" s");
@@ -993,6 +1432,7 @@ int main(int argc, char **argv)
 		lend();
 		return 1;
 	}
+	u64 tstart = now_us();
 
 	/* 1. rails (bt_wcn3990 of davinci-miui.dts): io ldoa10 1.70-1.90 V (rail 1.72-1.832 V), core ldoc2
 	 *    1.245-1.35 V (wland: 1304 mV), pa ldoc10 3.2-3.4 V (wland: 3304 mV), xtal ldoc1 1.7-1.9 V (wland: 1800) */
@@ -1011,7 +1451,7 @@ int main(int argc, char **argv)
 			ld(rc);
 		}
 		lend();
-		sleep_ms(20);
+		spin_us(20000);
 	}
 	/* 2-3. clocks, pins */
 	clocks_on();
@@ -1021,113 +1461,66 @@ int main(int argc, char **argv)
 		say("SE3 n est pas un UART utilisable : ETAPE 1 ECHEC (UART)");
 		return 1;
 	}
-	/* 5. power pulses (hci_qca.c qca_regulator_init: off pulse 0xC0 at 2400, on pulse 0xFC at 115200,
-	 *    flow control off while sending, 100 ms for the controller to boot) */
-	{
-		u8 off = 0xC0, on = 0xFC;
-		lbegin();
-		ls("avant impulsions : IOS ");
-		lx(R(SE_GENI_IOS), 2);
-		lend();
-		if (set_baud(2400) || tx(&off, 1, 100)) {
-			say("impulsion d arret 0xC0 @2400 : ECHEC");
-		} else {
-			say("impulsion d arret 0xC0 @2400 envoyee");
-		}
-		sleep_ms(10);
-		if (set_baud(115200) || tx(&on, 1, 100)) {
-			say("impulsion de marche 0xFC @115200 : ECHEC : ETAPE 1 ECHEC (UART)");
-			return 1;
-		}
-		sleep_ms(100);
-		lbegin();
-		ls("impulsion de marche 0xFC @115200 envoyee ; IOS ");
-		lx(R(SE_GENI_IOS), 2);
-		ls(" (bit1 = CTS : 0 = la puce accepte)");
-		lend();
-	}
-	rx_stop();
-	flow(hciflow ? 1 : 0);
-	g_rxn = 0;
-	rx_start();
-
-	/* 6a. SoC version (btqca qca_read_soc_version: 0xFC00 / EDL_PATCH_VER_REQ_CMD 0x19 -> vendor event) */
-	u8 ev[260];
-	u8 vreq = 0x19;
-	int r = cmd_cc(0xFC00, &vreq, 1, ev, 1000, "version SoC", 1);
-	if (r < 0 && g_flow) {
-		say("nouvel essai CTS ignore");
-		flow(0);
-		g_rxn = 0;
-		r = cmd_cc(0xFC00, &vreq, 1, ev, 1000, "version SoC", 1);
-	}
-	u32 rom = 0;
-	if (r == 1 && ev[1] >= 14 && ev[2] == 0x00 && ev[3] == 0x02) {
-		u8 *v = ev + 4;
-		u32 prod = v[0] | v[1] << 8 | (u32)v[2] << 16 | (u32)v[3] << 24;
-		u32 patch = v[4] | v[5] << 8;
-		rom = v[6] | v[7] << 8;
-		u32 soc = v[8] | v[9] << 8 | (u32)v[10] << 16 | (u32)v[11] << 24;
-		u32 sv = (soc << 16) | rom;
-		u32 fv = ((sv & 0xf00) >> 4) | (sv & 0xf);
-		rom = fv;
-		lbegin();
-		ls("PUCE REPOND : produit ");
-		lx(prod, 8);
-		ls(" patch ");
-		lx(patch, 4);
-		ls(" ROM ");
-		lx(v[6] | v[7] << 8, 4);
-		ls(" SoC ");
-		lx(soc, 8);
-		ls(" -> fichiers crbtfw");
-		lh(fv, 2);
-		ls(".tlv / crnv");
-		lh(fv, 2);
-		ls(".bin");
-		lend();
-	} else if (r < 0) {
+	/* 5. power pulses, 6a. SoC version at 115200 */
+	if (power_pulses())
+		return 1;
+	if (soc_version((int)hciflow, 0)) {
 		say("la puce ne repond pas a la demande de version : ETAPE 1 ECHEC (HCI)");
 		return 1;
 	}
+	u64 tver = now_us();
 
-	/* 6b. firmware, when Martin's files are there */
-	if (usefw && rom) {
+	/* 6b. operating speed before the download (qca_setup order); on failure: power cycle, stay at 115200 */
+	if (obaud != 115200 && !g_flow)
+		say("CTS ignore (repli) : on reste a 115200");
+	if (obaud != 115200 && g_flow && oper_speed((u32)obaud)) {
+		say("debit rapide refuse : nouvelle mise sous tension, on reste a 115200");
+		if (power_pulses() || soc_version((int)hciflow, 0)) {
+			say("la puce ne repond plus apres le repli : ETAPE 1 ECHEC (HCI)");
+			return 1;
+		}
+	}
+	u64 tspd = now_us();
+
+	/* 6c. firmware, when Martin's files are there */
+	u64 tpatch = tspd, tnvm = tspd;
+	if (usefw && g_romfv) {
 		char p1[64], p2[64];
 		const char *base = "/private/var/local/fw/bt/crbtfw";
 		unsigned k = 0;
 		for (; base[k]; k++)
 			p1[k] = base[k];
-		p1[k++] = "0123456789abcdef"[(rom >> 4) & 0xf];
-		p1[k++] = "0123456789abcdef"[rom & 0xf];
+		p1[k++] = "0123456789abcdef"[(g_romfv >> 4) & 0xf];
+		p1[k++] = "0123456789abcdef"[g_romfv & 0xf];
 		p1[k++] = '.', p1[k++] = 't', p1[k++] = 'l', p1[k++] = 'v', p1[k] = 0;
 		base = "/private/var/local/fw/bt/crnv";
 		for (k = 0; base[k]; k++)
 			p2[k] = base[k];
-		p2[k++] = "0123456789abcdef"[(rom >> 4) & 0xf];
-		p2[k++] = "0123456789abcdef"[rom & 0xf];
+		p2[k++] = "0123456789abcdef"[(g_romfv >> 4) & 0xf];
+		p2[k++] = "0123456789abcdef"[g_romfv & 0xf];
 		p2[k++] = '.', p2[k++] = 'b', p2[k++] = 'i', p2[k++] = 'n', p2[k] = 0;
 		int pr = send_patch(p1);
+		tpatch = now_us();
 		if (pr == 0) {
-			sleep_ms(10);
+			spin_us(10000); /* btqca: "give the controller some time to get ready to receive the NVM" */
 			if (send_nvm(p2) < 0)
 				say("NVM : ECHEC (on continue sur la ROM + rampatch)");
-			sleep_ms(10);
 		} else if (pr < 0) {
 			say("rampatch : ECHEC (on continue sur la ROM)");
 		}
+		tnvm = now_us();
 	}
 
-	/* 6c. HCI_Reset, Read_Local_Version_Information, Read_BD_ADDR */
+	/* 6d. HCI_Reset, Read_Local_Version_Information, Read_BD_ADDR (framed: the chip's ACL debug log is skipped) */
+	u8 ev[260];
 	int ok = 1;
-	g_rxn = 0;
-	if (cmd_cc(0x0C03, 0, 0, ev, 2000, "HCI_Reset", 0) != 0 || ev[5] != 0) {
+	if (cmd_cc(0x0C03, 0, 0, ev, 2000, "HCI_Reset", 0, 0) != 0 || ev[1] < 4 || ev[5] != 0) {
 		say("HCI_Reset sans Command Complete OK");
 		ok = 0;
 	} else {
 		say("HCI_Reset : OK (statut 0x00)");
 	}
-	if (cmd_cc(0x1001, 0, 0, ev, 1000, "version locale", 0) == 0 && ev[1] >= 12 && ev[5] == 0) {
+	if (cmd_cc(0x1001, 0, 0, ev, 1000, "version locale", 0, 0) == 0 && ev[1] >= 12 && ev[5] == 0) {
 		lbegin();
 		ls("VERSION LOCALE : HCI ");
 		ld(ev[6]);
@@ -1142,9 +1535,10 @@ int main(int argc, char **argv)
 		lx(ev[12] | ev[13] << 8, 4);
 		lend();
 	} else {
+		say("version locale : pas de Command Complete valable");
 		ok = 0;
 	}
-	if (cmd_cc(0x1009, 0, 0, ev, 1000, "adresse BD", 0) == 0 && ev[1] >= 10 && ev[5] == 0) {
+	if (cmd_cc(0x1009, 0, 0, ev, 1000, "adresse BD", 0, 0) == 0 && ev[1] >= 10 && ev[5] == 0) {
 		lbegin();
 		ls("BD_ADDR ");
 		for (int i = 5; i >= 0; i--) {
@@ -1159,9 +1553,44 @@ int main(int argc, char **argv)
 		ls(same_nvm ? " (= adresse par defaut du NVM : la vraie est dans persist, a poser par 0xFC14 plus tard)" : "");
 		lend();
 	} else {
+		say("adresse BD : pas de Command Complete valable");
 		ok = 0;
 	}
-	say(ok ? "ETAPE 1 OK : puce alimentee, UART, HCI_Reset, version et adresse lues (la puce reste allumee)"
-	       : "ETAPE 1 PARTIELLE : la puce repond mais une commande HCI a echoue (voir lignes ci-dessus)");
+	u64 tend = now_us();
+	lbegin();
+	ls("durees (ms) : mise en route+version ");
+	ld((long)((tver - tstart) / 1000));
+	ls(", debit ");
+	ld((long)((tspd - tver) / 1000));
+	ls(", rampatch ");
+	ld((long)((tpatch - tspd) / 1000));
+	ls(", NVM ");
+	ld((long)((tnvm - tpatch) / 1000));
+	ls(", reset+lectures ");
+	ld((long)((tend - tnvm) / 1000));
+	ls(" ; flux H4 : ");
+	ld(g_acl);
+	ls(" paquets ACL (");
+	ld(g_dbg);
+	ls(" journal 0x2edc, ");
+	ld(g_aclbytes);
+	ls(" o), ");
+	ld(g_nop);
+	ls(" CC NOP, ");
+	ld(g_ibs);
+	ls(" IBS, ");
+	ld(g_noise);
+	ls(" octets hors paquet, ");
+	ld(g_unexp);
+	ls(" evenements inattendus");
+	lend();
+	lbegin();
+	ls(ok ? "ETAPE 1 OK : puce alimentee, firmware charge, HCI_Reset, version et adresse lues en "
+	      : "ETAPE 1 PARTIELLE : la puce repond mais une commande HCI a echoue (voir lignes ci-dessus) apres ");
+	ld((long)((tend - tstart) / 1000));
+	ls(" ms @");
+	ld(g_baud);
+	ls(" (la puce reste allumee)");
+	lend();
 	return 0;
 }

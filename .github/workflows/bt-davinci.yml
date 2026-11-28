@@ -46,7 +46,7 @@ jobs:
           nm -m $B | head -40 || true
           otool -L $B
           echo "imported symbols:"; nm -u $B | tee phone/bt/out/btd.imports
-          strings $B | grep -F 'btd davinci 1 (WCN3990 par UART QUP0 SE3)'
+          strings $B | grep -F 'btd davinci 2 (WCN3990 par UART QUP0 SE3)'
           SZ=$(stat -f %z $B); echo "size $SZ"
           [ "$SZ" -le 131072 ] || { echo "btd unexpectedly big: $SZ"; exit 1; }
           if grep -v -E '^(dyld_stub_binder)?$' phone/bt/out/btd.imports | grep -q .; then echo "btd imports symbols"; exit 1; fi
