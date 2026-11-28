@@ -1,0 +1,51 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ab5aa13..2190d20 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1361,6 +1361,26 @@ AppleARMBacklight::publishDisplayParams(void)
+ 	params->release();
+ }
+ 
++/*
++ * davinci (Mi 9T, 0185): davincidim=0 keeps the panel at full scale whatever brightness iOS asks for. The AMOLED
++ * software dimming above darkens every pixel (iOS settles near 138 nits -> about 47 %: grey veil over the whole UI,
++ * dark icons). 0 nits (display off -> alpha 255) is kept, so blanking still works. Default 1 = unchanged.
++ */
++static int davinci_dim_mode = -1;
++
++static int
++davinci_dim_get(void)
++{
++	if (davinci_dim_mode < 0) {
++		uint32_t v = 1;
++		if (!PE_parse_boot_argn("davincidim", &v, sizeof(v))) {
++			v = 1;
++		}
++		davinci_dim_mode = (int)v;
++	}
++	return davinci_dim_mode;
++}
++
+ void
+ AppleARMBacklight::applyNitsQ16(uint32_t rawQ16)
+ {
+@@ -1390,6 +1410,9 @@ AppleARMBacklight::applyNitsQ16(uint32_t rawQ16)
+ 			fRawLevel = 2047;
+ 		}
+ 	}
++	if (rawQ16 != 0 && davinci_dim_get() == 0) {
++		alpha = 0;	/* davincidim=0 (0185): no software dimming while the display is on */
++	}
+ 	uint32_t prev = sweet_backlight_alpha;
+ 	sweet_backlight_alpha = alpha;
+ 	setProperty("brightness-nits", (uint64_t)rawQ16, 32);
+@@ -1425,6 +1448,9 @@ AppleARMBacklight::start(IOService *provider)
+ 	gMainBacklight = this;
+ 	registerService();
+ 	IOLog("SWEET BL: AppleARMBacklight registered on /backlight (max 625 nits)\n");
++	if (davinci_dim_get() == 0) {
++		IOLog("SWEET BL: davincidim=0: software dimming off (0185), panel kept at full scale\n");
++	}
+ 	return true;
+ }
+ 
