@@ -7,7 +7,8 @@
  * 1. DIAG, 45 s after en0 is live: short "WIFI DIAG:" console lines (never a secret): wifid's known-networks plist
  *    (and the older names), the keychain database, what wifid asked of wland, what wland's own scan hears, and
  *    what the keychain holds for the service "AirPort" (wifid's network passwords), read with SecItemCopyMatching
- *    by a child `wland kc` (same binary, entitlements keychain-access-groups apple / com.apple.wifi / *): a hang or
+ *    by a child `wland kc` (same binary, entitlements keychain-access-groups apple / com.apple.wifi(d); no "*",
+ *    which iOS 26's securityd rejects for binaries Apple has not allowlisted, upstream HANDOFF.md:19): a hang or
  *    a crash in Security.framework never touches the parent, which holds the modem (one boot per phone boot).
  * 2. AUTO: 60 s after the first scan, if nothing is joined, wifid has asked for nothing and wland has no wlan.conf
  *    or remembered network: for each visible network with a password in the keychain (strongest first), join it

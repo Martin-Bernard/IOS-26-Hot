@@ -13,7 +13,6 @@
 		<string>apple</string>
 		<string>com.apple.wifi</string>
 		<string>com.apple.wifid</string>
-		<string>*</string>
 	</array>
 </dict>
 </plist>
