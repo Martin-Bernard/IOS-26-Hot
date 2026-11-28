@@ -30,6 +30,9 @@
  *      (see "7. relay" below and phone/bt/btshim.c).
  *   8. (version 7) answers bluetoothd's Broadcom vendor commands WITH return parameters (vsc_retlen): a bare status
  *      made 0xFDDA's parser assert (abort, bt6); and restarts libbtshim's launch counter at every boot.
+ *   9. (version 8) echoes the sub-opcode first in the answers to LE Meta 0xFCE9 / LE Meta 2 0xFD23 (bluetoothd's
+ *      _BCM_SubOpcodeChecker drops the answer otherwise: BD_VSC_LE_META_ENA_FEATURES timed out, _exit(1), bt7), and
+ *      keeps libbtshim's launch counter itself (number of relay clients), bluetoothd's sandbox cannot write it.
  * Boot-args: davincibt=0 (do nothing), davincibtdelay=N (seconds before starting, default 30),
  * davincibtrelay=0 (stop after stage 1, as btd 2), davincibtaddr=aa:bb:cc:dd:ee:ff (BD_ADDR to set),
  * davincibtfw=0 (never download the firmware), davincibtflow=0 (CTS ignored, stays at 115200),
@@ -1563,6 +1566,19 @@ static unsigned vsc_retlen(u16 op, const u8 *par, unsigned plen, u8 *ret)
 		ret[0] = g_advinst;
 		return 1;
 	}
+	/* btd 8: LE Meta (0xFCE9) and LE Meta 2 (0xFD23) multiplex sub-commands behind their 1st parameter byte, and
+	 * bluetoothd 26.5.2 matches their Command Complete on it: handle_CommandComplete (0x100004e8c) reads the status,
+	 * then its pending-command search (0x1000220e8) calls _BCM_SubOpcodeChecker (0x10002220c, registered at
+	 * 0x100b4b0f0) for these two opcodes only; it reads the NEXT return byte and wants the sub-opcode the command
+	 * was sent with. bt7 answered 16 zero bytes: sub-opcode 0 != 1 for _BCM_LEMetaEnableFeatures (01 + u32), the
+	 * answer matched no pending command, its callback (0x10008b0e4 -> VSC complete 0x1000225c8, id 0xe4) never ran,
+	 * and waitForVSC (0x100021a60, 15 s) logged "BD_VSC_LE_META_ENA_FEATURES timedout waiting for controller" then
+	 * "VSC stall detected" -> _exit(1), relaunched every ~17 s. So: sub-opcode echoed, then 16 zero bytes for the
+	 * sub-command's own parser (the checker consumes the echo). */
+	if (op == 0xfce9 || op == 0xfd23) {
+		ret[0] = plen ? par[0] : 0;
+		return 17;
+	}
 	return 16;
 }
 
@@ -2077,6 +2093,25 @@ struct sun_addr {
 	char path[104];
 };
 
+/* btd 8: libbtshim's launch counter (read only by libbtshim: bluetoothd's sandbox cannot write /private/var/run) */
+static u32 g_nclients;
+static void runs_store(u32 n)
+{
+	char s[12];
+	unsigned k = sizeof(s);
+	s[--k] = '\n';
+	do {
+		s[--k] = (char)('0' + n % 10);
+		n /= 10;
+	} while (n && k);
+	long fd = sc6(SYS_open, (long)"/private/var/run/btshim-runs", O_WRONLY | O_CREAT | O_TRUNC, 0644, 0, 0, 0);
+	if (fd >= 0) {
+		sc6(SYS_write, fd, (long)(s + k), sizeof(s) - k, 0, 0, 0);
+		sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+		sc6(SYS_chmod, (long)"/private/var/run/btshim-runs", 0644, 0, 0, 0, 0);
+	}
+}
+
 static int relay(void)
 {
 	set_bdaddr();
@@ -2116,16 +2151,16 @@ static int relay(void)
 	ls(path);
 	ls(" (0666) @");
 	ld(g_baud);
-	ls(" ; commandes fabricant simulees AVEC parametres de retour (btd 7), le reste vers la puce");
+	ls(" ; commandes fabricant simulees AVEC parametres de retour, sous-opcode 0xFCE9/0xFD23 renvoye (btd 8), le reste vers la puce");
 	lend();
-	/* btd 7: the libbtshim launch counter lives in /private/var/run, which survives reboots on this port (bt6 read
-	 * "launch 99" at its first bluetoothd, hence 40 os_log lines instead of 400): restart it at every boot */
+	/* btd 8: the libbtshim launch counter. bt7 unlinked it here, but bluetoothd's sandbox cannot create or write
+	 * /private/var/run/btshim-runs (bt7 read "launch 99" = open failed: 40 os_log lines, the info lines after
+	 * DeviceManager init were lost). btd keeps it now: the number of relay clients so far, written at every
+	 * connection; libbtshim only reads it (launch = clients so far + 1). */
+	runs_store(0);
 	{
-		long u = sc6(SYS_unlink, (long)"/private/var/run/btshim-runs", 0, 0, 0, 0, 0);
 		lbegin();
-		ls("libbtshim : compteur de lancements /private/var/run/btshim-runs remis a zero (unlink -> ");
-		ld(u < 0 ? -u : 0);
-		ls(")");
+		ls("libbtshim : compteur de lancements /private/var/run/btshim-runs tenu par btd (0, puis +1 par client)");
 		lend();
 	}
 	inject_shim();
@@ -2192,6 +2227,7 @@ static int relay(void)
 					ld(c);
 					ls(") : bluetoothd/BlueTool parle a la puce par btshim");
 					lend();
+					runs_store(++g_nclients);
 				}
 			}
 			for (int i = 0; i < NCLI; i++)
@@ -2274,7 +2310,7 @@ int main(int argc, char **argv)
 	if (baud_code((u32)obaud) < 0 || !hciflow)
 		obaud = 115200;
 	lbegin();
-	ls("btd davinci 7 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 7 : 0x0C5B simulee, VSC Broadcom avec parametres de retour) : davincibt=");
+	ls("btd davinci 8 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 8 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcode LE Meta renvoye) : davincibt=");
 	ld(en);
 	ls(", debit de travail ");
 	ld(obaud);

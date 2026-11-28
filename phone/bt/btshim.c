@@ -47,6 +47,8 @@
  *     parameters); os_log errors/faults get their own budget; btd 7 restarts the launch counter at every boot.
  *     The cause found by reading bluetoothd (Write_Default_Erroneous_Data_Reporting refused for a missing
  *     Supported_Commands bit) is fixed in btd 6.
+ *   - btshim 8: the launch counter is only READ (btd 8 writes it: bluetoothd's sandbox cannot), so the first
+ *     bluetoothd on the relay gets its 400 os_log lines again (bt7 read "launch 99").
  * Every step is one "BT: shim[pid name]: ..." line on stderr; launchd points it at /dev/null, which kernel 0048 copies
  * to the console as "|bluetoothd| BT: shim..." / "|BlueTool| BT: shim..." when both names are in boot-arg sweetnull.
  */
@@ -611,11 +613,16 @@ static void my_abort(void)
 }
 DYLD_INTERPOSE(my_abort, abort)
 
+/* btshim 8: bluetoothd's sandbox cannot create or write /private/var/run/btshim-runs (bt7: open failed, "launch 99",
+ * 40 os_log lines): btd 8 keeps it (number of relay clients so far, 0 when the relay starts), libbtshim only reads it.
+ * Absent file (bluetoothd launched before the relay is ready): launch 1. */
 static void count_runs(void)
 {
-	int fd = open(BTSHIM_RUNS, O_RDWR | O_CREAT, 0644);
-	if (fd < 0)
+	int fd = open(BTSHIM_RUNS, O_RDONLY);
+	if (fd < 0) {
+		g_runs = 1;
 		return;
+	}
 	char b[16];
 	ssize_t n = read(fd, b, sizeof(b) - 1);
 	int v = 0;
@@ -623,11 +630,8 @@ static void count_runs(void)
 		b[n] = 0;
 		v = atoi(b);
 	}
-	g_runs = v + 1;
-	int l = snprintf(b, sizeof(b), "%d\n", g_runs);
-	if (lseek(fd, 0, SEEK_SET) == 0 && l > 0)
-		(void)write(fd, b, (size_t)l);
 	close(fd);
+	g_runs = v + 1;
 }
 
 __attribute__((constructor)) static void btshim_init(void)
@@ -666,6 +670,6 @@ __attribute__((constructor)) static void btshim_init(void)
 		setenv("BT_HCI_TRANSPORT", BTSHIM_TRANSPORT, 1);
 	if (strcmp(getprogname(), "bluetoothd") == 0)
 		count_runs();
-	say("btshim 7 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit + abort traced",
+	say("btshim 8 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit + abort traced",
 	    addr, from, envw, getenv("BT_HCI_TRANSPORT"), g_runs);
 }
