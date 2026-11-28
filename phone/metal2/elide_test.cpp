@@ -153,8 +153,40 @@ int main() {
     CHECK(!t.draw(c2, nullptr, 0));                    // no readable indices: drawn
     CHECK(!t.draw(c2, (const uint8_t *)kQuad, 12));
     CHECK(!t.draw(c2, (const uint8_t *)kQuad, 6));     // index bytes short: drawn
-    t.setBuffer(1, 1, v, nullptr, sizeof v, 0);        // a buffer the CPU cannot read
-    CHECK(!t.draw(c, (const uint8_t *)kQuad, 12)); CHECK(!t.draw(c, (const uint8_t *)kQuad, 12));
+    t.setBuffer(1, 1, v, nullptr, sizeof v, 0);        // a buffer the CPU cannot read: compared as the same memory
+    CHECK(!t.draw(c, (const uint8_t *)kQuad, 12)); CHECK(t.draw(c, (const uint8_t *)kQuad, 12));
+    t.setOffset(1, 1, 4 * sizeof(Vertex));             // same bytes elsewhere, but unreadable: drawn
+    CHECK(!t.draw(c, (const uint8_t *)kQuad, 12));
+    // a buffer a GPU write reached (cpu false at bind): equal bytes at another offset are not enough
+    quad(v + 4, 0, 0, 8, 8, 1, 0, 0, 1); memcpy(&v[4], &v[0], 4 * sizeof(Vertex));
+    t.setBuffer(1, 1, v, (const uint8_t *)v, sizeof v, 0, false);
+    CHECK(!t.draw(c, (const uint8_t *)kQuad, 12));
+    t.setOffset(1, 1, 4 * sizeof(Vertex));
+    CHECK(!t.draw(c, (const uint8_t *)kQuad, 12));
+    t.setOffset(1, 1, 4 * sizeof(Vertex));
+    CHECK(t.draw(c, (const uint8_t *)kQuad, 12));      // same buffer, same offset: left out
+    // the check asked at the draw (a GPU write seen after the bind)
+    static bool written = false;
+    t.setCheck([](const void *) { return !written; });
+    t.setBuffer(1, 1, v, (const uint8_t *)v, sizeof v, 0);
+    CHECK(!t.draw(c, (const uint8_t *)kQuad, 12));
+    written = true; t.setOffset(1, 1, 4 * sizeof(Vertex));
+    CHECK(!t.draw(c, (const uint8_t *)kQuad, 12));     // equal bytes, but no longer the GPU's view: drawn
+    written = false; t.setCheck(nullptr);
+    // indices the CPU cannot vouch for: the same index buffer and offset, and vertex buffers by identity
+    t.setBuffer(1, 1, v, (const uint8_t *)v, sizeof v, 0);
+    int ib = 0;
+    CHECK(!t.draw(c, nullptr, 0, false, &ib, 0)); CHECK(t.draw(c, nullptr, 0, false, &ib, 0));
+    CHECK(!t.draw(c, nullptr, 0, false, &ib, 12));     // another index offset: drawn
+    t.setOffset(1, 1, 4 * sizeof(Vertex));
+    CHECK(!t.draw(c, nullptr, 0, false, &ib, 12));     // another vertex offset (bytes equal, range unknown): drawn
+    // a compute dispatch seen anywhere: identities only
+    elide::counters().contentOff = true;
+    t.setOffset(1, 1, 0); CHECK(!t.draw(c, (const uint8_t *)kQuad, 12, false, &ib, 0));
+    t.setOffset(1, 1, 4 * sizeof(Vertex)); CHECK(!t.draw(c, (const uint8_t *)kQuad, 12, false, &ib, 0));  // equal bytes: drawn
+    CHECK(t.draw(c, (const uint8_t *)kQuad, 12, false, &ib, 0));                                       // same memory: left out
+    CHECK(!t.draw(c, (const uint8_t *)kQuad, 12)); CHECK(!t.draw(c, (const uint8_t *)kQuad, 12));      // no index identity
+    elide::counters().contentOff = false;
     t.setBuffer(1, 1, v, (const uint8_t *)v, sizeof v, 4 * sizeof(Vertex));
     elide::Call far = c; far.baseVertex = 1;            // reaches past the buffer: drawn
     CHECK(!t.draw(far, (const uint8_t *)kQuad, 12)); CHECK(!t.draw(far, (const uint8_t *)kQuad, 12));

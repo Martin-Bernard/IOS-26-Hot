@@ -220,6 +220,7 @@ static void waitForResource(id resource);
 @property(nonatomic) IOSurfaceRef surfaceOwner; // keeps a shared import's CPU mapping alive
 @property(nonatomic,strong) id<MTLHeap> parentHeap;   // the heap that made the buffer, nil otherwise
 @property(nonatomic) int responsibleProcess;
+@property(atomic) BOOL elideGpuWritten;  // perf8: a GPU write to it was encoded (blit, used for writing, a buffer-backed target)
 @end
 @interface NBTexture : NBObject
 @property(nonatomic) NmbTexture *handle;
@@ -817,6 +818,7 @@ static std::string quartzCoreCallers();
 @public
  elide::Layout _elideLayouts[elide::kSlots];  // perf8: its vertex descriptor's buffers (M2V_ELIDE)
  bool _elideHasLayouts,_elideIdempotent;      // a vertex descriptor; metal2vulkan's redraw_changes() is 0
+ bool _elideWritesMemory;                      // a stage writes memory (redraw_changes() bit 2)
 }
 @property(nonatomic) NmbRenderPipeline *handle;
 @property(nonatomic,copy) NSString *inventoryName;   // its fragment function's name (perf5 pass inventory)
@@ -939,6 +941,13 @@ static void notified(void *context,uint64_t value) {
 @property(nonatomic,strong) NSMutableDictionary *userDict;
 - (void)refuse:(NSString *)what;
 @end
+// perf8 (M2V_ELIDE): the GPU writes the plugin sees, after which a buffer's CPU contents are not compared as the GPU's view.
+static void elideMarkBuffer(id b) {if([b isKindOfClass:[NBBuffer class]])((NBBuffer *)b).elideGpuWritten=YES;}
+static void elideMarkTexture(id t) {if([t isKindOfClass:[NBTexture class]] && ((NBTexture *)t).buffer)((NBTexture *)t).buffer.elideGpuWritten=YES;}
+static bool elideBufferIsCpu(const void *object) {
+ NBBuffer *b=(__bridge NBBuffer *)object;
+ return b && !b.elideGpuWritten && !b.surfaceOwner && [b contents];
+}
 @interface NBEncoder : NBObject {
 @public
  std::unique_ptr<elide::Track> _elide;  // perf8: a render encoder's state for leaving out exact repeats (M2V_ELIDE)
@@ -988,7 +997,8 @@ static void waitForResource(id resource) {
   [_commandBuffer.resourceOwners addObject:buffer];
   if([(NBBuffer *)buffer surfaceOwner]){[_commandBuffer.surfaces addObject:buffer];[_commandBuffer.writtenSurfaces addObject:buffer];}
  }
- if(_elide)_elide->setBuffer(stage,index,(__bridge const void *)buffer,buffer?(const uint8_t *)[(NBBuffer *)buffer contents]:nullptr,buffer?[(NBBuffer *)buffer length]:0,offset);
+ if(_elide)_elide->setBuffer(stage,index,(__bridge const void *)buffer,buffer?(const uint8_t *)[(NBBuffer *)buffer contents]:nullptr,buffer?[(NBBuffer *)buffer length]:0,offset,
+  buffer && elideBufferIsCpu((__bridge const void *)buffer));
  [self check:nmb_encoder_set_buffer(_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"];
 }
 - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
@@ -1026,6 +1036,7 @@ static void waitForResource(id resource) {
 }
 - (void)retainUsedResource:(id)r usage:(MTLResourceUsage)u {
  if(!r)return;
+ if(u&MTLResourceUsageWrite){elideMarkBuffer(r);elideMarkTexture(r);}
  [_commandBuffer.resourceOwners addObject:r];
  if(([r isKindOfClass:[NBTexture class]] && [(NBTexture *)r surface]) ||
     ([r isKindOfClass:[NBBuffer class]] && [(NBBuffer *)r surfaceOwner])) {
@@ -1080,6 +1091,7 @@ static void waitForResource(id resource) {
  if(self.refused)return;
  gDispatches++;self.commandBuffer->encodedWork.dispatches++;
  const uint64_t s[3]={size.width,size.height,size.depth},g[3]={group.width,group.height,group.depth};
+ elide::counters().contentOff=true;  // perf8: a compute function may write any buffer it reaches
  [self check:nmb_compute_dispatch(self.handle,s,g,threads) what:"dispatch"];
 }
 - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
@@ -1160,6 +1172,7 @@ static void waitForResource(id resource) {
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
  if(_inventory || (_full && skipCycle().on)){_inventoryFragment=[(NBRenderPipeline *)state inventoryName];_inventoryBlend=[(NBRenderPipeline *)state inventoryBlend];}
  [self.commandBuffer.resourceOwners addObject:state];
+ if(((NBRenderPipeline *)state)->_elideWritesMemory)elide::counters().contentOff=true;  // perf8: its stages may write any buffer
  if(_elide){NBRenderPipeline *p=(NBRenderPipeline *)state;_elide->setPipeline((__bridge const void *)p,p->_elideHasLayouts?p->_elideLayouts:nullptr,p->_elideIdempotent);}
  [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
 }
@@ -1302,7 +1315,8 @@ static void waitForResource(id resource) {
   const uint8_t *contents=(const uint8_t *)[(NBBuffer *)b contents];const uint64_t length=[(NBBuffer *)b length];
   // As metal2vulkan's draw_indexed_primitives reads them: from the offset's low 32 bits, rounded down to an index.
   const uint64_t size=k==MTLIndexTypeUInt16?2:4,low=(uint64_t)(uint32_t)o,at=low-low%size;
-  if(_elide->draw(call,contents && at<=length?contents+at:nullptr,contents && at<=length?length-at:0,elideOffInSlot()))return;
+  const bool cpu=contents && elideBufferIsCpu((__bridge const void *)b) && at<=length;
+  if(_elide->draw(call,cpu?contents+at:nullptr,cpu?length-at:0,elideOffInSlot(),(__bridge const void *)b,at))return;
  }
  [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
 }
@@ -1364,11 +1378,13 @@ static void waitForResource(id resource) {
 - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)dO size:(NSUInteger)n {
  if(![self buffers:NB_OBJECTS(s,d) count:2])return;
  if([(NBBuffer *)d surfaceOwner])[self.commandBuffer.writtenSurfaces addObject:d];
+ elideMarkBuffer(d);
  [self check:nmb_blit_copy_buffer(self.handle,[(NBBuffer *)s handle],so,[(NBBuffer *)d handle],dO,n) what:"copyFromBuffer:toBuffer:"];
 }
 - (void)fillBuffer:(id<MTLBuffer>)b range:(NSRange)r value:(uint8_t)v {
  if(![self buffers:NB_OBJECTS(b) count:1])return;
  if([(NBBuffer *)b surfaceOwner])[self.commandBuffer.writtenSurfaces addObject:b];
+ elideMarkBuffer(b);
  [self check:nmb_blit_fill_buffer(self.handle,[(NBBuffer *)b handle],r.location,r.location+r.length,v) what:"fillBuffer"];
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
@@ -1376,6 +1392,7 @@ static void waitForResource(id resource) {
  if(![self textures:NB_OBJECTS(s,d) count:2])return;
  if([(NBTexture *)d surface])[self.commandBuffer.writtenSurfaces addObject:d];
  const uint64_t a[3]={so.x,so.y,so.z},size[3]={z.width,z.height,z.depth},b[3]={dO.x,dO.y,dO.z};
+ elideMarkTexture(d);
  [self check:nmb_blit_copy_texture(self.handle,[(NBTexture *)s handle],ss,sl,a,size,[(NBTexture *)d handle],ds,dl,b) what:"copyFromTexture:toTexture:"];
 }
 - (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d {
@@ -1395,6 +1412,7 @@ static void waitForResource(id resource) {
  if(![self buffers:NB_OBJECTS(s) count:1] || ![self textures:NB_OBJECTS(d) count:1])return;
  if([(NBTexture *)d surface])[self.commandBuffer.writtenSurfaces addObject:d];
  const uint64_t size[3]={z.width,z.height,z.depth},b[3]={dO.x,dO.y,dO.z};
+ elideMarkTexture(d);
  [self check:nmb_blit_buffer_to_texture(self.handle,[(NBBuffer *)s handle],o,row,image,size,[(NBTexture *)d handle],slice,level,b) what:"copyFromBuffer:toTexture:"];
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
@@ -1402,6 +1420,7 @@ static void waitForResource(id resource) {
  if(![self textures:NB_OBJECTS(s) count:1] || ![self buffers:NB_OBJECTS(d) count:1])return;
  if([(NBBuffer *)d surfaceOwner])[self.commandBuffer.writtenSurfaces addObject:d];
  const uint64_t a[3]={so.x,so.y,so.z},size[3]={z.width,z.height,z.depth};
+ elideMarkBuffer(d);
  [self check:nmb_blit_texture_to_buffer(self.handle,[(NBTexture *)s handle],slice,level,a,size,[(NBBuffer *)d handle],o,row,image) what:"copyFromTexture:toBuffer:"];
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
@@ -1463,6 +1482,7 @@ static void waitForResource(id resource) {
 - (void)generateMipmapsForTexture:(id<MTLTexture>)t {
  if(![self textures:NB_OBJECTS(t) count:1])return;
  if([(NBTexture *)t surface])[self.commandBuffer.writtenSurfaces addObject:t];
+ elideMarkTexture(t);
  [self check:nmb_blit_generate_mipmaps(self.handle,[(NBTexture *)t handle]) what:"generateMipmapsForTexture"];
 }
 - (void)synchronizeResource:(id<MTLResource>)r {(void)r;}
@@ -1581,6 +1601,10 @@ static void scheduled(void *context);
   pass.colors[i].clear[0]=c.clearColor.red;pass.colors[i].clear[1]=c.clearColor.green;pass.colors[i].clear[2]=c.clearColor.blue;pass.colors[i].clear[3]=c.clearColor.alpha;
  }
  if(!attachment(d.depthAttachment,pass.depth) || !attachment(d.stencilAttachment,pass.stencil))return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign depth/stencil attachment"];
+ // perf8 (M2V_ELIDE): a pass writes its attachments, and the buffers behind buffer-backed ones.
+ for(unsigned i=0;i<8;i++){elideMarkTexture(d.colorAttachments[i].texture);elideMarkTexture(d.colorAttachments[i].resolveTexture);}
+ elideMarkTexture(d.depthAttachment.texture);elideMarkTexture(d.stencilAttachment.texture);
+ elideMarkTexture(d.depthAttachment.resolveTexture);elideMarkTexture(d.stencilAttachment.resolveTexture);
  pass.depth.clear[0]=d.depthAttachment.clearDepth;pass.stencil.clear[0]=d.stencilAttachment.clearStencil;
  pass.width=d.renderTargetWidth;pass.height=d.renderTargetHeight;pass.array_length=d.renderTargetArrayLength;pass.samples=d.defaultRasterSampleCount;
  if(d.visibilityResultBuffer) {
@@ -1591,7 +1615,7 @@ static void scheduled(void *context);
  NBRenderEncoder *renderEncoder=[NBRenderEncoder new];
  if(passPixels>=2000000 && inventoryOn())renderEncoder->_inventory=true;
  if(passPixels>=2000000)renderEncoder->_full=true;
- if(elide::enabled())renderEncoder->_elide.reset(new elide::Track());
+ if(elide::enabled()){renderEncoder->_elide.reset(new elide::Track());renderEncoder->_elide->setCheck(elideBufferIsCpu);}
  return [self encoder:renderEncoder handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
@@ -2542,6 +2566,7 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
    state->_elideHasLayouts=true;
   }
   state->_elideIdempotent=known && why==0 && d.vertexFunction!=nil;
+  state->_elideWritesMemory=why==UINT32_MAX || (why&2);
   if(inventoryOn()) {
    // One line per fragment function and answer (Core Animation makes A2Xhfs both opaque, PBGRAXm, and blended, PBGRABsovXm).
    static std::mutex lock;static std::set<std::string> seen;
@@ -2951,8 +2976,8 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   {
    // perf8: exact repeats left out (M2V_ELIDE): draws seen by the tracker, those it could compare, those left out.
    elide::Counters &e=elide::counters();
-   row("E elide%d elided%llu cleared0 eligible%llu draws%llu",elide::enabled()?1:0,(unsigned long long)e.elided.load(),
-    (unsigned long long)e.eligible.load(),(unsigned long long)e.draws.load());
+   row("E elide%d elided%llu cleared0 eligible%llu draws%llu cpu%d",elide::enabled()?1:0,(unsigned long long)e.elided.load(),
+    (unsigned long long)e.eligible.load(),(unsigned long long)e.draws.load(),e.contentOff.load()?0:1);
   }
   uint64_t order[3]={};
   if(nmb_raster_order_stats(order))row("O order fetchonly%llu ordered%llu plain%llu",(unsigned long long)order[2],(unsigned long long)order[0],

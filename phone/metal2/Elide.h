@@ -16,10 +16,14 @@
 //    first vertex, base vertex, base instance, index type);
 //  - fetched the same bytes: the same index values, and the same bytes of every vertex-descriptor buffer over the
 //    vertices (and instances) those indices reach (Metal forbids a vertex function's own buffer argument at a
-//    vertex-descriptor buffer index, so those bytes are all the function reads of them).
+//    vertex-descriptor buffer index, so those bytes are all the function reads of them). Bytes are compared only where
+//    the CPU's view is the GPU's: setVertexBytes data, or a buffer the plugin never saw a GPU write to (no blit into
+//    it, no compute dispatch in the process, no memory-writing render pipeline, no IOSurface, no buffer-backed target);
+//    elsewhere the same buffer at the same offset is required (the same memory, read by both draws of one pass).
 // Then every fragment of D computes, from the same inputs, the value P wrote at the same sample, under the same mask, and
 // writes nothing else: the attachments after D are the attachments after P. Nothing is dropped otherwise.
-// The bytes are read at encode time (Core Animation writes its vertices before it encodes the draw that reads them).
+// Residual assumption: no GPU work encoded AFTER the draw writes a compared buffer and runs BEFORE it (Metal's own rule for
+// CPU-written data the GPU reads; Core Animation writes its vertices before it encodes the draw that reads them).
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -40,6 +44,7 @@ inline bool enabled() {
 
 struct Counters {
   std::atomic<uint64_t> draws{0}, eligible{0}, elided{0};
+  std::atomic<bool> contentOff{false};  // a GPU write the plugin cannot bound happened: compare identities only
 };
 inline Counters &counters() {
   static Counters c;
@@ -55,7 +60,7 @@ struct Layout {
 enum { kSlots = 31, kTextures = 32, kSamplers = 16 };
 
 struct Slot {
-  bool set = false, isBytes = false;
+  bool set = false, isBytes = false, cpu = false;  // cpu: its contents are the GPU's view (see the rule above)
   const void *object = nullptr;
   const uint8_t *base = nullptr;  // contents, null for a buffer the CPU cannot read
   uint64_t length = 0, offset = 0;
@@ -74,13 +79,18 @@ struct Call {
 
 class Track {
  public:
+  // Asked again at each draw for a buffer compared by its bytes: whether its CPU view is still the GPU's (the plugin may
+  // have seen a GPU write to it since it was bound).
+  using Check = bool (*)(const void *object);
+  void setCheck(Check check) { check_ = check; }
   // stage: the bridge's numbering, 1 vertex, 2 fragment; anything else marks the state changed.
   void setBuffer(uint32_t stage, uint64_t index, const void *object, const uint8_t *base, uint64_t length,
-                 uint64_t offset) {
+                 uint64_t offset, bool cpu = true) {
     Slot *s = slot(stage, index);
     if (!s) return;
     const bool same = s->set && !s->isBytes && s->object == object && s->offset == offset;
     s->set = true; s->isBytes = false; s->object = object; s->base = base; s->length = length; s->offset = offset;
+    s->cpu = cpu;
     s->bytes.clear();
     if (!same) touch(stage, index);
   }
@@ -96,7 +106,7 @@ class Track {
     Slot *s = slot(stage, index);
     if (!s) return;
     const bool same = s->set && s->isBytes && s->bytes.size() == n && (n == 0 || !memcmp(s->bytes.data(), p, n));
-    s->set = true; s->isBytes = true; s->object = nullptr; s->base = nullptr; s->length = n; s->offset = 0;
+    s->set = true; s->isBytes = true; s->cpu = true; s->object = nullptr; s->base = nullptr; s->length = n; s->offset = 0;
     if (!same) s->bytes.assign((const uint8_t *)p, (const uint8_t *)p + n);
     if (!same) touch(stage, index);
   }
@@ -127,13 +137,15 @@ class Track {
   void changed() { dirty_ = true; }
 
   // A draw: true when it repeats the draw before it and is left out. index: the index bytes from the draw's offset
-  // (null for an unindexed draw), indexBytes how many the buffer holds past it.
-  bool draw(const Call &call, const uint8_t *index, uint64_t indexBytes, bool forceOff = false) {
+  // (null for an unindexed draw, or where the CPU's view of the index buffer is not the GPU's), indexBytes how many the
+  // buffer holds past it; indexObject/indexOffset: the index buffer and offset (compared as such when index is null).
+  bool draw(const Call &call, const uint8_t *index, uint64_t indexBytes, bool forceOff = false,
+            const void *indexObject = nullptr, uint64_t indexOffset = 0) {
     Counters &c = counters();
     c.draws++;
     std::vector<uint8_t> now;
     bool eligible = !forceOff && enabled() && idempotent_ && !visibility_ && pipeline_;
-    if (eligible) eligible = fetch(call, index, indexBytes, now);
+    if (eligible) eligible = fetch(call, index, indexBytes, indexObject, indexOffset, now);
     if (!eligible) { reference_ = false; return false; }
     c.eligible++;
     if (reference_ && !dirty_ && call == call_ && now == fetched_) { c.elided++; return true; }
@@ -156,13 +168,26 @@ class Track {
   static void append(std::vector<uint8_t> &out, const void *p, size_t n) {
     out.insert(out.end(), (const uint8_t *)p, (const uint8_t *)p + n);
   }
-  bool fetch(const Call &call, const uint8_t *index, uint64_t indexBytes, std::vector<uint8_t> &out) {
+  // The same memory, named: buffer identity and offset (both draws of one pass read it at the same moment).
+  static void identity(std::vector<uint8_t> &out, uint8_t tag, uint64_t i, const void *object, uint64_t offset) {
+    const uint8_t mark[2] = {tag, (uint8_t)i};
+    const uint64_t o = (uint64_t)(uintptr_t)object;
+    append(out, mark, 2); append(out, &o, 8); append(out, &offset, 8);
+  }
+  bool fetch(const Call &call, const uint8_t *index, uint64_t indexBytes, const void *indexObject, uint64_t indexOffset,
+             std::vector<uint8_t> &out) {
     const uint64_t cap = 1u << 16;
     int64_t lo = 0, hi = -1;
+    bool named = false;  // the indices are compared by identity: the vertex range is unknown, buffers by identity too
     if (call.count == 0 || call.instances == 0 || call.count > cap) return false;
-    if (call.indexed) {
+    const bool content = !counters().contentOff.load(std::memory_order_relaxed);
+    if (call.indexed && (!index || !content)) {
+      if (!indexObject) return false;
+      identity(out, 0xEF, 0, indexObject, indexOffset);
+      named = true;
+    } else if (call.indexed) {
       const uint64_t size = call.indexType == 0 ? 2 : 4;  // MTLIndexTypeUInt16 0, UInt32 1
-      if (!index || indexBytes < call.count * size) return false;
+      if (indexBytes < call.count * size) return false;
       append(out, index, call.count * size);
       uint64_t mn = UINT64_MAX, mx = 0;
       for (uint64_t i = 0; i < call.count; i++) {
@@ -176,13 +201,22 @@ class Track {
     } else {
       lo = (int64_t)call.first; hi = (int64_t)(call.first + call.count - 1);
     }
-    if (lo < 0 || hi < lo || (uint64_t)(hi - lo) > cap) return false;
+    if (!named && (lo < 0 || hi < lo || (uint64_t)(hi - lo) > cap)) return false;
     if (!layouts_) return true;
     for (uint64_t i = 0; i < kSlots; i++) {
       const Layout &l = layouts_[i];
       if (!l.used) continue;
       const Slot &s = slots_[0][i];
       if (!s.set) return false;
+      if (s.isBytes && named) {  // inline data: all of it
+        const uint8_t mark[2] = {0xEC, (uint8_t)i};
+        append(out, mark, 2); append(out, s.bytes.data(), s.bytes.size());
+        continue;
+      }
+      if (!s.isBytes && (named || !s.cpu || !s.base || !content || (check_ && !check_(s.object)))) {
+        identity(out, 0xED, i, s.object, s.offset);
+        continue;
+      }
       const uint8_t *base = s.isBytes ? s.bytes.data() : s.base;
       if (!base) return false;
       const uint64_t stride = l.stride, span = stride > l.extent ? stride : l.extent;
@@ -203,6 +237,7 @@ class Track {
     return true;
   }
 
+  Check check_ = nullptr;
   Slot slots_[2][kSlots];
   const void *textures_[2][kTextures] = {};
   const void *samplers_[2][kSamplers] = {};
