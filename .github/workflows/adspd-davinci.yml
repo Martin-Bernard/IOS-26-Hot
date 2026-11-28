@@ -5,7 +5,7 @@ name: adspd-davinci
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-son, davinci-son5]
+    branches: [davinci-son, davinci-son5, davinci-integ3-adsp]
     paths:
       - "phone/adsp/**"
       - "phone/audio/**"
