@@ -40,6 +40,10 @@ jobs:
           B=phone/bt/out/btd
           file $B
           otool -l $B | grep -E -A5 'LC_SEGMENT_64' | grep -E 'segname|filesize|vmsize'
+          size -m $B || true
+          otool -l $B | grep -E -A3 'LC_CODE_SIGNATURE|LC_SYMTAB|LC_FUNCTION_STARTS|LC_DYLD_CHAINED|LC_DYLD_EXPORTS' || true
+          codesign -dvvv $B 2>&1 | head -20 || true
+          nm -m $B | head -40 || true
           otool -L $B
           echo "imported symbols:"; nm -u $B | tee phone/bt/out/btd.imports
           strings $B | grep -F 'btd davinci 1 (WCN3990 par UART QUP0 SE3)'
