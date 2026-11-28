@@ -1,0 +1,66 @@
+name: widgets-davinci
+
+# widgets3 (Xiaomi Mi 9T "davinci"): libhot_widgets.dylib, inserted into installd, accepts the arm64e-only capability
+# mismatch that makes installd drop every app extension (widgets) on a non-PAC host: phone/widgets/build-davinci.sh.
+on:
+  workflow_dispatch:
+  push:
+    branches: [davinci-widgets3]
+    paths:
+      - "phone/widgets/**"
+      - ".github/workflows/widgets-davinci.yml"
+
+concurrency:
+  group: widgets-davinci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        run: |
+          DEV_DIR=$(xcode-select -p 2>/dev/null || true)
+          if [ -z "$DEV_DIR" ] || [ ! -d "$DEV_DIR" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=/Applications/Xcode.app
+            sudo xcode-select -s "$XC"
+            DEV_DIR="$XC/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          chmod +x work/userland/bin/ios-cc
+
+      - name: Build libhot_widgets (phone/widgets/build-davinci.sh)
+        run: |
+          sh phone/widgets/build-davinci.sh
+          L=phone/widgets/out/libhot_widgets.dylib
+          file $L
+          otool -L $L
+          otool -l $L | grep -A4 LC_BUILD_VERSION || true
+          echo "imports:"; nm -u $L | tee phone/widgets/out/libhot_widgets.imports
+          for s in _objc_getClass _sel_registerName _class_getInstanceMethod _method_setImplementation _method_getTypeEncoding _objc_autorelease _CFDictionaryCreateMutableCopy _CFDictionarySetValue _CFDictionaryRemoveValue _CFDictionaryGetValue _CFDictionaryContainsKey _CFDictionaryGetCount _kCFBooleanTrue _getprogname __dyld_register_func_for_add_image _write; do grep -qx "$s" phone/widgets/out/libhot_widgets.imports || { echo "missing import $s"; exit 1; }; done
+          strings $L | grep -xF 'MICapabilitiesManager'
+          strings $L | grep -xF 'checkCapabilities:withOptions:error:'
+          strings $L | grep -xF 'MismatchedCapabilities'
+          strings $L | grep -xF 'CapabilitiesMatch'
+          strings $L | grep -xF 'arm64e'
+          strings $L | grep -xF 'installd'
+          strings $L | grep -F 'widgets3 arm64e accepted #%lu'
+          SZ=$(stat -f %z $L); echo "size $SZ"
+          [ "$SZ" -le 131072 ] || { echo "libhot_widgets unexpectedly big: $SZ"; exit 1; }
+          codesign -v $L
+          shasum -a 256 $L | tee phone/widgets/out/libhot_widgets.dylib.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: widgets-davinci
+          path: |
+            phone/widgets/out/libhot_widgets.dylib
+            phone/widgets/out/libhot_widgets.dylib.sha256
+            phone/widgets/out/libhot_widgets.imports
+          if-no-files-found: error
