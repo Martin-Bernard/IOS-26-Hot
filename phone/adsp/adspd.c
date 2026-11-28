@@ -822,6 +822,11 @@ run_daemon(bool is_auto, bool tone_only, unsigned tone_ms)
 			(void)adsp_fastrpc_attach_sensors();
 		}
 		/*
+		 * capteurs: QRTR relay to the ADSP's services (sensors svc 0x190) on /var/run/hot-qrtr-adsp.sock, and the
+		 * separate sensors daemon /var/local/bin/sensord (davincisensord=0 skips the daemon, not the relay).
+		 */
+		(void)adsp_relay_start(ba);
+		/*
 		 * davinci step 2: one short speaker test, right after AVCS is ready. davincibeep=0 skips it;
 		 * davincibeepdb=N attenuates to -N dBFS (20..40, default 20 = peak 3277/32767); duration and level
 		 * are capped in adsp_q6_davinci_beep.

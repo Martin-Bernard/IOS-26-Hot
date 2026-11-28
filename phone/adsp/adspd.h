@@ -293,6 +293,14 @@ void     adsp_fastrpc_sensors_report(void);
 extern volatile int g_adsp_err_fatal;
 /* console mirror policy: 0 = file only, 1 = console while under the cap, 2 = always console */
 void     adsp_log_level(int cons, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+/* capteurs: QRTR relay /var/run/hot-qrtr-adsp.sock to the ADSP + sensord launcher (adsp_relay.c) */
+int      adsp_relay_start(const char *bootargs);
+void     adsp_relay_service(void);
+bool     adsp_relay_on_data(uint32_t src_node, uint32_t src_port, uint32_t dst_port, const uint8_t *body, uint32_t len);
+void     adsp_relay_on_ctrl(const uint32_t *w);
+int      adsp_relay_qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
+             const void *payload, uint32_t len);
+uint32_t adsp_relay_peer_node(void);
 #endif
 
 /* ---- Maxim MAX98927L/R stereo amplifier (max98927.c) ---- */

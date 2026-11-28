@@ -653,6 +653,9 @@ adsp_glink_poll(unsigned wait_ms)
 		while (glink_rx_one() > 0) {
 			count++;
 		}
+#ifdef ADSPD_BOARD_DAVINCI
+		adsp_relay_service();    /* capteurs: QRTR relay clients (sensord) */
+#endif
 		if (wait_ms == 0 || now_ms() >= end) {
 			break;
 		}
@@ -1454,6 +1457,11 @@ qrtr_on_packet(const uint8_t *pkt, uint32_t len)
 			(void)qrtr_tx(QRTR_TYPE_RESUME_TX, h.dst_port, h.src_node, h.src_port,
 			    resume, sizeof(resume));
 		}
+#ifdef ADSPD_BOARD_DAVINCI
+		if (adsp_relay_on_data(h.src_node, h.src_port, h.dst_port, body, blen)) {
+			return;
+		}
+#endif
 		if (h.dst_port == ADSP_PDMAPPER_PORT) {
 			pdmapper_handle_pkt(&h, body, blen);
 		} else if (h.dst_port == ADSP_TFTP_PORT ||
@@ -1480,7 +1488,26 @@ qrtr_on_packet(const uint8_t *pkt, uint32_t len)
 			qrtr_announce_servers(h.src_node);
 		}
 	}
+#ifdef ADSPD_BOARD_DAVINCI
+	adsp_relay_on_ctrl(w);   /* capteurs: NEW_SERVER / DEL_SERVER to relay clients */
+#endif
 }
+
+#ifdef ADSPD_BOARD_DAVINCI
+/* capteurs (adsp_relay.c): send one QRTR packet on IPCRTR from a relay client's port */
+int
+adsp_relay_qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
+    const void *payload, uint32_t len)
+{
+	return qrtr_tx(type, src_port, dst_node, dst_port, payload, len);
+}
+
+uint32_t
+adsp_relay_peer_node(void)
+{
+	return adsp_peer_node;
+}
+#endif
 
 /* ============================================================================
  * FastRPC Static PD Spawner ("audiopd") & Reverse-RPC (apps_remotectl/apps_std)

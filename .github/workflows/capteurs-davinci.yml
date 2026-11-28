@@ -1,0 +1,70 @@
+name: capteurs-davinci
+
+# Mi 9T "davinci" sensors: phone/sensors/sensord (SNS over QRTR -> iOS HID services) and adspd-davinci with the QRTR
+# relay /var/run/hot-qrtr-adsp.sock + sensord launcher (phone/adsp/adsp_relay.c). Branch davinci-capteurs only.
+on:
+  workflow_dispatch:
+  push:
+    branches: [davinci-capteurs]
+    paths:
+      - "phone/sensors/**"
+      - "phone/adsp/**"
+      - ".github/workflows/capteurs-davinci.yml"
+
+concurrency:
+  group: capteurs-davinci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        run: |
+          DEV_DIR=$(xcode-select -p 2>/dev/null || true)
+          if [ -z "$DEV_DIR" ] || [ ! -d "$DEV_DIR" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=/Applications/Xcode.app
+            sudo xcode-select -s "$XC"
+            DEV_DIR="$XC/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          chmod +x work/userland/bin/ios-cc
+
+      - name: Build sensord
+        run: |
+          sh phone/sensors/build-davinci.sh 2>&1 | tee sensord-build.log
+          if grep -q 'warning:' sensord-build.log; then echo "sensord: compiler warnings"; fi
+          file phone/sensors/out/sensord
+          codesign -d --entitlements - phone/sensors/out/sensord | grep -F 'com.apple.private.hid.client.event-dispatch'
+          strings phone/sensors/out/sensord | grep -F '/var/run/hot-qrtr-adsp.sock'
+          strings phone/sensors/out/sensord | grep -F 'HIDVirtualEventService'
+          strings phone/sensors/out/sensord | grep -F 'ambient_light'
+          strings phone/sensors/out/sensord | grep -F 'SENSORS: '
+          shasum -a 256 phone/sensors/out/sensord | tee phone/sensors/out/sensord.sha256
+
+      - name: Build adspd-davinci (with QRTR relay)
+        run: |
+          sh phone/adsp/build-davinci.sh 2>&1 | tee adspd-build.log
+          file phone/adsp/out/adspd-davinci
+          strings phone/adsp/out/adspd-davinci | grep -F 'INIT_ATTACH_SNS'
+          strings phone/adsp/out/adspd-davinci | grep -F '/var/run/hot-qrtr-adsp.sock'
+          strings phone/adsp/out/adspd-davinci | grep -F '/var/local/bin/sensord'
+          strings phone/adsp/out/adspd-davinci | grep -F 'davinci step 3: HotAudio stream running'
+          shasum -a 256 phone/adsp/out/adspd-davinci | tee phone/adsp/out/adspd-davinci.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capteurs-davinci
+          path: |
+            phone/sensors/out/sensord
+            phone/sensors/out/sensord.sha256
+            phone/adsp/out/adspd-davinci
+            phone/adsp/out/adspd-davinci.sha256
+            sensord-build.log
+            adspd-build.log
+          if-no-files-found: error

@@ -10,7 +10,7 @@ set -e
 cd "$(dirname "$0")"
 mkdir -p out
 ../../work/userland/bin/ios-cc -O2 -Wall -Wextra -Wno-four-char-constants -Wno-unused-parameter -DADSPD_BOARD_DAVINCI \
-	-Wl,-dead_strip -o out/adspd-davinci adspd.c adsp_hw.c max98927.c adsp_glink.c adsp_q6.c tfa9874.c
+	-Wl,-dead_strip -o out/adspd-davinci adspd.c adsp_hw.c max98927.c adsp_glink.c adsp_q6.c tfa9874.c adsp_relay.c
 strip -x out/adspd-davinci
 codesign -f -s - --entitlements adspd-ents.plist out/adspd-davinci
 ls -la out/adspd-davinci
