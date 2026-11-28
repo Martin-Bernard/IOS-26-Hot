@@ -1,0 +1,149 @@
+diff --git a/crates/metal2vulkan-runtime/src/clear_reach.rs b/crates/metal2vulkan-runtime/src/clear_reach.rs
+index 40aacd5..caab8d7 100644
+--- a/crates/metal2vulkan-runtime/src/clear_reach.rs
++++ b/crates/metal2vulkan-runtime/src/clear_reach.rs
+@@ -209,6 +209,10 @@ pub(super) fn dont_care_loads(layout: &mut PassLayout, reach: PassReach) -> Dont
+         // fragment reads it (an Apple M4, EV ZIN-zp1-m4: a framebuffer fetch of one read 0 in
+         // 52 runs of 52, also after a pass that cleared other bytes into the tiles), and it is
+         // never stored: a clear to zero is Metal's answer exactly, in a pass that draws.
++        // IOS-26-Hot davinci 0108: a load its first draw overwrites stays the Vulkan `DONT_CARE`.
++        if color.sweet_overwritten {
++            continue;
++        }
+         if color.load == LoadAction::DontCare && color.memoryless {
+             if reach != PassReach::Nothing {
+                 color.load = LoadAction::Clear;
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 4e84e7c..f1b5bbe 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3256,6 +3256,42 @@ impl RenderCommandEncoder {
+             |index| taken.contains(&index),
+             |index| may_read.contains(&index),
+         )?;
++        // IOS-26-Hot davinci 0108: a `Load` the encoder's first draw overwrites (marked by
++        // `sweet_first_draw_overwrites`) becomes `DONT_CARE` here, after the linear attachments are
++        // chosen, where nothing else of the pass could read the loaded texels: one instance view
++        // setup, one layer, a draw that drew, no stand-in, sample planes nor unused bits rewritten.
++        // Any doubt keeps the `Load`.
++        for color in layout.colors.iter_mut().flatten() {
++            if !color.sweet_overwritten {
++                continue;
++            }
++            let why = if !drew {
++                3
++            } else if color.stand_in.is_some() || color.planes.is_some() || color.memoryless {
++                4
++            } else if layout.layers != 1
++                || color.target.samples != 1
++                || color.target.extent != layout.extent
++                || !executions.is_empty()
++                || driver_restarts
++                || rewrites_unused_bits
++                || color.straight_clear.is_some()
++                || color.resolve.is_some()
++                || color.copied_resolve.is_some()
++            {
++                5
++            } else if color.load != LoadAction::Load || color.store != StoreAction::Store {
++                6
++            } else {
++                0
++            };
++            if why == 0 {
++                color.load = LoadAction::DontCare;
++            } else {
++                color.sweet_overwritten = false;
++            }
++            sweet_overwrite_count(if why == 0 { 1 } else { 2 + why as usize });
++        }
+         let device = core.device().clone();
+         // The pass's clears write a new texture's unwritten texels where they reach it: through
+         // another image only where the pass stores the aspect, whose copy back writes it
+@@ -8567,3 +8603,62 @@ mod tests {
+         }
+     }
+ }
++
++/// IOS-26-Hot davinci 0108 (perf12): what became of the loads marked overwritten, for the
++/// plugin's telemetry: 0 marked, 1 kept `DONT_CARE` at the pass's end, 2 unmarked by the caller,
++/// 3 the pass drew nothing, 4 a stand-in, sample planes or memoryless, 5 another shape (layers,
++/// samples, extent, executions, restarts, unused bits, resolves), 6 no longer loaded and stored;
++/// 7 refused at the mark (a draw before, not loaded and stored, no such attachment).
++static SWEET_OVERWRITES: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
++
++fn sweet_overwrite_count(at: usize) {
++    SWEET_OVERWRITES[at.min(7)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++}
++
++impl RenderCommandEncoder {
++    /// IOS-26-Hot davinci 0108: the counters of [`SWEET_OVERWRITES`], for every encoder.
++    pub fn sweet_overwrite_counters() -> [u64; 8] {
++        std::array::from_fn(|i| SWEET_OVERWRITES[i].load(std::sync::atomic::Ordering::Relaxed))
++    }
++
++    /// IOS-26-Hot davinci 0108 (perf12): the caller vouches that the draw it encodes next, the
++    /// encoder's first, writes every channel of every sample of color attachment `index` over
++    /// its whole extent (no blend, no discard, a full write mask, a rectangle holding every
++    /// pixel centre, within its viewport and scissor). The pass's `Load` of that attachment then
++    /// reads texels no one sees: it becomes `DONT_CARE` as the pass ends, where the pass's
++    /// shape lets nothing else read them (`end_pass`). `index | 1 << 31` takes the mark back,
++    /// for a draw that failed. 0 marked (or taken back), else why not: 1 a draw, execution or
++    /// tile dispatch before, 2 no such attachment, 3 not loaded and stored or memoryless.
++    pub fn sweet_first_draw_overwrites(&mut self, index: u32) -> u32 {
++        let undo = index & (1 << 31) != 0;
++        let index = (index & !(1 << 31)) as usize;
++        let Some(Some(color)) = self.layout.colors.get_mut(index) else {
++            sweet_overwrite_count(7);
++            return 2;
++        };
++        if undo {
++            if color.sweet_overwritten {
++                color.sweet_overwritten = false;
++                sweet_overwrite_count(2);
++            }
++            return 0;
++        }
++        if self.draw_calls != 0
++            || self.called
++            || !self.executions.is_empty()
++            || !self.dispatches.is_empty()
++            || self.dispatched
++            || !self.pending.is_empty()
++        {
++            sweet_overwrite_count(7);
++            return 1;
++        }
++        if color.load != LoadAction::Load || color.store != StoreAction::Store || color.memoryless {
++            sweet_overwrite_count(7);
++            return 3;
++        }
++        color.sweet_overwritten = true;
++        sweet_overwrite_count(0);
++        0
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 55c2602..5b8c313 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -627,6 +627,11 @@ pub(super) struct ColorTarget {
+     /// The attachment's sample planes, where a draw of the pass reads it as them
+     /// (`sample_planes.rs`; the encoder makes them at the first such draw).
+     pub(super) planes: Option<Planes>,
++    /// IOS-26-Hot davinci 0108: the encoder's first draw, as its caller vouches
++    /// ([`RenderCommandEncoder::sweet_first_draw_overwrites`]), writes every channel of every
++    /// sample of the render area, which is the attachment's whole extent: the pass's `Load` is
++    /// then a Vulkan `DONT_CARE`, the texels it would load being all written before any read.
++    pub(super) sweet_overwritten: bool,
+ }
+ 
+ impl std::fmt::Debug for ColorTarget {
+@@ -1345,6 +1350,7 @@ pub(super) fn layout(
+             copied_resolve,
+             stand_in,
+             planes: None,
++            sweet_overwritten: false,
+         }));
+     }
+     while colors.last().is_some_and(Option::is_none) {

@@ -2198,6 +2198,29 @@ pub extern "C" fn nmb_render_set_pipeline(encoder: *mut NmbEncoder, pipeline: *m
     })
 }
 
+/// IOS-26-Hot davinci 0108 (perf12): the caller vouches that the next draw, the encoder's first, writes every channel of
+/// every sample of color attachment `index` over its whole extent; the pass's `Load` of it may then be a Vulkan `DONT_CARE`
+/// (`RenderCommandEncoder::sweet_first_draw_overwrites`; `index | 1 << 31` takes the mark back). 0 marked, else why not, 9 an
+/// error.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_sweet_overwrites(encoder: *mut NmbEncoder, index: u32) -> u32 {
+    guard(9, || Ok(render(encoder)?.sweet_first_draw_overwrites(index)))
+}
+
+/// IOS-26-Hot davinci 0108: the runtime's 8 counters of marked loads into `out` (`RenderCommandEncoder::sweet_overwrite_counters`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_sweet_overwrite_counters(out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null counters".into());
+        }
+        let c = RenderCommandEncoder::sweet_overwrite_counters();
+        // SAFETY: the header's eight words.
+        unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), out, 8) };
+        Ok(true)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_set_depth_stencil(encoder: *mut NmbEncoder, state: *mut NmbDepthStencil) -> bool {
     guard(false, || {
