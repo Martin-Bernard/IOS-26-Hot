@@ -631,18 +631,19 @@ static uint64_t hot_frames_ios;
  * son5: jitter buffer between HotAudio.driver and the 8 x 20 ms ASM queue. son3/son4 took whatever the ring held at
  * each WRITE_DONE and padded the rest of the 20 ms period with zeros: with no cushion, every late HAL cycle became a
  * hole (121 "underruns" for 12.9 s of iOS sound in son4, ~19 % of the periods, as regular in 5 journals). Now:
- *  - nothing is taken until the ring holds jb_target frames (adaptive: largest HAL write + 40 ms, 60..200 ms, or
- *    /var/local/adspd-buffer-ms; 0 there = son4 behaviour), then full periods only;
- *  - ring short while iOS still writes = one silent period WITHOUT consuming, back to buffering (counted "underruns");
+ *  - nothing is taken until the ring holds jb_target frames (adaptive: 100 ms, raised to the largest HAL write + 40 ms,
+ *    at most 200 ms; or /var/local/adspd-buffer-ms; 0 there = son4 behaviour), then full periods only;
+ *  - ring short = silent periods WITHOUT consuming, back to buffering; counted as an "underrun" only if iOS writes
+ *    again before going quiet (a late HAL cycle), not when the sound simply ended;
  *  - iOS quiet for jb_idle_ms (end of a sound): the tail is played out, padded (counted "tails", not underruns);
  *  - more than jb_target + 200 ms queued (clock drift, bursts): oldest frames dropped down to jb_target ("trims").
  */
-#define JB_MIN_FRAMES     2880u   /* 60 ms */
+#define JB_START_FRAMES   4800u   /* 100 ms: covers a 60 ms late HAL cycle from the first sound on (banc-jb-son5) */
 #define JB_MAX_FRAMES     9600u   /* 200 ms */
 #define JB_SLACK_FRAMES   1920u   /* 40 ms above the largest HAL write */
 #define JB_TRIM_FRAMES    9600u   /* 200 ms above the target before dropping */
-static bool     jb_off, jb_playing, jb_fixed;
-static uint32_t jb_target = 3840u;
+static bool     jb_off, jb_playing, jb_fixed, jb_short, jb_wrote;
+static uint32_t jb_target = JB_START_FRAMES;
 static uint32_t jb_last_w, jb_chunk_max, jb_level_min = 0xffffffffu, jb_level_max;
 static uint64_t jb_last_w_ms, jb_gap_max_ms, jb_starved, jb_refills, jb_tails, jb_trims, jb_trim_frames, jb_old_partial;
 /* producer rate per burst of iOS writes, measured against now_ms (the ASM queue drains at the ADSP 48 kHz clock) */
@@ -673,8 +674,21 @@ jb_observe(uint64_t cur)
 	if (d == 0) {
 		return;
 	}
+	if (jb_short) {
+		/* the ring ran short and iOS writes again: that was a late HAL cycle, i.e. a real underrun */
+		jb_short = false;
+		jb_starved++;
+		g_status.underruns++;
+	}
 	if (d <= HOT_AUDIO_RING_FRAMES) {
 		uint64_t gap = cur - jb_last_w_ms;
+		if (d > jb_chunk_max) {
+			jb_chunk_max = d;
+			if (!jb_fixed && jb_chunk_max + JB_SLACK_FRAMES > jb_target) {
+				uint32_t t = jb_chunk_max + JB_SLACK_FRAMES;
+				jb_target = t > JB_MAX_FRAMES ? JB_MAX_FRAMES : t;
+			}
+		}
 		if (gap > 500u || jb_burst_t0 == 0) {
 			/* new burst: close the previous one (rate over its writes after the first) */
 			if (jb_burst_t1 > jb_burst_t0 + 500u && jb_burst_t1 - jb_burst_t0 > jb_best_ms) {
@@ -687,19 +701,13 @@ jb_observe(uint64_t cur)
 			if (gap > jb_gap_max_ms) {
 				jb_gap_max_ms = gap;
 			}
-			if (d > jb_chunk_max) {
-				jb_chunk_max = d;
-				if (!jb_fixed) {
-					uint32_t t = jb_chunk_max + JB_SLACK_FRAMES;
-					jb_target = t < JB_MIN_FRAMES ? JB_MIN_FRAMES : (t > JB_MAX_FRAMES ? JB_MAX_FRAMES : t);
-				}
-			}
 			jb_burst_t1 = cur;
 			jb_burst_w1 = w;
 		}
 	}
 	jb_last_w = w;
 	jb_last_w_ms = cur;
+	jb_wrote = true;
 }
 
 /* son5: Actuator events of a son5 HotAudio.driver that cannot write /dev/hakios-haptic itself (sandbox) -> kernel */
@@ -822,10 +830,11 @@ fill_period_pcm(int16_t *dst_stereo, uint32_t frames)
 		bool idle;
 
 		jb_observe(cur);
-		idle = jb_last_w_ms == 0 || cur - jb_last_w_ms >= jb_idle_ms();
+		idle = !jb_wrote || cur - jb_last_w_ms >= jb_idle_ms();
 		if (!jb_playing) {
 			if (avail >= jb_target || (avail > 0 && idle)) {
 				jb_playing = true;
+				jb_short = false;
 				jb_refills++;
 			} else {
 				memset(dst_stereo, 0, (size_t)frames * HAKIOS_AUDIO_FRAME);
@@ -849,10 +858,10 @@ fill_period_pcm(int16_t *dst_stereo, uint32_t frames)
 				jb_tails++;
 			}
 			jb_playing = false;
+			jb_short = false;
 		} else {
-			/* starved while iOS still writes: one silent period, nothing consumed, cushion rebuilt */
-			jb_starved++;
-			g_status.underruns++;
+			/* ring short: silent period, nothing consumed, cushion rebuilt (underrun if iOS writes again, jb_observe) */
+			jb_short = true;
 			jb_playing = false;
 			if (r != __atomic_load_n(&g_shm->read_frames, __ATOMIC_RELAXED)) {
 				__atomic_store_n(&g_shm->read_frames, r, __ATOMIC_RELEASE);
@@ -1928,7 +1937,7 @@ adsp_q6_davinci_hot_start(unsigned ceiling_db)
 		adsp_log_level(2, "davinci step 3: jitter buffer %s (target %u ms%s, tail after %u ms quiet, trim above +%u ms)",
 		    jb_off ? "OFF (/var/local/adspd-buffer-ms = 0: son4 behaviour)" : "on",
 		    jb_target * 1000u / HAKIOS_AUDIO_RATE, jb_fixed ? ", fixed by /var/local/adspd-buffer-ms" :
-		    ", adaptive: largest HAL write + 40 ms, 60..200 ms", jb_idle_ms(), JB_TRIM_FRAMES * 1000u / HAKIOS_AUDIO_RATE);
+		    ", adaptive: 100 ms raised to the largest HAL write + 40 ms, at most 200 ms", jb_idle_ms(), JB_TRIM_FRAMES * 1000u / HAKIOS_AUDIO_RATE);
 	}
 	hot_frames_ios = 0;
 	hot_peak = 0;
