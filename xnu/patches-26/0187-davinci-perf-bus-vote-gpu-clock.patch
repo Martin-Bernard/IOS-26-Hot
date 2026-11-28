@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
-index 5a96dc5..825e042 100644
+index a0fad01..dcdcac4 100644
 --- a/bsd/dev/sweet_gpu.c
 +++ b/bsd/dev/sweet_gpu.c
 @@ -78,6 +78,18 @@ uint32_t sweet_gpu_panel_band(void);
