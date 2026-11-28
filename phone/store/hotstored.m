@@ -14,6 +14,9 @@
  *      with real App Store icons converted to PNG via ImageIO + CoreGraphics.
  *   6. Manages per-app HotMetal2 GPU / CPU mode (/var/local/mtl2-clients) and an optional
  *      toggleable Wi-Fi LAN .ipa dropzone on port 29172.
+ * davinci store4 (Mi 9T): the dropzone is CLOSED by default and opened from HotStore > Install; every request from
+ * the network then needs the 6-digit code HotStore shows (5 wrong codes or 30 min idle close it again). A new app is
+ * registered by a LaunchServices dictionary (lsreg -n) instead of two full database rebuilds (store3: 70 s at 90 %).
  */
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -61,6 +64,13 @@ extern char **environ;
 #define MARKER_FILE             ".hotstore_installed"
 /* davinci (Mi 9T): presence of this file turns the Wi-Fi .ipa dropzone (:29172) on at boot */
 #define LAN_BOOT_FLAG           "/private/var/local/hotstore-lan-on"
+/* davinci store4: the flag above (store3: dropzone open to the whole LAN at every boot, no password) is now REMOVED at
+ * start. A test cust may carry this one instead: dropzone open for ONE boot (file deleted at once, root-owned only). */
+#define LAN_ESSAI_FLAG          "/private/var/local/hotstore-lan-essai"
+/* the current code, 0600 root, for a test PC that reads it through the kernel file server (netlog token) */
+#define LAN_CODE_PATH           "/private/var/local/hotstore-lan-code"
+#define LAN_MAX_BAD             5
+#define LAN_IDLE_CLOSE_SECS     1800
 
 #ifndef CPU_SUBTYPE_ARM64E
 #define CPU_SUBTYPE_ARM64E      ((cpu_subtype_t)2)
@@ -77,6 +87,10 @@ static NSString *g_error = @"";
 
 static pthread_mutex_t g_lan_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_lan_srv = -1;
+static char g_lan_code[8] = "";		/* davinci store4: 6 digits, new at each opening; under g_lan_lock */
+static int g_lan_bad = 0;
+static long g_lan_last_ok = 0;		/* monotonic seconds of the last accepted request (or of the opening) */
+static BOOL g_lan_ok_logged = NO;
 
 static void set_job(NSString *state, double progress, NSString *step, NSString *appName, NSString *bundleId, NSString *err)
 {
@@ -157,6 +171,84 @@ static int run_lsreg_rebuild(void)
 	char *const argv[] = { (char *)"/var/local/bin/lsreg", (char *)"-r", NULL };
 	int rc_root = run_tool("/var/local/bin/lsreg", argv);
 	return rc_mob == 0 ? 0 : rc_root;
+}
+
+static long long mono_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* davinci store4: lsreg as mobile (501, SpringBoard's database) or as root, with its duration */
+static int run_lsreg_timed(BOOL asMobile, NSArray<NSString *> *args, long long *msOut)
+{
+	long long t0 = mono_ms();
+	int rc;
+	if (asMobile) {
+		rc = run_lsreg_mobile_args(args);
+	} else {
+		NSUInteger cnt = args.count;
+		char **argv = (char **)calloc(cnt + 2, sizeof(char *));
+		if (!argv) return -1;
+		argv[0] = (char *)"/var/local/bin/lsreg";
+		for (NSUInteger i = 0; i < cnt; i++) argv[i + 1] = (char *)args[i].UTF8String;
+		rc = run_tool("/var/local/bin/lsreg", argv);
+		free(argv);
+	}
+	if (msOut) *msOut = mono_ms() - t0;
+	return rc;
+}
+
+/* davinci store4: register ONE newly installed app. store3 measured the old way on the Mi 9T: `lsreg APP` -> 0 (iOS 26
+ * ignores registerApplication: for an app LaunchServices does not know yet), then `lsreg -r` as mobile (37.5 s) and as
+ * root (32 s) with SpringBoard frozen (0 fps): the WebApp's 73 s at "90 % Adding icon to Home Screen" and Bonjour's
+ * 65 s. Now: lsreg -n (registerApplicationDictionary:, checked by a lookup) as mobile, then as root; the old
+ * registerApplication: next; a rebuild only as the last resort (mobile first; root only if mobile still misses it).
+ * Every step and its milliseconds go to the log. Returns the method that made the app known to mobile's database. */
+static NSString *register_new_app(NSString *appPath, NSString *bundleId, long long *totalMs)
+{
+	long long ms = 0, total = 0;
+	const char *bid = bundleId.UTF8String;
+	int rc = run_lsreg_timed(YES, @[@"-n", appPath], &ms);
+	total += ms;
+	fprintf(stderr, "hotstored: register %s: dictionary as mobile -> rc=%d (%lld ms)\n", bid, rc, ms);
+	if (rc == 0) {
+		int rr = run_lsreg_timed(NO, @[@"-n", appPath], &ms);	/* root's database too (openapp...), best effort */
+		total += ms;
+		fprintf(stderr, "hotstored: register %s: dictionary as root -> rc=%d (%lld ms)\n", bid, rr, ms);
+		if (totalMs) *totalMs = total;
+		return @"dictionary";
+	}
+	NSString *how = nil;
+	rc = run_lsreg_timed(NO, @[@"-n", appPath], &ms);
+	total += ms;
+	int found = run_lsreg_timed(YES, @[@"-q", bundleId], NULL) == 0;
+	fprintf(stderr, "hotstored: register %s: dictionary as root -> rc=%d (%lld ms), mobile lookup -> %d\n", bid, rc, ms, found);
+	if (found) how = @"dictionary (root)";
+	if (!how) {
+		rc = run_lsreg_timed(YES, @[appPath], &ms);
+		total += ms;
+		found = run_lsreg_timed(YES, @[@"-q", bundleId], NULL) == 0;
+		fprintf(stderr, "hotstored: register %s: registerApplication as mobile -> rc=%d (%lld ms), lookup -> %d\n", bid, rc, ms, found);
+		if (found) how = @"registerApplication";
+	}
+	if (!how) {
+		rc = run_lsreg_timed(YES, @[@"-r"], &ms);
+		total += ms;
+		found = run_lsreg_timed(YES, @[@"-q", bundleId], NULL) == 0;
+		fprintf(stderr, "hotstored: register %s: rebuild as mobile -> rc=%d (%lld ms), lookup -> %d\n", bid, rc, ms, found);
+		if (found) how = @"rebuild (mobile)";
+	}
+	if (!how) {
+		rc = run_lsreg_timed(NO, @[@"-r"], &ms);
+		total += ms;
+		found = run_lsreg_timed(YES, @[@"-q", bundleId], NULL) == 0;
+		fprintf(stderr, "hotstored: register %s: rebuild as root -> rc=%d (%lld ms), lookup -> %d\n", bid, rc, ms, found);
+		how = found ? @"rebuild (mobile + root)" : @"NOT registered";
+	}
+	if (totalMs) *totalMs = total;
+	return how;
 }
 
 static void chown_chmod_recursive_uid(NSString *rootPath, uid_t uid, gid_t gid)
@@ -1334,8 +1426,9 @@ static void install_ipa_worker(NSString *ipaPath, BOOL deleteAfter, NSString *hi
 		if (deleteAfter) [fm removeItemAtPath:ipaPath error:nil];
 
 		set_job(@"installing", 0.92, @"Registering icon on Home Screen (lsreg)...", dispName, bundleId, @"");
-		(void)run_lsreg_mobile_args(@[destApp]);
-		(void)run_lsreg_rebuild();
+		long long regMs = 0;
+		NSString *how = register_new_app(destApp, bundleId, &regMs);
+		fprintf(stderr, "hotstored: registered %s via %s in %lld ms\n", bundleId.UTF8String, how.UTF8String, regMs);
 
 		set_job(@"done", 1.0, [NSString stringWithFormat:@"Installed %@ (%@)", dispName, version], dispName, bundleId, @"");
 		fprintf(stderr, "hotstored: installed native %s (%s) -> %s\n",
@@ -1451,8 +1544,9 @@ static void create_webapp_worker(NSString *dispName, NSString *startURL, NSStrin
 		[fm removeItemAtPath:stageDir error:nil];
 
 		set_job(@"installing", 0.90, @"Adding icon to Home Screen...", dispName, bundleId, @"");
-		(void)run_lsreg_mobile_args(@[destApp]);
-		(void)run_lsreg_rebuild();
+		long long regMs = 0;
+		NSString *how = register_new_app(destApp, bundleId, &regMs);
+		fprintf(stderr, "hotstored: registered %s via %s in %lld ms\n", bundleId.UTF8String, how.UTF8String, regMs);
 
 		set_job(@"done", 1.0, [NSString stringWithFormat:@"Installed %@ Web App", dispName], dispName, bundleId, @"");
 		fprintf(stderr, "hotstored: installed webapp %s (%s -> %s) at %s\n",
@@ -1519,7 +1613,9 @@ static NSString *current_wifi_ipv4(void)
 
 /* ---- Toggleable Wi-Fi LAN .ipa Dropzone (Port 29172) ---- */
 
-static NSDictionary *build_status_dict(void);
+static NSDictionary *build_status_dict(BOOL withCode);
+static long seconds_since_boot(void);
+static long springboard_seconds(void);
 
 static NSString *lan_query_param(NSString *uri, NSString *key)
 {
@@ -1540,10 +1636,71 @@ static void lan_send(int cfd, int status, NSString *ctype, NSData *body)
 	char hdr[256];
 	int n = snprintf(hdr, sizeof(hdr),
 	    "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
-	    status, status == 200 ? "OK" : (status == 409 ? "Conflict" : "Bad Request"), ctype.UTF8String,
+	    status, status == 200 ? "OK" : (status == 409 ? "Conflict" : (status == 401 ? "Unauthorized" : (status == 403 ? "Forbidden" : "Bad Request"))), ctype.UTF8String,
 	    (unsigned long)body.length);
 	(void)write_all(cfd, hdr, (size_t)n);
 	if (body.length > 0) (void)write_all(cfd, body.bytes, body.length);
+}
+
+static BOOL set_lan_upload_enabled_why(BOOL enable, const char *why);
+
+static long mono_secs(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (long)ts.tv_sec;
+}
+
+/* davinci store4: the code file for a test PC (kernel file server); unlink first + O_EXCL|O_NOFOLLOW: the folder is 0777 */
+static void lan_write_code_file(const char *code)
+{
+	unlink(LAN_CODE_PATH);
+	if (!code || strlen(code) != 6) return;
+	int fd = open(LAN_CODE_PATH, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
+	if (fd < 0) {
+		fprintf(stderr, "hotstored: cannot write %s (errno %d)\n", LAN_CODE_PATH, errno);
+		return;
+	}
+	(void)fchown(fd, 0, 0);
+	(void)fchmod(fd, 0600);
+	(void)write_all(fd, code, 6);
+	(void)write_all(fd, "\n", 1);
+	close(fd);
+}
+
+/* davinci store4: 1 = right code, 0 = none given, -1 = wrong (counted: LAN_MAX_BAD wrong codes close the dropzone).
+ * The code comes as ?code=NNNNNN or as the header X-HotStore-Code: NNNNNN. */
+static int lan_check_code(NSString *uri, NSString *headers, NSString *peer)
+{
+	NSString *given = lan_query_param(uri, @"code");
+	if (given.length == 0) {
+		for (NSString *line in [headers componentsSeparatedByString:@"\r\n"]) {
+			if ([line.lowercaseString hasPrefix:@"x-hotstore-code:"]) {
+				given = [[line substringFromIndex:16] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+			}
+		}
+	}
+	given = [given stringByReplacingOccurrencesOfString:@" " withString:@""];
+	if (given.length == 0) return 0;
+	const char *g = given.UTF8String;
+	pthread_mutex_lock(&g_lan_lock);
+	unsigned acc = (strlen(g) != 6 || strlen(g_lan_code) != 6) ? 1u : 0u;
+	if (strlen(g) == 6 && strlen(g_lan_code) == 6) {
+		for (int i = 0; i < 6; i++) acc |= (unsigned)(g[i] ^ g_lan_code[i]);
+	}
+	if (acc == 0) {
+		g_lan_last_ok = mono_secs();
+		BOOL first = !g_lan_ok_logged;
+		g_lan_ok_logged = YES;
+		pthread_mutex_unlock(&g_lan_lock);
+		if (first) fprintf(stderr, "hotstored: LAN code accepted from %s\n", peer.UTF8String);
+		return 1;
+	}
+	int bad = ++g_lan_bad;
+	pthread_mutex_unlock(&g_lan_lock);
+	fprintf(stderr, "hotstored: LAN wrong code from %s (%d of %d)\n", peer.UTF8String, bad, LAN_MAX_BAD);
+	if (bad >= LAN_MAX_BAD) set_lan_upload_enabled_why(NO, "too many wrong codes");
+	return -1;
 }
 
 static void handle_lan_upload_client(int cfd)
@@ -1587,10 +1744,38 @@ static void handle_lan_upload_client(int cfd)
 		NSString *method = parts.count > 0 ? parts[0] : @"";
 		NSString *uri    = parts.count > 1 ? parts[1] : @"";
 
-		/* davinci: the PC can watch the installer (GET /status, same JSON as 127.0.0.1:29170/status) */
+		/* davinci store4: the upload page asks for the code; everything else needs it */
+		NSString *allHdrs = [[NSString alloc] initWithBytes:hdrBuf.bytes length:(NSUInteger)(hdrEnd - 4)
+		                                           encoding:NSISOLatin1StringEncoding] ?: @"";
+		struct sockaddr_in pa;
+		socklen_t pal = sizeof(pa);
+		char pip[INET_ADDRSTRLEN] = "?";
+		if (getpeername(cfd, (struct sockaddr *)&pa, &pal) == 0) inet_ntop(AF_INET, &pa.sin_addr, pip, sizeof(pip));
+		NSString *peer = [NSString stringWithUTF8String:pip];
+		BOOL isPage = [method isEqualToString:@"GET"] &&
+		              ([uri isEqualToString:@"/"] || [uri hasPrefix:@"/?"] || [uri hasPrefix:@"/index"]);
+		int auth = isPage ? 0 : lan_check_code(uri, allHdrs, peer);
+		if (auth < 0) {
+			lan_send(cfd, 403, @"text/plain; charset=utf-8", [@"wrong code" dataUsingEncoding:NSUTF8StringEncoding]);
+			close(cfd);
+			return;
+		}
+
+		/* davinci: the PC can watch the installer (GET /status, same JSON as 127.0.0.1:29170/status, without the code);
+		 * without the code only the clocks and needCode (so a PC sees that the dropzone is open) */
 		if ([method isEqualToString:@"GET"] && [uri hasPrefix:@"/status"]) {
-			NSData *body = [NSJSONSerialization dataWithJSONObject:build_status_dict() options:0 error:nil] ?: [NSData data];
+			NSDictionary *st = auth == 1 ? build_status_dict(NO)
+			                             : @{ @"ok": @YES, @"lanEnabled": @YES, @"needCode": @YES,
+			                                  @"uptime": @(seconds_since_boot()), @"springboardSecs": @(springboard_seconds()) };
+			NSData *body = [NSJSONSerialization dataWithJSONObject:st options:0 error:nil] ?: [NSData data];
 			lan_send(cfd, 200, @"application/json; charset=utf-8", body);
+			close(cfd);
+			return;
+		}
+		if (!isPage && auth != 1) {
+			lan_send(cfd, 401, @"text/plain; charset=utf-8",
+			         [@"6-digit code required: shown in HotStore > Install on the phone (?code=NNNNNN or header X-HotStore-Code)"
+			          dataUsingEncoding:NSUTF8StringEncoding]);
 			close(cfd);
 			return;
 		}
@@ -1656,10 +1841,12 @@ static void handle_lan_upload_client(int cfd)
 				"progress{width:100%;height:14px;display:none;margin-top:12px}</style></head><body>"
 				"<div class='card'><h1>HotStore 2.0 Wi-Fi Uploader</h1>"
 				"<p>Select or drop any unencrypted <code>.ipa</code> (<code>cryptid=0</code>) to stream &amp; install directly onto iOS 26.5.2.</p>"
+				"<p>Code shown on the phone in HotStore &rsaquo; Install:</p>"
+				"<input id='c' inputmode='numeric' autocomplete='off' maxlength='7' placeholder='123456' style='font-size:22px;width:9em;text-align:center'><br>"
 				"<input type='file' id='f' accept='.ipa'><progress id='p' max='100' value='0'></progress><div id='st'>Ready</div></div>"
-				"<script>const f=document.getElementById('f'),p=document.getElementById('p'),st=document.getElementById('st');"
+				"<script>const f=document.getElementById('f'),p=document.getElementById('p'),st=document.getElementById('st'),c=document.getElementById('c');"
 				"f.onchange=()=>{const file=f.files[0];if(!file)return;p.style.display='block';st.textContent='Uploading '+file.name+'...';"
-				"const x=new XMLHttpRequest();x.open('POST','/upload?name='+encodeURIComponent(file.name));"
+				"const x=new XMLHttpRequest();x.open('POST','/upload?code='+encodeURIComponent(c.value.replace(/ /g,''))+'&name='+encodeURIComponent(file.name));"
 				"x.upload.onprogress=e=>{if(e.lengthComputable)p.value=Math.round(e.loaded*100/e.total);};"
 				"x.onload=()=>{st.textContent=x.status===200?'Uploaded! Installing on iPhone now — check HotStore.':'Error: '+x.responseText;};"
 				"x.onerror=()=>{st.textContent='Upload network error';};x.send(file);};</script></body></html>";
@@ -1675,12 +1862,8 @@ static void handle_lan_upload_client(int cfd)
 		}
 
 		if ([method isEqualToString:@"POST"] && [uri hasPrefix:@"/upload"] && contentLen > 64 && contentLen <= (4ULL << 30)) {
-			NSString *rawName = @"Uploaded.ipa";
-			NSRange q = [uri rangeOfString:@"name="];
-			if (q.location != NSNotFound) {
-				NSString *enc = [uri substringFromIndex:q.location + 5];
-				rawName = [enc stringByRemovingPercentEncoding] ?: @"Uploaded.ipa";
-			}
+			NSString *rawName = lan_query_param(uri, @"name");
+			if (rawName.length == 0) rawName = @"Uploaded.ipa";
 			NSString *cleanName = sanitize_slug([rawName.lastPathComponent stringByDeletingPathExtension]);
 			NSString *dstPath = [NSString stringWithFormat:@"%s/%@.ipa", LOCAL_IPA_DIR, cleanName];
 			int outFd = open(dstPath.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0644);
@@ -1743,15 +1926,20 @@ static void handle_lan_upload_client(int cfd)
 	}
 }
 
-static BOOL set_lan_upload_enabled(BOOL enable)
+static BOOL set_lan_upload_enabled_why(BOOL enable, const char *why)
 {
 	pthread_mutex_lock(&g_lan_lock);
 	if (!enable) {
-		if (g_lan_srv >= 0) {
+		BOOL was = g_lan_srv >= 0;
+		if (was) {
+			shutdown(g_lan_srv, SHUT_RDWR);	/* wakes the accept() loop */
 			close(g_lan_srv);
 			g_lan_srv = -1;
 		}
+		memset(g_lan_code, 0, sizeof(g_lan_code));
 		pthread_mutex_unlock(&g_lan_lock);
+		lan_write_code_file(NULL);
+		if (was) fprintf(stderr, "hotstored: LAN dropzone closed (%s)\n", why);
 		return YES;
 	}
 	if (g_lan_srv >= 0) {
@@ -1777,8 +1965,18 @@ static BOOL set_lan_upload_enabled(BOOL enable)
 		return NO;
 	}
 	g_lan_srv = srv;
+	/* davinci store4: a new 6-digit code at each opening, shown by HotStore (local status only) */
+	snprintf(g_lan_code, sizeof(g_lan_code), "%06u", (unsigned)arc4random_uniform(1000000));
+	g_lan_bad = 0;
+	g_lan_ok_logged = NO;
+	g_lan_last_ok = mono_secs();
+	char codeCopy[8];
+	memcpy(codeCopy, g_lan_code, sizeof(codeCopy));
 	pthread_mutex_unlock(&g_lan_lock);
+	lan_write_code_file(codeCopy);
 	fprintf(stderr, "hotstored: LAN dropzone listening on 0.0.0.0:%d\n", HOTUPLOAD_PORT);
+	fprintf(stderr, "hotstored: LAN dropzone open (%s): every request needs the 6-digit code shown in HotStore > Install "
+	        "(%d wrong codes or %d min idle close it)\n", why, LAN_MAX_BAD, LAN_IDLE_CLOSE_SECS / 60);
 
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 		for (;;) {
@@ -1905,7 +2103,7 @@ static long springboard_seconds(void)
 	return best;
 }
 
-static NSDictionary *build_status_dict(void)
+static NSDictionary *build_status_dict(BOOL withCode)
 {
 	pthread_mutex_lock(&g_job_lock);
 	BOOL busy = g_busy;
@@ -1921,6 +2119,8 @@ static NSDictionary *build_status_dict(void)
 
 	pthread_mutex_lock(&g_lan_lock);
 	BOOL lanOn = (g_lan_srv >= 0);
+	NSString *lanCode = (withCode && lanOn && strlen(g_lan_code) == 6) ? [NSString stringWithUTF8String:g_lan_code] : @"";
+	int lanBad = g_lan_bad;
 	pthread_mutex_unlock(&g_lan_lock);
 	NSString *wifiIP = current_wifi_ipv4();
 	NSString *lanURL = (lanOn && wifiIP.length > 0)
@@ -1933,6 +2133,9 @@ static NSDictionary *build_status_dict(void)
 		@"job": job,
 		@"lanEnabled": @(lanOn),
 		@"lanURL": lanURL,
+		@"lanNeedsCode": @YES,			/* davinci store4 */
+		@"lanCode": lanCode,			/* only on 127.0.0.1:29170 (HotStore shows it) */
+		@"lanBadCodes": @(lanBad),
 		@"wifiIP": wifiIP ?: @"",
 		@"installed": scan_installed_apps(),
 		@"localIpas": scan_local_ipas(),
@@ -2007,7 +2210,7 @@ static void handle_client(int cfd)
 		}
 
 		if ([method isEqualToString:@"GET"] && [path hasPrefix:@"/status"]) {
-			send_json(cfd, 200, build_status_dict());
+			send_json(cfd, 200, build_status_dict(YES));
 			close(cfd);
 			return;
 		}
@@ -2102,8 +2305,8 @@ static void handle_client(int cfd)
 
 		if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/lan-upload"]) {
 			BOOL en = [json[@"enabled"] respondsToSelector:@selector(boolValue)] ? [json[@"enabled"] boolValue] : NO;
-			BOOL ok = set_lan_upload_enabled(en);
-			send_json(cfd, ok ? 200 : 400, build_status_dict());
+			BOOL ok = set_lan_upload_enabled_why(en, "HotStore switch");
+			send_json(cfd, ok ? 200 : 400, build_status_dict(YES));
 			close(cfd);
 			return;
 		}
@@ -2255,10 +2458,25 @@ int main(int argc, char **argv)
 
 		int moved = promote_staged_system_apps();
 
-		/* davinci (Mi 9T): no tap needed for the PC dropzone when the flag file exists */
-		if (access(LAN_BOOT_FLAG, F_OK) == 0) {
-			BOOL lanOk = set_lan_upload_enabled(YES);
-			fprintf(stderr, "hotstored: LAN dropzone at boot (%s) -> %s\n", LAN_BOOT_FLAG, lanOk ? "on" : "FAILED");
+		/* davinci store4: CLOSED by default. store3's always-open flag goes; a test cust's one-boot flag opens it once */
+		struct stat fst;
+		if (lstat(LAN_BOOT_FLAG, &fst) == 0) {
+			unlink(LAN_BOOT_FLAG);
+			fprintf(stderr, "hotstored: old flag %s removed: the Wi-Fi dropzone is closed by default (HotStore > Install opens it)\n",
+			        LAN_BOOT_FLAG);
+		}
+		BOOL essaiBoot = NO;
+		if (lstat(LAN_ESSAI_FLAG, &fst) == 0) {
+			essaiBoot = S_ISREG(fst.st_mode) && fst.st_uid == 0;
+			unlink(LAN_ESSAI_FLAG);
+			if (!essaiBoot) fprintf(stderr, "hotstored: %s ignored (not a root file) and removed\n", LAN_ESSAI_FLAG);
+		}
+		if (!essaiBoot) {
+			lan_write_code_file(NULL);
+			fprintf(stderr, "hotstored: LAN dropzone closed at boot (HotStore > Install opens it, with a 6-digit code)\n");
+		} else {
+			BOOL lanOk = set_lan_upload_enabled_why(YES, "test boot flag, removed");
+			fprintf(stderr, "hotstored: LAN dropzone at boot for ONE test boot (%s removed) -> %s\n", LAN_ESSAI_FLAG, lanOk ? "on" : "FAILED");
 			if (lanOk) {
 				dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 					for (int i = 0; i < 120; i++) {
@@ -2275,6 +2493,23 @@ int main(int argc, char **argv)
 
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 			ensure_first_boot_registration(moved);
+		});
+
+		/* davinci store4: an open dropzone closes itself after 30 min without a request carrying the right code */
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			for (;;) {
+				sleep(60);
+				pthread_mutex_lock(&g_lan_lock);
+				BOOL on = g_lan_srv >= 0;
+				long last = g_lan_last_ok;
+				pthread_mutex_unlock(&g_lan_lock);
+				pthread_mutex_lock(&g_job_lock);
+				BOOL busy = g_busy;
+				pthread_mutex_unlock(&g_job_lock);
+				if (on && !busy && mono_secs() - last > LAN_IDLE_CLOSE_SECS) {
+					set_lan_upload_enabled_why(NO, "30 min without a request carrying the code");
+				}
+			}
 		});
 
 		int srv = socket(AF_INET, SOCK_STREAM, 0);

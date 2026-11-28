@@ -6,9 +6,10 @@ name: store-davinci
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-store]
+    branches: [davinci-store, davinci-store4]
     paths:
       - "phone/store/**"
+      - "phone/tools/lsreg*"
       - ".github/workflows/store-davinci.yml"
 
 concurrency:
@@ -44,6 +45,16 @@ jobs:
           file phone/store/out/hotstored
           codesign -d --entitlements - phone/store/out/hotstored
           strings phone/store/out/hotstored | grep -F '/private/var/local/hotstore-lan-on'
+          # davinci store4: closed by default, 6-digit code, one-boot test flag, dictionary registration
+          strings phone/store/out/hotstored | grep -F '/private/var/local/hotstore-lan-essai'
+          strings phone/store/out/hotstored | grep -F '/private/var/local/hotstore-lan-code'
+          strings phone/store/out/hotstored | grep -F 'hotstored: LAN dropzone closed at boot'
+          strings phone/store/out/hotstored | grep -F 'hotstored: LAN wrong code from %s (%d of %d)'
+          strings phone/store/out/hotstored | grep -F 'hotstored: register %s: dictionary as mobile -> rc=%d (%lld ms)'
+          strings phone/store/out/hotstored | grep -F 'hotstored: registered %s via %s in %lld ms'
+          strings phone/store/out/hotstored | grep -F 'X-HotStore-Code'
+          strings phone/store/out/HotStore.app/HotStore | grep -F 'Wi-Fi Dropzone · Code %@' || strings phone/store/out/HotStore.app/HotStore | grep -F 'Wi-Fi Dropzone'
+          strings phone/store/out/HotStore.app/HotStore | grep -F 'lanCode'
           strings phone/store/out/hotstored | grep -F 'hotstored: LAN dropzone URL http://%s:%d (after %d s)'
           strings phone/store/out/hotstored | grep -F 'hotstored: LAN upload %s: %llu of %llu bytes -> %s'
           strings phone/store/out/hotstored | grep -F 'hotstored: job %s %.0f%% %s%s%s'
@@ -59,6 +70,20 @@ jobs:
           codesign -d --entitlements - phone/store/out/HotStore.app
           cd phone/store/out
           shasum -a 256 hotstored HotStore.app/HotStore HotStore.app/HotWebAppStub libhot_appfix.dylib | tee SHA256SUMS
+
+      - name: Build lsreg (davinci store4 -n dictionary registration, -q lookup)
+        run: |
+          cd phone/tools
+          mkdir -p out
+          ../../work/userland/bin/ios-cc -O2 -Wall -fobjc-arc -framework Foundation -framework MobileCoreServices -o out/lsreg lsreg.m 2>&1 | tee /tmp/lsreg-build.log
+          W=$(grep -c 'warning:' /tmp/lsreg-build.log || true)
+          echo "lsreg warnings: $W"
+          codesign -f -s - --entitlements lsreg-ents.plist out/lsreg
+          codesign -d --entitlements - out/lsreg | grep -F 'com.apple.lsapplicationworkspace.rebuildappdatabases'
+          file out/lsreg
+          strings out/lsreg | grep -F 'registerApplicationDictionary:'
+          strings out/lsreg | grep -F 'register-dict %s (%s, uid %d, %lu entitlements) -> %d in %lld ms ; lookup -> %s %s (%lld ms)'
+          cd out && shasum -a 256 lsreg | tee SHA256SUMS
 
       - name: Build the demo app Bonjour.ipa
         run: |
@@ -83,3 +108,5 @@ jobs:
             phone/store/out/SHA256SUMS
             phone/store/demo/out/Bonjour.ipa
             phone/store/demo/out/SHA256SUMS
+            phone/tools/out/lsreg
+            phone/tools/out/SHA256SUMS

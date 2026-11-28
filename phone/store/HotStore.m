@@ -330,6 +330,7 @@ static NSDictionary *SSResolveWebAppSpec(NSString *bundleId, NSString *name, NSS
 @property (nonatomic, strong) NSDictionary *daemonJob;
 @property (nonatomic, assign) BOOL lanEnabled;
 @property (nonatomic, copy) NSString *lanURL;
+@property (nonatomic, copy) NSString *lanCode;	/* davinci store4: 6-digit code the PC must give (local status only) */
 @property (nonatomic, copy) NSString *wifiIP;
 @property (nonatomic, strong) NSArray<NSDictionary *> *installedApps;
 @property (nonatomic, strong) NSDictionary<NSString *, NSDictionary *> *installedByBundleId;
@@ -505,6 +506,7 @@ static NSDictionary *SSResolveWebAppSpec(NSString *bundleId, NSString *name, NSS
 		BOOL busy = [json[@"busy"] respondsToSelector:@selector(boolValue)] ? [json[@"busy"] boolValue] : NO;
 		BOOL lanOn = [json[@"lanEnabled"] respondsToSelector:@selector(boolValue)] ? [json[@"lanEnabled"] boolValue] : NO;
 		NSString *lanU = SSString(json[@"lanURL"]);
+		NSString *lanC = SSString(json[@"lanCode"]);
 		NSString *wIP = SSString(json[@"wifiIP"]);
 
 		dispatch_async(dispatch_get_main_queue(), ^{
@@ -513,6 +515,7 @@ static NSDictionary *SSResolveWebAppSpec(NSString *bundleId, NSString *name, NSS
 			self.daemonJob = job;
 			self.lanEnabled = lanOn;
 			self.lanURL = lanU;
+			self.lanCode = lanC;
 			self.wifiIP = wIP;
 			self.installedApps = inst;
 			self.installedByBundleId = byBid;
@@ -2120,11 +2123,16 @@ didFinishDownloadingToURL:(NSURL *)location
 	if (indexPath.section == 1) {
 		if (indexPath.row == 0) {
 			UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
-			c.textLabel.text = @"Wi-Fi Browser .ipa Dropzone";
-			c.textLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
+			/* davinci store4: closed by default; when open, the PC must give the 6-digit code shown here */
+			NSString *code = sc.lanCode.length == 6
+			               ? [NSString stringWithFormat:@"%@ %@", [sc.lanCode substringToIndex:3], [sc.lanCode substringFromIndex:3]] : @"";
+			c.textLabel.text = sc.lanEnabled
+			                 ? (code.length > 0 ? [NSString stringWithFormat:@"Wi-Fi Dropzone · Code %@", code] : @"Wi-Fi Dropzone (open)")
+			                 : @"Wi-Fi Dropzone (closed)";
+			c.textLabel.font = [UIFont monospacedDigitSystemFontOfSize:15.5 weight:UIFontWeightSemibold];
 			c.detailTextLabel.text = sc.lanEnabled
-			                       ? (sc.lanURL.length > 0 ? [NSString stringWithFormat:@"Open %@ on your PC/Mac", sc.lanURL] : @"Active on port 29172")
-			                       : @"Upload .ipa files from any browser over Wi-Fi";
+			                       ? (sc.lanURL.length > 0 ? [NSString stringWithFormat:@"Open %@ on your PC, type the code", sc.lanURL] : @"Active on port 29172, code required")
+			                       : @"Turn on to upload .ipa files from a PC (6-digit code)";
 			c.detailTextLabel.textColor = sc.lanEnabled ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
 			UISwitch *sw = [[UISwitch alloc] init];
 			sw.on = sc.lanEnabled;
