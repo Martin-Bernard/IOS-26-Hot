@@ -45,7 +45,8 @@ static std::atomic<uint64_t> gPasses,gDraws,gPassPixels,gDispatches,gBlits,gBigg
 // davinci perf5: the draws of each distinct render pass of >= 2 Mpx (fragment function, vertices x instances, scissor),
 // logged once to /var/local/mtl2.log as "PASS" lines while /var/local/mtl2-telemetry exists (read once per process),
 // and the most frequent of them in the telemetry ("I" rows): which draw a scrolling frame's 25 ms full-screen pass holds.
-struct InventoryEntry {uint64_t count=0;uint32_t draws=0;};
+// perf6: up to 1024 signatures logged (perf5's 64 were spent before Settings opened), and the "I" rows rank the window's count (w).
+struct InventoryEntry {uint64_t count=0,shown=0;uint32_t draws=0;};
 static std::mutex gInventoryLock;
 static std::unordered_map<uint64_t,InventoryEntry> gInventory;
 static bool inventoryOn() {
@@ -63,6 +64,53 @@ static Timed gTimeWaitScheduled,gTimeWaitCompleted;
 static Timed gTimeResourceWait;
 static std::atomic<uint64_t> gResourceChecks,gResourceSkipped;
 static Timed gTimeSurfaceFlush;
+// davinci perf6, a measuring instrument (off unless HOT_SKIP_CYCLE is in the process's environment, e.g. its /var/local/mtl2-env-<process>):
+// HOT_SKIP_CYCLE=tok1,tok2,... drops, in render passes of >= 2 Mpx, the draws whose fragment function's name holds the current slot's token;
+// slot 0 drops none, then one slot per token, HOT_SKIP_SLOT_MS (default 2000) each, round and round. At each slot's end an "S" line in
+// /var/local/mtl2.log gives its commits (frames: the GPU is the bottleneck while scrolling) and dropped draws: what each family of draws costs.
+extern "C" void sm2_logs(const char *);
+struct SkipCycle {std::vector<std::string> tokens;uint64_t slotUs=2000000;bool on=false;};
+static const SkipCycle &skipCycle() {
+ static SkipCycle c;static std::once_flag once;
+ std::call_once(once,[]{
+  const char *v=getenv("HOT_SKIP_CYCLE");if(!v || !*v)return;
+  const std::string s(v);size_t at=0;
+  while(at<s.size()){size_t e=s.find(',',at);if(e==std::string::npos)e=s.size();if(e>at && c.tokens.size()<32)c.tokens.push_back(s.substr(at,e-at));at=e+1;}
+  const char *ms=getenv("HOT_SKIP_SLOT_MS");if(ms && atoi(ms)>=200)c.slotUs=(uint64_t)atoi(ms)*1000;
+  c.on=!c.tokens.empty();
+ });
+ return c;
+}
+static std::mutex gSkipLock;
+static uint64_t gSkipEpoch,gSkipCommits,gSkipDropped,gSkipKept;
+static uint64_t skipEpochNow() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000/skipCycle().slotUs;}
+static size_t skipSlotOf(uint64_t epoch) {return (size_t)(epoch%(skipCycle().tokens.size()+1));}
+static void skipNote(bool commit,int draw) {
+ const SkipCycle &c=skipCycle();if(!c.on)return;
+ const uint64_t epoch=skipEpochNow();char line[200];line[0]=0;
+ {
+  std::lock_guard<std::mutex> lock(gSkipLock);
+  if(epoch!=gSkipEpoch) {
+   if(gSkipEpoch) {
+    const size_t slot=skipSlotOf(gSkipEpoch);
+    snprintf(line,sizeof line,"S slot%zu %s ms%llu commits%llu dropped%llu kept%llu",slot,slot?c.tokens[slot-1].c_str():"-",
+     (unsigned long long)(c.slotUs/1000),(unsigned long long)gSkipCommits,(unsigned long long)gSkipDropped,(unsigned long long)gSkipKept);
+   }
+   gSkipEpoch=epoch;gSkipCommits=gSkipDropped=gSkipKept=0;
+  }
+  if(commit)gSkipCommits++;
+  if(draw>0)gSkipDropped++;else if(draw==0)gSkipKept++;
+ }
+ if(line[0])sm2_logs(line);
+}
+// Whether a draw of a pass of >= 2 Mpx with this fragment function is dropped in the current slot.
+static bool skipDraw(NSString *fragment) {
+ const SkipCycle &c=skipCycle();if(!c.on)return false;
+ const size_t slot=skipSlotOf(skipEpochNow());
+ const bool drop=slot && fragment && strstr(fragment.UTF8String,c.tokens[slot-1].c_str());
+ skipNote(false,drop?1:0);
+ return drop;
+}
 static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates;
 struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;};
 struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
@@ -1021,6 +1069,7 @@ static void waitForResource(id resource) {
 @interface NBRenderEncoder : NBEncoder {
  @public
  bool _inventory;                  // a pass of >= 2 Mpx while the inventory is on (perf5)
+ bool _full;                       // a pass of >= 2 Mpx (perf6 skip cycle)
  uint32_t _inventoryDraws,_inventoryRun;
  uint64_t _inventoryHash;
  std::string _inventoryText,_inventoryItem;
@@ -1061,7 +1110,7 @@ static void waitForResource(id resource) {
    InventoryEntry &e=gInventory[_inventoryHash];
    first=e.count++==0;e.draws=_inventoryDraws;distinct=gInventory.size();
   }
-  if(first && distinct<=64) {
+  if(first && distinct<=1024) {
    // At most 8 lines of 480 characters a signature.
    for(size_t at=0,part=0;at<_inventoryText.size() && part<8;at+=480,part++) {
     char line[560];
@@ -1076,7 +1125,7 @@ static void waitForResource(id resource) {
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
  if(self.refused)return;
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
- if(_inventory)_inventoryFragment=[(NBRenderPipeline *)state inventoryName];
+ if(_inventory || (_full && skipCycle().on))_inventoryFragment=[(NBRenderPipeline *)state inventoryName];
  [self.commandBuffer.resourceOwners addObject:state];
  [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
 }
@@ -1185,6 +1234,7 @@ static void waitForResource(id resource) {
  if(self.refused)return;
  gDraws++;self.commandBuffer->encodedWork.draws++;
  [self inventoryDraw:n instances:i indexed:false];
+ if(_full && skipDraw(_inventoryFragment))return;
  [self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
@@ -1200,6 +1250,7 @@ static void waitForResource(id resource) {
  [self.commandBuffer.resourceOwners addObject:b];
  gDraws++;self.commandBuffer->encodedWork.draws++;
  [self inventoryDraw:n instances:i indexed:true];
+ if(_full && skipDraw(_inventoryFragment))return;
  [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
@@ -1486,6 +1537,7 @@ static void scheduled(void *context);
  }
  NBRenderEncoder *renderEncoder=[NBRenderEncoder new];
  if(passPixels>=2000000 && inventoryOn())renderEncoder->_inventory=true;
+ if(passPixels>=2000000)renderEncoder->_full=true;
  return [self encoder:renderEncoder handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
@@ -1548,6 +1600,7 @@ static void scheduled(void *context);
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
  self.committed=YES;
  self.committedUs=nowUs();
+ skipNote(true,-1);
  {
   std::lock_guard<std::mutex> lock(gCommitLock);
   // Assign once under the same lock as publication. A concurrent commit cannot reuse this index.
@@ -2795,10 +2848,18 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   uint64_t area[5]={};
   if(nmb_render_area_stats(area))row("A area on%llu n%llu narrowed%llu wholekpx%llu keptkpx%llu",(unsigned long long)area[4],
    (unsigned long long)area[0],(unsigned long long)area[1],(unsigned long long)(area[2]>>10),(unsigned long long)(area[3]>>10));
+  uint64_t order[3]={};
+  if(nmb_raster_order_stats(order))row("O order fetchonly%llu ordered%llu plain%llu",(unsigned long long)order[2],(unsigned long long)order[0],
+   (unsigned long long)order[1]);
   std::vector<std::pair<uint64_t,InventoryEntry>> top;
-  {std::lock_guard<std::mutex> lock(gInventoryLock);top.assign(gInventory.begin(),gInventory.end());}
-  std::sort(top.begin(),top.end(),[](const auto &a,const auto &b){return a.second.count>b.second.count;});
-  for(size_t k=0;k<top.size() && k<8;k++)row("I%016llx n%llu d%u",(unsigned long long)top[k].first,(unsigned long long)top[k].second.count,top[k].second.draws);
+  {
+   std::lock_guard<std::mutex> lock(gInventoryLock);top.assign(gInventory.begin(),gInventory.end());
+   for(auto &e:gInventory)e.second.shown=e.second.count;
+  }
+  std::sort(top.begin(),top.end(),[](const auto &a,const auto &b){return a.second.count-a.second.shown>b.second.count-b.second.shown;});
+  for(size_t k=0;k<top.size() && k<8 && top[k].second.count>top[k].second.shown;k++)
+   row("I%016llx n%llu d%u w%llu",(unsigned long long)top[k].first,(unsigned long long)top[k].second.count,top[k].second.draws,
+    (unsigned long long)(top[k].second.count-top[k].second.shown));
  }
  {
   std::lock_guard<std::mutex> lock(gProblemLock);

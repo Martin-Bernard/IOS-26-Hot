@@ -1,0 +1,122 @@
+diff --git a/crates/metal2vulkan-runtime/src/framebuffer_fetch.rs b/crates/metal2vulkan-runtime/src/framebuffer_fetch.rs
+index 17b87a8..27b9f61 100644
+--- a/crates/metal2vulkan-runtime/src/framebuffer_fetch.rs
++++ b/crates/metal2vulkan-runtime/src/framebuffer_fetch.rs
+@@ -343,6 +343,58 @@ impl Device {
+     }
+ }
+ 
++/// davinci 0104: which pipelines of a pass whose draws read the color attachments as input
++/// attachments (`PassLayout::fetch_inputs`) order their color attachment accesses by rasterization
++/// (`RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT` in the color blend state).
++///
++/// By default every such pipeline does, as above: a fetch reads what each earlier fragment of the
++/// pixel wrote, whichever pipeline drew it. Under `M2V_RASTER_ORDER=fetch` in the process's
++/// environment (read once) only the pipelines whose fragment function reads an input attachment
++/// do. The order Vulkan promises there is the reading draw's: its fragments read after the color
++/// writes of the earlier primitives of the subpass, whichever pipeline drew those, and a later
++/// draw's writes land after its reads in primitive order anyway. On Turnip (Adreno 6xx) the flag
++/// is per pipeline: `GRAS_SC_CNTL.SINGLE_PRIM_MODE = FLUSH_PER_OVERLAP` in GMEM,
++/// `FLUSH_PER_OVERLAP_AND_OVERWRITE` in sysmem (`tu_pipeline.cc`), which makes each primitive
++/// overlapping an earlier one wait for it to finish; given to every pipeline it serialized every
++/// draw of Core Animation's full-screen passes, in each of their 66 bins, though few of their
++/// draws read the destination. The vendor's own driver sets that mode on its advanced-blend draws
++/// only, which read the destination too.
++pub(crate) fn orders_fetching_only() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("M2V_RASTER_ORDER").is_ok_and(|v| v.trim() == "fetch"))
++}
++
++static ORDERED_PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static UNORDERED_PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// davinci 0104: whether a pipeline of `graphics` made for a pass of `fetch_inputs` orders its
++/// color attachment accesses by rasterization ([`orders_fetching_only`]).
++pub(crate) fn pipeline_orders(fetch_inputs: bool, graphics: &GraphicsState) -> bool {
++    fetch_inputs
++        && (!orders_fetching_only()
++            || graphics.rasterization_order_attachment_access
++            || !graphics.input_attachments.is_empty())
++}
++
++/// davinci 0104: count a pipeline made for a pass that fetches through input attachments.
++pub(crate) fn count_pipeline(ordered: bool) {
++    let counter = match ordered {
++        true => &ORDERED_PIPELINES,
++        false => &UNORDERED_PIPELINES,
++    };
++    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// davinci 0104: pipelines made for passes that fetch through input attachments, ordered by
++/// rasterization and not, and 1 where only the fetching ones are (`M2V_RASTER_ORDER=fetch`).
++pub fn raster_order_stats() -> [u64; 3] {
++    [
++        ORDERED_PIPELINES.load(std::sync::atomic::Ordering::Relaxed),
++        UNORDERED_PIPELINES.load(std::sync::atomic::Ordering::Relaxed),
++        orders_fetching_only() as u64,
++    ]
++}
++
+ /// Refuse a pipeline of `graphics` whose framebuffer fetch the compile layer left unordered:
+ /// input attachments without rasterization-order attachment access. The refusal names that
+ /// access, with which the compile layer orders every fetch; compiling under `RequireOrdered`
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 1aef6b0..abe17da 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -315,4 +315,5 @@ pub use visibility::{VisibilityProblem, VisibilityResultMode};
+ pub use work_counts::WorkCounts;
+ pub use wrapped_buffer::{VkBufferMemory, WrappedBufferProblem};
+ pub use written_area::render_area_stats;
++pub use framebuffer_fetch::raster_order_stats;
+ pub use ycbcr::{IoSurfaceYCbCr, SurfaceYCbCrMatrix};
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/graphics.rs b/crates/metal2vulkan-runtime/src/pipeline/graphics.rs
+index c5e5f46..986ca86 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/graphics.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/graphics.rs
+@@ -500,14 +500,21 @@ impl GraphicsContent {
+                 .text(&key.fixed.depth_stencil)
+                 .text(&multisample)
+                 .finish(),
+-            passed(Part::FragmentOutput)
+-                .text(&(
+-                    &graphics.color_attachments,
+-                    key.fixed.masks_color,
+-                    key.pass.fetch_inputs,
+-                ))
+-                .text(&multisample)
+-                .finish(),
++            {
++                let part = passed(Part::FragmentOutput)
++                    .text(&(
++                        &graphics.color_attachments,
++                        key.fixed.masks_color,
++                        key.pass.fetch_inputs,
++                    ))
++                    .text(&multisample);
++                // davinci 0104: a fetching pass's pipeline left unordered is another library.
++                match key.pass.fetch_inputs && self.blend_flags.is_empty() {
++                    true => part.text(&"davinci-0104 unordered"),
++                    false => part,
++                }
++                .finish()
++            },
+         ]
+     }
+ 
+@@ -816,7 +823,13 @@ impl VariantObjects {
+                 "a pipeline fetching in rasterization order outside a pass that does",
+             ));
+         }
+-        let blend_flags = match key.pass.fetch_inputs {
++        // davinci 0104: under `M2V_RASTER_ORDER=fetch` only the pipelines that read an input
++        // attachment (`crate::framebuffer_fetch::pipeline_orders`).
++        let ordered = crate::framebuffer_fetch::pipeline_orders(key.pass.fetch_inputs, graphics);
++        if key.pass.fetch_inputs {
++            crate::framebuffer_fetch::count_pipeline(ordered);
++        }
++        let blend_flags = match ordered {
+             true => {
+                 vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT
+             }

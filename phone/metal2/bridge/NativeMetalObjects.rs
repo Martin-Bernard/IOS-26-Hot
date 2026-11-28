@@ -273,6 +273,20 @@ pub extern "C" fn nmb_render_area_stats(out: *mut u64) -> bool {
     true
 }
 
+/// The runtime's rasterization order (davinci 0104, `framebuffer_fetch.rs`) into the caller's three
+/// words: pipelines made for passes that fetch through input attachments with the order, without
+/// it, and 1 where only the pipelines that read an input attachment take it (`M2V_RASTER_ORDER=fetch`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_raster_order_stats(out: *mut u64) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    // SAFETY: the header's three words.
+    let out = unsafe { std::slice::from_raw_parts_mut(out, 3) };
+    out.copy_from_slice(&metal2vulkan_runtime::raster_order_stats());
+    true
+}
+
 /// Separate artifact and driver-record counters, mirroring the C ABI.
 #[repr(C)]
 pub struct NmbShaderCacheStats {
