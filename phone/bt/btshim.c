@@ -1210,7 +1210,7 @@ static void sb_init(void)
 		fresh = 1;
 	g_logfd = open(lp, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | (fresh ? O_TRUNC : 0), 0666);
 	if (g_logfd < 0)
-		g_logfd = open("/private/var/mobile/Library/Logs/btshim-SpringBoard.log",
+		g_logfd = open("/private/var/mobile/Library/Logs/btshim-SpringBoard-mobile.log",
 			       O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | (fresh ? O_TRUNC : 0), 0666);
 	void *hb = dlopen("/System/Library/PrivateFrameworks/BluetoothManager.framework/BluetoothManager",
 			  RTLD_NOW | RTLD_GLOBAL);

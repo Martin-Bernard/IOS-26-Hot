@@ -74,6 +74,7 @@ jobs:
           strings $L | grep -F 'btshim 12 loaded in Settings'
           strings $L | grep -F 'btshim 12 loaded in SpringBoard (Control Center button)'
           strings $L | grep -xF '/private/var/local/btshim-SpringBoard.log'
+          strings $L | grep -xF '/private/var/mobile/Library/Logs/btshim-SpringBoard-mobile.log'
           strings $L | grep -xF '/private/var/local/btshim-nosb'
           strings $L | grep -xF '_postNotification:'
           strings $L | grep -xF 'acceptSSP:forDevice:'
