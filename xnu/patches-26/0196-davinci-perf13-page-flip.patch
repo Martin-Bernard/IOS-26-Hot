@@ -22,7 +22,7 @@ index 44d0e48..83be79a 100644
  #define A6_CP_INDIRECT_BUFFER	0x3f
  #define A6_CP_EVENT_WRITE	0x46
 diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
-index 087d387..e7317a9 100644
+index 087d387..38b2c4c 100644
 --- a/bsd/dev/sweet_gpu.c
 +++ b/bsd/dev/sweet_gpu.c
 @@ -43,6 +43,7 @@ extern void thread_deallocate(thread_t);
@@ -37,7 +37,7 @@ index 087d387..e7317a9 100644
  uint32_t sweet_gpu_panel_band(void);
  void sweet_accel_a618_done(int ok);	/* SweetAccelerator.cpp (0159): publishes IOAcceleratorES with davincimtl=1 */
  static bool gpu_present_sync = true;	/* davinci: SwapEnd waits for its blit (davincipresentsync=0: async) (0158) */
-+static uint32_t flip_arg = 1;		/* davinciflip (0196): 0 panel copy as before, 1 page flip, 2 flip/copy A/B every 2 s */
++static uint32_t flip_arg = 1;		/* davinciflip (0196): 0 panel copy as before, 1 page flip, 2 flip/copy A/B every 1 s */
 +uintptr_t sweet_gpu_flip_prepare(void);
 +uintptr_t sweet_gpu_flip_front_kva(void);
 +void sweet_gpu_flip_to_panel0(void);
@@ -117,7 +117,7 @@ index 087d387..e7317a9 100644
 + * taken within 50 ms counts as taken (flip_latched always moves on: no GPU wait is left hanging); after 3 of them the
 + * flip turns itself off and the panel memory is shown again. A self-test of the wait packet runs first (flip off if it
 + * fails). The CPU copy (fallback) puts the panel memory back on screen first. davinciflip=0: the copy as before (no
-+ * wait packet); 1 (default): flip; 2: A/B in the same boot, flip then copy in each 4 s window (2 s each; the copy
++ * wait packet); 1 (default): flip; 2: A/B in the same boot, flip then copy in each 2 s window (1 s each; the copy
 + * writes the buffer on screen after the same wait), and a "SWEET FLIP:" line per window with both modes.
 + */
 +#define FLIP_BUF_OFF	0xa00000ULL			/* buffer 1 = panel memory + 10 MB (A6_FB_SIZE maps both) */
@@ -145,7 +145,7 @@ index 087d387..e7317a9 100644
 +static LCK_MTX_DECLARE(flip_qlock, &sweet_gpu_grp);
 +static uint32_t flip_timeouts;
 +static bool flip_fc;			/* INTF_1 frame counter counts: a flip is taken once it moved after the flush too */
-+static uint64_t flip_slot_abs, flip_5s_abs;
++static uint64_t flip_slot_abs, flip_5s_abs;	/* A/B slot (1 s), window without A/B */
 +static uint64_t fst_win = ~0ULL, fst_n[2], fst_gpu[2], fst_wait[2], fst_taken, fst_taken_us, fst_late;
 +
 +static bool
@@ -220,13 +220,13 @@ index 087d387..e7317a9 100644
 +		us[m] = fst_n[m] ? fst_gpu[m] * 10 / 192 / fst_n[m] : 0;	/* CP_ALWAYS_ON: 19.2 MHz */
 +		wt[m] = fst_n[m] ? fst_wait[m] * 10 / 192 / fst_n[m] : 0;
 +	}
-+	/* A/B: 2 s of each mode per 4 s window ; otherwise 5 s of flip */
-+	uint64_t secs_x10 = flip_arg == 2 ? 20 : 50;
++	/* A/B: 1 s of each mode per 2 s window ; otherwise 5 s of flip */
++	uint64_t secs_x10 = flip_arg == 2 ? 10 : 50;
 +	printf("SWEET FLIP: %us: davinciflip=%u, flip %llu img (%llu.%llu/s) GPU %llu us/img (wait %llu) | copy %llu img "
 +	    "(%llu.%llu/s) GPU %llu us/img (wait %llu) | %llu flips taken %llu us after programming, %llu late, front %u%s\n",
-+	    flip_arg == 2 ? 4u : 5u, flip_arg,
++	    flip_arg == 2 ? 2u : 5u, flip_arg,
 +	    fst_n[1], fst_n[1] * 10 / secs_x10, (fst_n[1] * 100 / secs_x10) % 10, us[1], wt[1],
-+	    fst_n[0], fst_n[0] * 10 / 20, (fst_n[0] * 100 / 20) % 10, us[0], wt[0],
++	    fst_n[0], fst_n[0] * 10 / 10, (fst_n[0] * 100 / 10) % 10, us[0], wt[0],
 +	    fst_taken, fst_taken ? fst_taken_us / fst_taken : 0, fst_late, flip_front, flip_on ? "" : " (flip OFF)");
 +	fst_n[0] = fst_n[1] = fst_gpu[0] = fst_gpu[1] = fst_wait[0] = fst_wait[1] = 0;
 +	fst_taken = fst_taken_us = fst_late = 0;
@@ -392,7 +392,7 @@ index 087d387..e7317a9 100644
 +		delay(50000);			/* 3 frames at 60 Hz */
 +		fcb = a6_rd(INTF1_FRAME_COUNT);
 +		flip_fc = fcb - fca >= 2 && fcb - fca <= 5;
-+		nanoseconds_to_absolutetime(2000000000ULL, &flip_slot_abs);
++		nanoseconds_to_absolutetime(1000000000ULL, &flip_slot_abs);
 +		nanoseconds_to_absolutetime(5000000000ULL, &flip_5s_abs);
 +		lck_mtx_lock(&sweet_gpu_lock);
 +		bool ok = flip_selftest_locked(&why);
@@ -412,7 +412,7 @@ index 087d387..e7317a9 100644
 +	}
 +	printf("SWEET FLIP: on (davinciflip=%u%s): twin at 0x%llx, %u pipe(s), pipe %x SRC0_ADDR %x, ctl0 flush %x, "
 +	    "wait self-test OK, intf1 frames %u -> %u in 50 ms (%s)\n", flip_arg,
-+	    flip_arg == 2 ? ": A/B, flip then copy every 2 s" : "", (unsigned long long)(A6_FB_PA + FLIP_BUF_OFF), flip_npipes,
++	    flip_arg == 2 ? ": A/B, flip then copy every 1 s" : "", (unsigned long long)(A6_FB_PA + FLIP_BUF_OFF), flip_npipes,
 +	    flip_pipe_off[0], flip_pipe_addr[0], flip_flush, fca, fcb,
 +	    flip_fc ? "used: taken = flush done + a new frame" : "not counting: taken = flush done");
 +	return flip_kva1;
