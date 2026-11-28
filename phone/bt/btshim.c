@@ -49,6 +49,8 @@
  *     Supported_Commands bit) is fixed in btd 6.
  *   - btshim 8: the launch counter is only READ (btd 8 writes it: bluetoothd's sandbox cannot), so the first
  *     bluetoothd on the relay gets its 400 os_log lines again (bt7 read "launch 99").
+ *   - btshim 9: os_log budget per format string (6 lines, 300 for states / power / stack / XPC / TCC / sessions /
+ *     scanning) under 4000 information lines: bt8's 400 lines ran out before bluetoothd's stack started.
  * Every step is one "BT: shim[pid name]: ..." line on stderr; launchd points it at /dev/null, which kernel 0048 copies
  * to the console as "|bluetoothd| BT: shim..." / "|BlueTool| BT: shim..." when both names are in boot-arg sweetnull.
  */
@@ -502,16 +504,46 @@ static void frames(char *o, size_t ol, const void *fp0)
 }
 
 static volatile int g_n_oslog_err;
+/* btshim 9: bt8's bluetoothd stayed alive but its 400 information lines ran out 0.5 s after launch (50.865 s), before
+ * the stack started: why it stayed in state "Unknown" for its XPC clients could not be read. Now each format string
+ * has its own budget (6 lines; 300 for those about states, power, the stack, XPC, TCC, sessions, scanning), under a
+ * total of 4000 information / 600 error lines for the first 3 launches (40 / 30 after), ~1 MB in the 4 MiB log ring. */
+#define FMTN 2048
+static const char *volatile g_fmt_p[FMTN];
+static volatile unsigned short g_fmt_n[FMTN];
+static int fmt_budget(const char *fmt)
+{
+	if (!fmt)
+		return 1;
+	static const char *const keys[] = { "tate", "ower", "tack", "XPC", "TCC", "ession", "can", "iscover", "Ignor",
+					    "ttach", "nquiry", "ontroller", "ailed" };
+	int imp = 0;
+	for (unsigned k = 0; k < sizeof(keys) / sizeof(keys[0]) && !imp; k++)
+		imp = strstr(fmt, keys[k]) != NULL;
+	uintptr_t h = ((uintptr_t)fmt >> 1) * 2654435761u;
+	for (unsigned k = 0; k < 32; k++) {
+		unsigned i = (unsigned)((h + k) & (FMTN - 1));
+		const char *cur = g_fmt_p[i];
+		if (!cur && __sync_bool_compare_and_swap((const char **)&g_fmt_p[i], (const char *)0, fmt))
+			cur = fmt;
+		else
+			cur = g_fmt_p[i];
+		if (cur == fmt)
+			return __sync_add_and_fetch(&g_fmt_n[i], 1) <= (imp ? 300 : 6);
+	}
+	return 0;
+}
+
 static void oslog_line(const char *lvl, const char *fmt, const uint8_t *buf, uint32_t size, const void *ra)
 {
-	/* btshim 7: errors and faults have their own budget (150, 30 after the 3rd launch), the rest 400 / 40 */
+	/* btshim 7: errors and faults have their own budget; btshim 9: and every format string its own (fmt_budget) */
+	if (!fmt_budget(fmt))
+		return;
 	if (lvl[0] == 'E' || lvl[0] == 'F') {
-		int n = __sync_add_and_fetch(&g_n_oslog_err, 1);
-		if (n > (g_runs <= 3 ? 150 : 30))
+		if (__sync_add_and_fetch(&g_n_oslog_err, 1) > (g_runs <= 3 ? 600 : 30))
 			return;
 	} else {
-		int n = __sync_add_and_fetch(&g_n_oslog, 1);
-		if (n > (g_runs <= 3 ? 400 : 40))
+		if (__sync_add_and_fetch(&g_n_oslog, 1) > (g_runs <= 3 ? 4000 : 40))
 			return;
 	}
 	char a[160];
@@ -670,6 +702,7 @@ __attribute__((constructor)) static void btshim_init(void)
 		setenv("BT_HCI_TRANSPORT", BTSHIM_TRANSPORT, 1);
 	if (strcmp(getprogname(), "bluetoothd") == 0)
 		count_runs();
-	say("btshim 8 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit + abort traced",
+	say("btshim 9 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit + abort traced, "
+	    "os_log budget per format (6 / 300 lines, 4000 in all)",
 	    addr, from, envw, getenv("BT_HCI_TRANSPORT"), g_runs);
 }

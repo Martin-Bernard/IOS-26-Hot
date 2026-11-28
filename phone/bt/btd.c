@@ -1,5 +1,5 @@
 /*
- * btd — Bluetooth on the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990), userland, like wland. Version 3.
+ * btd — Bluetooth on the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990), userland, like wland. Version 9.
  *
  * What it does, once per boot (launchd job org.iosonpixel.btd, KeepAlive false), every step logged as a
  * "BT: ..." line on /dev/console (kernel journal, disk journal, netlog) and on stdout (/var/local/btd.log):
@@ -33,6 +33,12 @@
  *   9. (version 8) echoes the sub-opcode first in the answers to LE Meta 0xFCE9 / LE Meta 2 0xFD23 (bluetoothd's
  *      _BCM_SubOpcodeChecker drops the answer otherwise: BD_VSC_LE_META_ENA_FEATURES timed out, _exit(1), bt7), and
  *      keeps libbtshim's launch counter itself (number of relay clients), bluetoothd's sandbox cannot write it.
+ *  10. (version 9) echoes the sub-opcode of 0xFE2C (match tables / adv buffers) and 0xFE6E (SCO buffer size) too, whose
+ *      parsers read it first and want their own one back (bt8: "SubOpcode Incorrect 00000000!", status 0x65, "Failed
+ *      to create Proximity Pairing Match Table"); and TRANSLATES bluetoothd's Broadcom LE scan (0xFE37 scan parameters
+ *      multi-core, 0xFE29 scan enable, still answered here) into the standard LE_Set_Ext_Scan_Parameters /
+ *      LE_Set_Ext_Scan_Enable sent to the chip by btd itself: bluetoothd never sends the standard ones on a "mura"
+ *      chip ("Scan With New Vsc : enabled"), so the WCN3990 never scanned (bt8: 0 LE advertising reports).
  * Boot-args: davincibt=0 (do nothing), davincibtdelay=N (seconds before starting, default 30),
  * davincibtrelay=0 (stop after stage 1, as btd 2), davincibtaddr=aa:bb:cc:dd:ee:ff (BD_ADDR to set),
  * davincibtfw=0 (never download the firmware), davincibtflow=0 (CTS ignored, stays at 115200),
@@ -1575,11 +1581,186 @@ static unsigned vsc_retlen(u16 op, const u8 *par, unsigned plen, u8 *ret)
 	 * and waitForVSC (0x100021a60, 15 s) logged "BD_VSC_LE_META_ENA_FEATURES timedout waiting for controller" then
 	 * "VSC stall detected" -> _exit(1), relaunched every ~17 s. So: sub-opcode echoed, then 16 zero bytes for the
 	 * sub-command's own parser (the checker consumes the echo). */
-	if (op == 0xfce9 || op == 0xfd23) {
+	/* btd 9: 0xFE2C and 0xFE6E have no generic checker, but each of their parsers reads the sub-opcode first and wants
+	 * its own one back, else status 0x65 (bluetoothd 26.5.2, string "SubOpcode Incorrect %!" / "%x!"): 0xFE2C
+	 * AdvBufConfig 01 (0x10025d9b8), AdvBufReadCommand 02 (0x10025dd24), MatchTableConfig 03 (0x1000ca764),
+	 * MatchTableParams 04 (0x1000ca4f0), MatchBufferConfig 05 (0x10025e0d8), MatchBufferRead 06 (0x10025e238),
+	 * AdvBufMatchControl 07 (0x1000cb544), MatchTableExtFilterConfig(V2) 0c (0x1000d3bd8), AdvBufExtFilterConfig 0d
+	 * (0x10025db18); 0xFE6E SCOBufferSizeControl (0x10025e4e8). The command's 1st parameter byte is that sub-opcode
+	 * (bt8: "0c 00 01 01 bf ..." -> 0x65 with 16 zero bytes). */
+	if (op == 0xfce9 || op == 0xfd23 || op == 0xfe2c || op == 0xfe6e) {
 		ret[0] = plen ? par[0] : 0;
 		return 17;
 	}
 	return 16;
+}
+
+/* btd 9: LE scanning. bluetoothd 26.5.2 believes it drives a Broadcom "mura" chip ("BT chip support for Scan With New
+ * Vsc : enabled", "LowPowerCore Scan : enabled") and scans ONLY with Broadcom's Olympic vendor commands, simulated here
+ * since btd 7: the WCN3990 never scanned (bt8: "LE scan arrete, 0 annonces LE" while bluetoothd scanned in 5 s cycles).
+ *   0xFE37 _BCM_OlympicLESetScanParametersMultiCore (builder 0x10008ccac, table slot 0x110): own address type, filter
+ *          policy, PHYs, (a6 | a9 << 2), core mask (1, 2, 4 or 8), then for each PHY bit of (PHYs & 7): scan type,
+ *          interval u16, window u16, u16 (bt8: "01 00 01 02 01 | 00 e0 01 30 00 1e 00" = core 1, passive, 300 ms,
+ *          30 ms; then the same for core 2 with a 27 ms window);
+ *   0xFE29 _BCM_OlympicLESetScanEnable (builder 0x10008c644, slot 0x108, wrapper 0x100083c88 checks a1 <= 2, a4 <= 15):
+ *          enable, filter duplicates (0..2), u8, u8, core mask, duration u16, period u16 (bt8: "01 02 01 02 03 ..." on,
+ *          "00 02 01 02 03 ..." off, "01 02 01 02 01 ..." core 1 only).
+ * Both stay answered here (status 0 + 16 bytes) and are ALSO translated for the chip: the chip scans while bluetoothd
+ * keeps any core enabled, with the parameters of core 1 (else the last ones), through LE_Set_Ext_Scan_Parameters
+ * (0x2041) then LE_Set_Ext_Scan_Enable (0x2042): extended commands, as bluetoothd already uses extended advertising
+ * (0x2035) and a controller refuses legacy and extended mixed. btd sends them ONE AT A TIME and keeps their Command
+ * Complete (g_pcli = ICLI): bluetoothd never sees them. The chip's LE (extended) advertising reports reach bluetoothd
+ * as every other event. Filter duplicates 2 ("reset each period") becomes 1: period 0 would make 2 invalid. */
+#define ICLI 0xff
+static u8 g_sp[3 + 2 * 5];         /* LE_Set_Ext_Scan_Parameters parameters (own, filter, PHYs, per PHY type/int/win) */
+static u8 g_spn, g_spcore;         /* their length (0 = none yet), the core mask they came from */
+static u8 g_cores, g_chipscan, g_fdup; /* cores enabled by bluetoothd, chip scanning, filter duplicates */
+static u8 g_iq[4][4 + 16];         /* ring of internal commands waiting (H4), sent one at a time */
+static u8 g_iql[4];
+static unsigned g_iqh, g_iqn;      /* ring head, count (no shifting: btd links no memmove) */
+static u8 g_ibusy;
+static u64 g_isent;
+static u32 g_n_iscan, g_n_ifail;
+
+static void iq_kick(void)
+{
+	if (g_ibusy && now_us() - g_isent > 2000000) { /* no answer in 2 s: give the command up */
+		g_ibusy = 0;
+		g_n_ifail++;
+		for (unsigned k = 0; k < g_pn; k++)
+			if (g_pcli[k] == ICLI) {
+				for (unsigned j = k + 1; j < g_pn; j++)
+					g_pop[j - 1] = g_pop[j], g_pcli[j - 1] = g_pcli[j];
+				g_pn--;
+				break;
+			}
+		if (g_iqn)
+			g_iqh = (g_iqh + 1) & 3, g_iqn--;
+		say("SCAN : commande interne sans reponse de la puce en 2 s, abandonnee");
+	}
+	if (g_ibusy || !g_iqn)
+		return;
+	if (g_pn == 16) {
+		for (unsigned j = 1; j < 16; j++)
+			g_pop[j - 1] = g_pop[j], g_pcli[j - 1] = g_pcli[j];
+		g_pn--;
+	}
+	const u8 *c = g_iq[g_iqh];
+	g_pop[g_pn] = (u16)(c[1] | (u16)c[2] << 8), g_pcli[g_pn] = ICLI, g_pn++;
+	g_ibusy = 1;
+	g_isent = now_us();
+	if (tx(c, g_iql[g_iqh], 500))
+		say("SCAN : commande interne non envoyee a la puce");
+}
+
+static void iq_push(u16 op, const u8 *par, unsigned plen)
+{
+	if (g_iqn == 4 || plen > 16)
+		return;
+	unsigned t = (g_iqh + g_iqn) & 3;
+	u8 *c = g_iq[t];
+	c[0] = 0x01, c[1] = (u8)op, c[2] = (u8)(op >> 8), c[3] = (u8)plen;
+	for (unsigned k = 0; k < plen; k++)
+		c[4 + k] = par[k];
+	g_iql[t] = (u8)(4 + plen);
+	g_iqn++;
+	iq_kick();
+}
+
+/* the Command Complete of the internal command in flight: logged (first ones and failures), next one sent */
+static void iq_done(u16 op, u8 st)
+{
+	g_ibusy = 0;
+	if (g_iqn)
+		g_iqh = (g_iqh + 1) & 3, g_iqn--;
+	if (st)
+		g_n_ifail++;
+	if (st || g_n_iscan++ < 12) {
+		lbegin();
+		ls("SCAN : ");
+		lop(op);
+		ls(" envoyee par btd (traduction du scan Broadcom de bluetoothd) -> statut puce ");
+		lx(st, 2);
+		ls(st ? " (REFUS)" : " (ok)");
+		lend();
+	}
+	iq_kick();
+}
+
+static void scan_params_send(void)
+{
+	if (!g_spn) { /* no 0xFE37 seen: public address, accept all, 1M, passive, 60 ms / 30 ms */
+		g_sp[0] = 0x00, g_sp[1] = 0x00, g_sp[2] = 0x01;
+		g_sp[3] = 0x00, g_sp[4] = 0x60, g_sp[5] = 0x00, g_sp[6] = 0x30, g_sp[7] = 0x00;
+		g_spn = 8;
+	}
+	iq_push(0x2041, g_sp, g_spn);
+}
+
+static void scan_enable_send(u8 on)
+{
+	u8 p[6] = { 0 };
+	p[0] = on;
+	p[1] = on ? g_fdup : 0;
+	iq_push(0x2042, p, 6);
+}
+
+static void scan_vsc(u16 op, const u8 *par, unsigned plen)
+{
+	if (op == 0xfe37 && plen >= 5) {
+		u8 phys = par[2] & 7, cores = par[4];
+		unsigned cnt = (phys & 1u) + (phys >> 1 & 1u) + (phys >> 2 & 1u);
+		if (!cnt || plen < 5 + 7 * cnt || !(phys & 5))
+			return;
+		if (g_spn && (g_spcore & 1) && !(cores & 1)) /* core 1 parameters win */
+			return;
+		unsigned k = 3, e = 5;
+		g_sp[0] = par[0], g_sp[1] = par[1], g_sp[2] = phys & 5; /* the 2M PHY cannot scan */
+		for (unsigned b = 0; b < 3; b++) {
+			if (!(phys >> b & 1u))
+				continue;
+			if (b != 1)
+				for (unsigned j = 0; j < 5; j++)
+					g_sp[k++] = par[e + j];
+			e += 7;
+		}
+		g_spn = (u8)k, g_spcore = cores;
+		if (g_n_iscan < 12) {
+			lbegin();
+			ls("SCAN : 0xFE37 (parametres de scan Broadcom, coeurs ");
+			lx(cores, 2);
+			ls(") -> LE_Set_Ext_Scan_Parameters :");
+			lbytes(g_sp, g_spn);
+			lend();
+		}
+		if (g_chipscan) { /* parameters cannot change while scanning */
+			scan_enable_send(0);
+			scan_params_send();
+			scan_enable_send(1);
+		}
+		return;
+	}
+	if (op == 0xfe29 && plen >= 5) {
+		u8 on = par[0] ? 1 : 0, cores = par[4] & 15;
+		g_fdup = par[1] > 1 ? 1 : par[1];
+		g_cores = on ? (u8)(g_cores | cores) : (u8)(g_cores & ~cores);
+		if (g_cores && !g_chipscan) {
+			g_chipscan = 1;
+			scan_params_send();
+			scan_enable_send(1);
+		} else if (!g_cores && g_chipscan) {
+			g_chipscan = 0;
+			scan_enable_send(0);
+		} else {
+			return;
+		}
+		if (g_chipscan != g_scan_on) {
+			g_scan_on = g_chipscan;
+			g_n_lescan += g_chipscan;
+			say(g_chipscan ? "SCAN : scan LE ACTIVE sur la puce (0xFE29 de bluetoothd traduit par btd)"
+				       : "SCAN : scan LE arrete sur la puce (0xFE29 de bluetoothd traduit par btd)");
+		}
+	}
 }
 
 /* per (opcode, first parameter byte) log budget for simulated VSCs: 0xFCE2/0xFCE9/0xFD23/0xFE2C/0xFFF2 multiplex
@@ -1728,11 +1909,16 @@ static void chip_packet(u8 *p, unsigned n)
 		if (is_ans && op) {
 			for (unsigned k = 0; k < g_pn; k++)
 				if (g_pop[k] == op) {
-					if (g_cfd[g_pcli[k]])
-						to = g_pcli[k];
+					u8 c = g_pcli[k];
 					for (unsigned j = k + 1; j < g_pn; j++)
 						g_pop[j - 1] = g_pop[j], g_pcli[j - 1] = g_pcli[j];
 					g_pn--;
+					if (c == ICLI) { /* btd 9: answer to btd's own command (scan translation): kept here */
+						iq_done(op, code == 0x0e ? (n >= 7 ? p[6] : 0) : p[3]);
+						return;
+					}
+					if (g_cfd[c])
+						to = c;
 					break;
 				}
 			u8 *st = code == 0x0e ? (n >= 7 ? &p[6] : 0) : &p[3];
@@ -1858,6 +2044,7 @@ static void host_packet(int i, u8 *p, unsigned n)
 		for (unsigned k = 0; k < sizeof(cc); k++)
 			cc[k] = 0;
 		unsigned rl = vsc_retlen(op, p + 4, plen, cc + 7);
+		scan_vsc(op, p + 4, plen); /* btd 9: Broadcom LE scan -> standard LE scan on the chip */
 		cc[0] = 0x04, cc[1] = 0x0e, cc[2] = (u8)(4 + rl), cc[3] = 0x01, cc[4] = (u8)op, cc[5] = (u8)(op >> 8), cc[6] = 0x00;
 		g_n_fake++;
 		if (vsc_log_budget(op, plen ? p[4] : 0)) {
@@ -2151,7 +2338,7 @@ static int relay(void)
 	ls(path);
 	ls(" (0666) @");
 	ld(g_baud);
-	ls(" ; commandes fabricant simulees AVEC parametres de retour, sous-opcode 0xFCE9/0xFD23 renvoye (btd 8), le reste vers la puce");
+	ls(" ; commandes fabricant simulees AVEC parametres de retour, sous-opcode 0xFCE9/0xFD23/0xFE2C/0xFE6E renvoye, scan Broadcom 0xFE37/0xFE29 traduit en scan LE standard pour la puce (btd 9), le reste vers la puce");
 	lend();
 	/* btd 8: the libbtshim launch counter. bt7 unlinked it here, but bluetoothd's sandbox cannot create or write
 	 * /private/var/run/btshim-runs (bt7 read "launch 99" = open failed: 40 os_log lines, the info lines after
@@ -2272,10 +2459,15 @@ static int relay(void)
 				ld(g_n_leadv);
 				ls(" annonces LE, ");
 				ld(g_n_conn);
-				ls(" connexions ; journal puce ");
+				ls(" connexions ; scan traduit : ");
+				ld(g_n_iscan);
+				ls(" commandes internes, ");
+				ld(g_n_ifail);
+				ls(" refus/sans reponse ; journal puce ");
 				ld(g_dbg);
 				lend();
 			}
+			iq_kick(); /* btd 9: an internal command left without answer is given up after 2 s */
 		}
 		/* btd 4: say it when no client came (bluetoothd stopped before its transport: see |bluetoothd| lines) */
 		if (t > t_wait && n_wait < 8) {
@@ -2310,7 +2502,7 @@ int main(int argc, char **argv)
 	if (baud_code((u32)obaud) < 0 || !hciflow)
 		obaud = 115200;
 	lbegin();
-	ls("btd davinci 8 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 8 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcode LE Meta renvoye) : davincibt=");
+	ls("btd davinci 9 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 9 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcodes renvoyes, scan LE Broadcom traduit) : davincibt=");
 	ld(en);
 	ls(", debit de travail ");
 	ld(obaud);

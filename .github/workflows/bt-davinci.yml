@@ -1,6 +1,6 @@
 name: bt-davinci
 
-# btd 8 for the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990) + libbtshim.dylib: phone/bt/build-davinci.sh -> phone/bt/out/.
+# btd 9 for the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990) + libbtshim.dylib: phone/bt/build-davinci.sh -> phone/bt/out/.
 on:
   workflow_dispatch:
   push:
@@ -46,8 +46,9 @@ jobs:
           nm -m $B | head -40 || true
           otool -L $B
           echo "imported symbols:"; nm -u $B | tee phone/bt/out/btd.imports
-          strings $B | grep -F 'btd davinci 8 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 8 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcode LE Meta renvoye)'
-          strings $B | grep -F 'sous-opcode 0xFCE9/0xFD23 renvoye (btd 8)'
+          strings $B | grep -F 'btd davinci 9 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 9 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcodes renvoyes, scan LE Broadcom traduit)'
+          strings $B | grep -F 'sous-opcode 0xFCE9/0xFD23/0xFE2C/0xFE6E renvoye, scan Broadcom 0xFE37/0xFE29 traduit en scan LE standard pour la puce (btd 9)'
+          strings $B | grep -F 'SCAN : scan LE ACTIVE sur la puce (0xFE29 de bluetoothd traduit par btd)'
           strings $B | grep -xF '/private/var/run/btshim-runs'
           strings $B | grep -F 'Write_Default_Erroneous_Data_Reporting 0x0C5B annoncee'
           strings $B | grep -F ') -> SIMULE ici : CC statut 0 + '
@@ -63,7 +64,8 @@ jobs:
           otool -l $L | grep -B2 -A6 '__interpose'
           echo "libbtshim imports:"; nm -u $L | tee phone/bt/out/libbtshim.imports
           for s in _access _close _connect _getsockopt _ioctl _setsockopt _dup2 _setenv _unsetenv _IOServiceNameMatching _IOServiceGetMatchingService _IORegistryEntrySearchCFProperty _IORegistryEntryCreateCFProperty _IORegistryGetRootEntry _IOObjectRelease _CFDataCreate _xpc_connection_send_message_with_reply_sync _xpc_connection_send_message_with_reply _xpc_connection_get_name _xpc_dictionary_create _xpc_dictionary_set_int64 _xpc_dictionary_set_string _xpc_get_type _dispatch_async __os_log_impl __os_log_error_impl __os_log_fault_impl __exit _exit _abort _abort_with_payload __dyld_get_image_vmaddr_slide _pthread_get_stackaddr_np; do grep -qx "$s" phone/bt/out/libbtshim.imports || { echo "missing import $s"; exit 1; }; done
-          strings $L | grep -F 'btshim 8 loaded'
+          strings $L | grep -F 'btshim 9 loaded'
+          strings $L | grep -F 'os_log budget per format (6 / 300 lines, 4000 in all)'
           strings $L | grep -xF '/private/var/run/btshim-runs'
           strings $L | grep -xF 'com.apple.BlueTool'
           strings $L | grep -xF 'BCM4378B1_23.5.549.4090_PCIE_Hei_OS_MUR_20260107.bin'
