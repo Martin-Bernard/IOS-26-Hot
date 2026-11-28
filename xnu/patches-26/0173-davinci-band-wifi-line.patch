@@ -1,0 +1,98 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index c1ae21f..d12046b 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -856,6 +856,32 @@ AppleCLCD::present(const uint8_t *rec)
+ #define SWEET_ARGB_RED          0xffff0000u
+ #define SWEET_ARGB_WHITE        0xffffffffu
+ #define SWEET_ARGB_GREY         0xffb4b4b4u
++#define SWEET_ARGB_WIFI         0xff40c8ffu	/* 0173: the band's Wi-Fi line */
++
++/* 0173: does s[0..n) contain w? */
++static bool
++sweet_band_has(const char *s, uint32_t n, const char *w)
++{
++	uint32_t wl = (uint32_t)strlen(w);
++	for (uint32_t i = 0; i + wl <= n; i++) {
++		if (memcmp(s + i, w, wl) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* 0173: boot-arg davinciwifi (patch 0170), read once */
++static bool
++sweet_band_wifi_on(void)
++{
++	static int on = -1;
++	if (on < 0) {
++		uint32_t v = 0;
++		on = (PE_parse_boot_argn("davinciwifi", &v, sizeof(v)) && v != 0) ? 1 : 0;
++	}
++	return on == 1;
++}
+ 
+ static void
+ sweet_band_fill(uintptr_t pixels, uint32_t rowBytes, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb)
+@@ -932,6 +958,51 @@ AppleCLCD::drawBand(void)
+ 		llen[k] = end - start;
+ 		end = start;
+ 	}
++	/*
++	 * davinci (patch 0173), davinciwifi=1 only: the latest Wi-Fi line of the log (the kernel's "WIFI"
++	 * lines, wland's "wland|" mirror with wlandcons=1) holds the first small line of the band, in
++	 * cyan, so that other console lines (MTL2[...] ...) do not push it out; the last console line stays
++	 * under it. Kept across redraws once it has left the last 4 KiB of the log. Only drawBand (one
++	 * caller, statusTick) touches these buffers.
++	 */
++	uint32_t c0 = SWEET_ARGB_GREY;
++	if (sweet_band_wifi_on()) {
++		static char wtail[4096];
++		static char wline[160];
++		static uint32_t wlen;
++		uint64_t wpos = sweet_log_position();
++		wpos = wpos > sizeof(wtail) ? wpos - sizeof(wtail) : 0;
++		uint32_t wend = sweet_log_copy(&wpos, wtail, sizeof(wtail));
++		while (wend > 0) {
++			while (wend > 0 && (wtail[wend - 1] == '\n' || wtail[wend - 1] == '\r')) {
++				wend--;
++			}
++			uint32_t ws = wend;
++			while (ws > 0 && wtail[ws - 1] != '\n') {
++				ws--;
++			}
++			if (wend > ws && (sweet_band_has(wtail + ws, wend - ws, "WIFI") ||
++			    sweet_band_has(wtail + ws, wend - ws, "wland|"))) {
++				wlen = wend - ws < (uint32_t)sizeof(wline) ? wend - ws : (uint32_t)sizeof(wline);
++				memcpy(wline, wtail + ws, wlen);
++				break;
++			}
++			wend = ws;
++		}
++		if (wlen > 0) {
++			const char *last = line[SWEET_BAND_SMALL_LINES - 1];
++			uint32_t lastlen = llen[SWEET_BAND_SMALL_LINES - 1];
++			if (last != NULL && lastlen == wlen && memcmp(last, wline, wlen) == 0) {
++				last = line[0];         /* the Wi-Fi line is the last one: the one before it under it */
++				lastlen = llen[0];
++			}
++			line[0] = wline;
++			llen[0] = wlen;
++			line[SWEET_BAND_SMALL_LINES - 1] = last;
++			llen[SWEET_BAND_SMALL_LINES - 1] = lastlen;
++			c0 = SWEET_ARGB_WIFI;
++		}
++	}
+ 	snprintf(stats, sizeof(stats), "GPU %llu / CPU %llu frames ; CPU: %s", fGpuPresents,
+ 	    fCpuPresents, sweet_fb_last_fallback);
+ 	uint32_t color = stateColor();
+@@ -946,7 +1017,7 @@ AppleCLCD::drawBand(void)
+ 	y += 2;
+ 	for (uint32_t k = 0; k < SWEET_BAND_SMALL_LINES && y + 16 <= fHeight; k++, y += 16) {
+ 		if (line[k] != NULL) {
+-			sweet_band_text(fPixels, rb, 0, y, fWidth, line[k], llen[k], 1, SWEET_ARGB_GREY);
++			sweet_band_text(fPixels, rb, 0, y, fWidth, line[k], llen[k], 1, k == 0 ? c0 : SWEET_ARGB_GREY);
+ 		}
+ 	}
+ 	y += 4;
