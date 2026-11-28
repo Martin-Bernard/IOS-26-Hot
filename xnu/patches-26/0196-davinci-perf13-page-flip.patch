@@ -22,7 +22,7 @@ index 44d0e48..83be79a 100644
  #define A6_CP_INDIRECT_BUFFER	0x3f
  #define A6_CP_EVENT_WRITE	0x46
 diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
-index 087d387..8f923b1 100644
+index 087d387..6ba3c2e 100644
 --- a/bsd/dev/sweet_gpu.c
 +++ b/bsd/dev/sweet_gpu.c
 @@ -43,6 +43,7 @@ extern void thread_deallocate(thread_t);
@@ -33,18 +33,23 @@ index 087d387..8f923b1 100644
  
  void sweet_gpu_init(void);
  bool sweet_gpu_ready(void);
-@@ -77,6 +78,10 @@ int sweet_gpu_a618_state(void);
+@@ -77,6 +78,15 @@ int sweet_gpu_a618_state(void);
  uint32_t sweet_gpu_panel_band(void);
  void sweet_accel_a618_done(int ok);	/* SweetAccelerator.cpp (0159): publishes IOAcceleratorES with davincimtl=1 */
  static bool gpu_present_sync = true;	/* davinci: SwapEnd waits for its blit (davincipresentsync=0: async) (0158) */
-+static uint32_t flip_arg = 1;		/* davinciflip (0196): 0 panel copy as before, 1 page flip, 2 flip/copy A/B every 1 s */
++static uint32_t flip_arg = 1;		/* davinciflip (0196): 0 panel copy as before, 1 page flip, 2 A/B by SWEET GPU 5 s window */
++static volatile bool flip_on;		/* 0196: twin mapped, pipe known, thread up, not given up */
++static volatile uint32_t flip_ab;	/* 0196, davinciflip=2: 1 = this 5 s window copies */
++static volatile uint32_t flip_front;	/* 0196: buffer on screen (last flip taken) */
++static uintptr_t flip_kva1;		/* 0196: CPU mapping of the twin */
++static uint32_t flip_late;		/* 0196: flips not taken within 50 ms */
 +uintptr_t sweet_gpu_flip_prepare(void);
 +uintptr_t sweet_gpu_flip_front_kva(void);
-+void sweet_gpu_flip_to_panel0(void);
++void sweet_gpu_flip_stop(void);
  static bool gpu_ddr_arg = true;
  /*
   * davinciperf=1 (0187, Mi 9T): (a) nothing votes the bus for the A618: its GMU bandwidth table is Linux's single
-@@ -379,6 +384,9 @@ sweet_gpu_init(void)
+@@ -379,6 +389,9 @@ sweet_gpu_init(void)
  		v = 1;
  		PE_parse_boot_argn("davincipresentsync", &v, sizeof(v));
  		gpu_present_sync = (v != 0);
@@ -54,7 +59,18 @@ index 087d387..8f923b1 100644
  		/*
  		 * 0156: the present (palier 6, sweetfb_direct=1) switches the panel to 4352-byte rows; SweetFramebuffer maps
  		 * that much only with sweetgpu=1 (SweetFramebuffer.cpp start, 4352 x rows bzero'd at the switch): without
-@@ -652,6 +660,8 @@ gpu_recover_locked(const char *why)
+@@ -594,6 +607,10 @@ gpu_stats_locked(void)
+ 		    gstat_n, gstat_missed, gstat_busy / 19200, gstat_busy * 100 / 19200 / (ns / 1000000),
+ 		    gstat_longest * 10 / 192, gstat_busy * 10 / 192 / gstat_n, who, clk);
+ 	}
++	if (flip_kva1 != 0) {	/* 0196: the present mode of the window just logged; davinciflip=2: the other one next */
++		printf("SWEET FLIP: 5s window %s, %u late, front %u\n", flip_on && !flip_ab ? "flip" : "copy", flip_late, flip_front);
++		flip_ab ^= flip_arg == 2;
++	}
+ 	gstat_n = gstat_missed = 0;
+ 	gstat_busy = gstat_longest = 0;
+ 	bzero(gstat_own, sizeof(gstat_own));
+@@ -652,6 +669,8 @@ gpu_recover_locked(const char *why)
  
  /* ---- the panel ---- */
  
@@ -63,7 +79,7 @@ index 087d387..8f923b1 100644
  #define MDP             0x0ae00000ULL
  #define SSPP_VIG(n)     (MDP + 0x5000 + 0x2000ULL * (n))
  #define SSPP_YSTRIDE0   0x24
-@@ -671,6 +681,7 @@ sweet_gpu_panel_stride(uint32_t stride)
+@@ -671,6 +690,7 @@ sweet_gpu_panel_stride(uint32_t stride)
  		static const uint32_t off[5] = { 0x5000, 0x7000, 0x25000, 0x27000, 0x29000 };
  		static const uint32_t bit[5] = { 1u << 0, 1u << 1, 1u << 11, 1u << 12, 1u << 24 };
  		uint32_t flush = 0;
@@ -71,7 +87,7 @@ index 087d387..8f923b1 100644
  		for (unsigned i = 0; i < 5; i++) {
  			uint64_t b = MDP + off[i];
  			uint32_t size = a6_rd(b), addr = a6_rd(b + 0x14), ys = a6_rd(b + SSPP_YSTRIDE0);
-@@ -679,12 +690,16 @@ sweet_gpu_panel_stride(uint32_t stride)
+@@ -679,12 +699,16 @@ sweet_gpu_panel_stride(uint32_t stride)
  			}
  			a6_wr(b + SSPP_YSTRIDE0, (ys & 0xffff0000u) | stride);
  			flush |= bit[i];
@@ -88,15 +104,7 @@ index 087d387..8f923b1 100644
  		a6_log("A618 panel stride %u, ctl0 flush %x%s\n", stride, flush, flush ? "" : " (NO pipe on the panel memory)");
  		return;
  	}
-@@ -807,6 +822,7 @@ sweet_gpu_panel_band(void)
- #define DISPLAY_MASK_DIM	(DISPLAY_MASK_SIDE * 2)
- #define DISPLAY_MASK_PITCH	(DISPLAY_MASK_DIM * 4)
- #define DISPLAY_STAGE_OFF	0x600000ULL	/* panel-sized staging image */
-+#define SWEET_FB_PITCH_MAX	4352u		/* 0196: rows of the panel memory with the GPU present (SweetFramebuffer) */
- 
- static uint32_t display_mask_radius;
- static bool display_dim_built;
-@@ -850,6 +866,401 @@ display_mask_build(uint32_t r, uint32_t ext)
+@@ -850,6 +874,180 @@ display_mask_build(uint32_t r, uint32_t ext)
  	flush_dcache64((addr64_t)(uintptr_t)atlas, DISPLAY_MASK_PITCH * DISPLAY_MASK_DIM, FALSE);
  }
  
@@ -109,133 +117,55 @@ index 087d387..8f923b1 100644
 + * blits minus those final unscaled copies, and the display pipe found on the panel memory (VIG0 on the Mi 9T:
 + * SSPP_SRC0_ADDR, then CTL0_FLUSH) switches to it at its next vsync. Same pixels (only the destination of the
 + * blits changes; the dropped copies were 1:1 copies of 8888 data), one pass less, no tearing.
-+ *
 + * No CPU wait: each present IB starts with CP_WAIT_REG_MEM (EQ, memory; kgsl's 0x13) on flip_latched in the pool, so
-+ * the GPU writes a buffer only once the display stopped scanning it (the flip to the other one was taken); a kernel
-+ * thread waits for each present's fence, points the pipe at the new buffer, polls CTL0_FLUSH until the bit clears (the
-+ * hardware took the flush at the vsync, as dpu_encoder_phys_vid checks), then writes flip_latched = seq. A flip not
-+ * taken within 50 ms counts as taken (flip_latched always moves on: no GPU wait is left hanging); after 3 of them the
-+ * flip turns itself off and the panel memory is shown again. A self-test of the wait packet runs first (flip off if it
-+ * fails). The CPU copy (fallback) puts the panel memory back on screen first. davinciflip=0: the copy as before (no
-+ * wait packet); 1 (default): flip; 2: A/B in the same boot, flip then copy in each 2 s window (1 s each; the copy
-+ * writes the buffer on screen after the same wait), and a "SWEET FLIP:" line per window with both modes.
++ * the GPU writes a buffer only once the display stopped scanning it; a kernel thread waits for each flip's fence,
++ * points the pipe at the new buffer, polls until CTL0_FLUSH cleared (the flush was taken at a vsync, as
++ * dpu_encoder_phys_vid checks), then writes flip_latched = seq. A flip not taken within 50 ms counts as taken (no
++ * GPU wait is left hanging); 3 of them, a fence not done within 300 ms or a CPU copy turn the flip off for the boot
++ * and the thread puts the panel memory back on screen. Prepared once the bring-up square is gone. davinciflip=0: the
++ * copy as before (no wait packet); 1 (default): flip; 2: A/B, flip and copy in turn for each SWEET GPU 5 s window
++ * (its "present" GPU time is then one mode's), and a "SWEET FLIP: 5s window flip|copy" line after each such line.
++ * Kept small: the kernel's __TEXT_EXEC had 1888 bytes left in its last 16 KB page, the image 8 KB under its limit.
 + */
 +#define FLIP_BUF_OFF	0xa00000ULL			/* buffer 1 = panel memory + 10 MB (A6_FB_SIZE maps both) */
 +#define FLIP_L_OFF	(A6_OFF_SCRATCH + 0x3000)	/* u32: seq of the last flip the display took */
-+#define FLIP_TW_OFF	(A6_OFF_SCRATCH + 0x3100)	/* u64 per queue entry: CP_ALWAYS_ON when its wait ended */
-+#define FLIP_Q		64u
-+#define FLIP_LATCH_US	50000ULL
-+#define FLIP_POLL_US	250u
++#define FLIP_Q		8u				/* > 4 presents in flight */
 +#define SSPP_SRC0_ADDR	0x14
-+/* none of this is hot (once per frame at most): small code, no inlining of a6_rd/a6_wr/a6_write into the loops */
 +#if defined(__clang__)
 +#define FLIP_SMALL	__attribute__((noinline, minsize))
 +#else
 +#define FLIP_SMALL	__attribute__((noinline, optimize("Os")))
 +#endif
-+#define INTF1_FRAME_COUNT	(MDP + 0x6b800 + 0xac)	/* DSI0 interface (qcom,sde-intf-off/-type: dp dsi dsi dp) */
 +
-+static volatile bool flip_on;		/* twin mapped, pipe known, self-test passed, thread up, not given up */
-+static uint32_t flip_seq;		/* last flip queued (presents: fPresentLock, then sweet_gpu_lock) */
-+static uint32_t flip_buf;		/* its buffer, on screen once the display took flip_seq */
-+static volatile uint32_t flip_front;	/* buffer on screen (last flip taken) */
-+static uintptr_t flip_kva1;		/* CPU mapping of the twin (write-combined, like SweetFramebuffer's) */
-+struct flip_ent {
-+	uint64_t t;			/* present time: A/B slot and statistics window */
-+	uint32_t fence, seq, buf;
-+	bool flip;
-+};
-+static struct flip_ent flip_q[FLIP_Q];
-+static volatile uint32_t flip_qh, flip_qt;	/* next entry for the thread / for the presents */
-+static int flip_ev_work, flip_ev_idle;	/* wait events: work queued / queue empty */
++static uint32_t flip_seq;		/* flips queued (= flip_qt) ; presents: fPresentLock, then sweet_gpu_lock */
++static uint32_t flip_buf;		/* buffer of flip_seq, on screen once the display took it */
++static uint32_t flip_qf[FLIP_Q], flip_qb[FLIP_Q];	/* fence and buffer of flip qi + 1 */
++static volatile uint32_t flip_qh, flip_qt;
++static int flip_ev;
 +static LCK_MTX_DECLARE(flip_qlock, &sweet_gpu_grp);
-+static uint32_t flip_timeouts;
-+static bool flip_fc;			/* INTF_1 frame counter counts: a flip is taken once it moved after the flush too */
-+static uint64_t flip_slot_abs, flip_5s_abs;	/* A/B slot (1 s), window without A/B */
-+static uint64_t fst_win = ~0ULL, fst_n[2], fst_gpu[2], fst_wait[2], fst_taken, fst_taken_us, fst_late;
-+
-+static FLIP_SMALL bool
-+flip_mode_at(uint64_t t)
-+{
-+	return flip_arg != 2 || ((t / flip_slot_abs) & 1) == 0;
-+}
 +
 +static FLIP_SMALL void
-+flip_nap(uint32_t us)
++flip_nap(void)
 +{
-+	(void)assert_wait_timeout((event_t)&flip_slot_abs, THREAD_UNINT, us, NSEC_PER_USEC);
++	(void)assert_wait_timeout((event_t)&flip_seq, THREAD_UNINT, 250, NSEC_PER_USEC);
 +	(void)thread_block(THREAD_CONTINUE_NULL);
 +}
 +
-+/* CP_WAIT_REG_MEM flip_latched == ref, then CP_ALWAYS_ON -> the entry's slot (how long the GPU waited) */
-+static FLIP_SMALL uint32_t
-+flip_wait_ib(uint32_t *dw, uint32_t ref, uint32_t qi)
-+{
-+	uint64_t l = a6_pool_va(FLIP_L_OFF), tw = a6_pool_va(FLIP_TW_OFF) + 8ULL * (qi % FLIP_Q);
-+	uint32_t n = 0;
-+	dw[n++] = a6_pkt7(A6_CP_WAIT_REG_MEM, 6);
-+	dw[n++] = 3u | (1u << 4);	/* FUNCTION = EQ, POLL = memory */
-+	dw[n++] = (uint32_t)l;
-+	dw[n++] = (uint32_t)(l >> 32);
-+	dw[n++] = ref;
-+	dw[n++] = 0xffffffffu;
-+	dw[n++] = 16;			/* delay loop cycles between polls */
-+	dw[n++] = a6_pkt7(0x3e, 3);	/* CP_REG_TO_MEM CP_ALWAYS_ON_COUNTER, 2 dwords */
-+	dw[n++] = 0x980 | 2u << 18;
-+	dw[n++] = (uint32_t)tw;
-+	dw[n++] = (uint32_t)(tw >> 32);
-+	return n;
-+}
-+
-+static FLIP_SMALL void
-+flip_latched_write(uint32_t v)
-+{
-+	(void)a6_write(a6_pool_pa(&gpu, FLIP_L_OFF), &v, 4);
-+}
-+
-+/* Point the pipe(s) at buffer b; true once the display took it (its CTL0 flush bit cleared at the vsync). */
++/* Point the pipe(s) at buffer b; false if the display did not take it within 50 ms. */
 +static FLIP_SMALL bool
-+flip_program(uint32_t b, uint32_t *us)
++flip_program(uint32_t b)
 +{
 +	for (uint32_t i = 0; i < flip_npipes; i++) {
 +		a6_wr(MDP + flip_pipe_off[i] + SSPP_SRC0_ADDR, flip_pipe_addr[i] + b * (uint32_t)FLIP_BUF_OFF);
 +	}
 +	a6_wr(CTL0_FLUSH, flip_flush);
-+	/* frame count read after the flush: any frame start after it applied the flush (one frame more if one raced) */
-+	uint32_t fc1 = flip_fc ? a6_rd(INTF1_FRAME_COUNT) : 0;
-+	uint64_t t0 = mach_absolute_time(), lim, ns;
-+	nanoseconds_to_absolutetime(FLIP_LATCH_US * 1000ULL, &lim);
-+	bool ok = true;
-+	while ((a6_rd(CTL0_FLUSH) & flip_flush) || (flip_fc && a6_rd(INTF1_FRAME_COUNT) == fc1)) {
-+		if (mach_absolute_time() - t0 > lim) {
-+			ok = false;
-+			break;
++	for (uint32_t i = 0; i < 200; i++) {
++		if (!(a6_rd(CTL0_FLUSH) & flip_flush)) {
++			return true;
 +		}
-+		flip_nap(FLIP_POLL_US);
++		flip_nap();
 +	}
-+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-+	*us = (uint32_t)(ns / 1000);
-+	return ok;
-+}
-+
-+static FLIP_SMALL void
-+flip_window_log(void)
-+{
-+	uint64_t us[2], wt[2];
-+	for (int m = 0; m < 2; m++) {
-+		us[m] = fst_n[m] ? fst_gpu[m] * 10 / 192 / fst_n[m] : 0;	/* CP_ALWAYS_ON: 19.2 MHz */
-+		wt[m] = fst_n[m] ? fst_wait[m] * 10 / 192 / fst_n[m] : 0;
-+	}
-+	/* A/B: 1 s of each mode per 2 s window ; otherwise 5 s of flip */
-+	uint64_t secs_x10 = flip_arg == 2 ? 10 : 50;
-+	printf("SWEET FLIP: %us: davinciflip=%u, flip %llu img (%llu.%llu/s) GPU %llu us/img (wait %llu) | copy %llu img "
-+	    "(%llu.%llu/s) GPU %llu us/img (wait %llu) | %llu flips taken %llu us after programming, %llu late, front %u%s\n",
-+	    flip_arg == 2 ? 2u : 5u, flip_arg,
-+	    fst_n[1], fst_n[1] * 10 / secs_x10, (fst_n[1] * 100 / secs_x10) % 10, us[1], wt[1],
-+	    fst_n[0], fst_n[0] * 10 / 10, (fst_n[0] * 100 / 10) % 10, us[0], wt[0],
-+	    fst_taken, fst_taken ? fst_taken_us / fst_taken : 0, fst_late, flip_front, flip_on ? "" : " (flip OFF)");
-+	fst_n[0] = fst_n[1] = fst_gpu[0] = fst_gpu[1] = fst_wait[0] = fst_wait[1] = 0;
-+	fst_taken = fst_taken_us = fst_late = 0;
++	return false;
 +}
 +
 +static FLIP_SMALL void __dead2
@@ -243,216 +173,98 @@ index 087d387..8f923b1 100644
 +{
 +	for (;;) {
 +		lck_mtx_lock(&flip_qlock);
-+		while (flip_qh == flip_qt) {
-+			assert_wait((event_t)&flip_ev_work, THREAD_UNINT);
++		while (flip_qh == flip_qt && (flip_on || flip_front == 0)) {
++			assert_wait((event_t)&flip_ev, THREAD_UNINT);
 +			lck_mtx_unlock(&flip_qlock);
 +			(void)thread_block(THREAD_CONTINUE_NULL);
 +			lck_mtx_lock(&flip_qlock);
 +		}
-+		uint32_t qi = flip_qh;
-+		struct flip_ent e = flip_q[qi % FLIP_Q];
++		uint32_t qi = flip_qh, f = flip_qf[qi % FLIP_Q], b = flip_qb[qi % FLIP_Q];
++		bool any = qi != flip_qt;
 +		lck_mtx_unlock(&flip_qlock);
-+
-+		/* its blits landed (a GPU reset forces the fences as well) */
-+		while (!a6_fence_done(&gpu, e.fence)) {
-+			flip_nap(FLIP_POLL_US);
++		if (!any) {
++			/* given up, nothing queued: the panel memory back on screen (presents copy into it) */
++			(void)flip_program(0);
++			flip_front = 0;
++			printf("SWEET FLIP: OFF (%u late), panel copy\n", flip_late);
++			continue;
 +		}
-+		uint64_t w = e.t / (flip_arg == 2 ? 2 * flip_slot_abs : flip_5s_abs);
-+		if (w != fst_win) {
-+			if (fst_win != ~0ULL && (fst_n[0] || fst_n[1])) {
-+				flip_window_log();
++		/* its blits landed (a GPU reset forces the fences as well); 300 ms: flip off */
++		for (uint32_t i = 0; !a6_fence_done(&gpu, f); i++) {
++			if (i == 1200) {
++				flip_on = false;
 +			}
-+			fst_win = w;
++			flip_nap();
 +		}
-+		uint64_t t[2] = { 0, 0 }, tw = 0;
-+		(void)a6_read(a6_pool_pa(&gpu, A6_OFF_SCRATCH + A6_TS_OFF) + 16ULL * (e.fence % A6_TS_SLOTS), t, 16);
-+		(void)a6_read(a6_pool_pa(&gpu, FLIP_TW_OFF) + 8ULL * (qi % FLIP_Q), &tw, 8);
-+		int m = e.flip ? 1 : 0;
-+		fst_n[m]++;
-+		fst_gpu[m] += t[1] > t[0] ? t[1] - t[0] : 0;
-+		fst_wait[m] += (tw > t[0] && tw <= t[1]) ? tw - t[0] : 0;
-+
-+		if (e.flip) {
-+			uint32_t us = 0;
-+			bool ok = flip_program(e.buf, &us);
-+			flip_front = e.buf;
-+			flip_latched_write(e.seq);
-+			fst_taken++;
-+			fst_taken_us += us;
-+			if (!ok) {
-+				fst_late++;
-+				if (++flip_timeouts == 1 || flip_timeouts == 3) {
-+					printf("SWEET FLIP: flip %u to buffer %u not taken in %u us (CTL0_FLUSH %x)%s\n", e.seq,
-+					    e.buf, us, a6_rd(CTL0_FLUSH), flip_timeouts >= 3 ? ": flip OFF, copy present" : "");
-+				}
-+				if (flip_timeouts >= 3) {
-+					flip_on = false;
-+				}
-+			} else if (e.seq == 1) {
-+				printf("SWEET FLIP: first flip taken in %u us, pipe %x SRC0_ADDR %x, front %u\n", us,
-+				    flip_pipe_off[0], a6_rd(MDP + flip_pipe_off[0] + SSPP_SRC0_ADDR), e.buf);
-+			}
++		if (!flip_program(b) && ++flip_late >= 3) {
++			flip_on = false;
 +		}
++		flip_front = b;
++		uint32_t v = qi + 1;
++		(void)a6_write(a6_pool_pa(&gpu, FLIP_L_OFF), &v, 4);
 +		lck_mtx_lock(&flip_qlock);
 +		flip_qh = qi + 1;
-+		bool idle = flip_qh == flip_qt;
 +		lck_mtx_unlock(&flip_qlock);
-+		if (idle) {
-+			thread_wakeup((event_t)&flip_ev_idle);	/* sweet_gpu_flip_to_panel0 waits for an empty queue */
-+		}
-+		if (!flip_on && idle && flip_front != 0) {
-+			/* given up: the panel memory back on screen (presents now copy into it) */
-+			uint32_t us = 0;
-+			(void)flip_program(0, &us);
-+			flip_front = 0;
-+		}
 +	}
 +}
 +
-+static FLIP_SMALL bool
-+flip_fence_wait(uint32_t f, unsigned ms)
-+{
-+	for (unsigned i = 0; f && i < ms * 4; i++) {
-+		if (a6_fence_done(&gpu, f)) {
-+			return true;
-+		}
-+		lck_mtx_unlock(&sweet_gpu_lock);
-+		delay(250);
-+		lck_mtx_lock(&sweet_gpu_lock);
-+	}
-+	return f && a6_fence_done(&gpu, f);
-+}
-+
-+/* With sweet_gpu_lock, no present in flight: does CP_WAIT_REG_MEM wait on flip_latched as written? */
-+static FLIP_SMALL bool
-+flip_selftest_locked(const char **why)
-+{
-+	uint32_t ib[16], n;
-+	for (uint32_t k = 0; k < PRESENT_SLOTS; k++) {
-+		if (present_wait_locked(k, "flip self-test")) {
-+			*why = "GPU reset before the test";
-+			return false;
-+		}
-+	}
-+	flip_latched_write(0);
-+	/* ref 0: passes at once (0 written) ; ref 1: holds until the CPU writes 1 */
-+	for (uint32_t ref = 0; ref < 2; ref++) {
-+		n = flip_wait_ib(ib, ref, FLIP_Q - 1);
-+		(void)a6_write(a6_pool_pa(&gpu, PRESENT_IB(ref)), ib, 4ULL * n);
-+		gpu_note_submit_locked();
-+		uint32_t f = a6_submit_ib_async(&gpu, a6_pool_va(PRESENT_IB(ref)), n, 100);
-+		bool early = false;
-+		if (ref) {
-+			(void)flip_fence_wait(f, 5);
-+			early = f && a6_fence_done(&gpu, f);
-+			flip_latched_write(1);
-+		}
-+		bool ok = flip_fence_wait(f, 500);
-+		flip_latched_write(0);
-+		if (!ok) {
-+			*why = ref ? "wait for 1 did not end once written (GPU reset)" : "wait for 0 == 0 did not pass (GPU reset)";
-+			gpu_recover_locked("flip self-test");
-+			return false;
-+		}
-+		if (early) {
-+			*why = "wait for 1 passed while 0 was written";
-+			return false;
-+		}
-+	}
-+	return true;
-+}
-+
-+/* sweet_gpu_present, sweet_gpu_lock held: the wait packet into ib, and the buffer this present writes */
++/* sweet_gpu_present, sweet_gpu_lock held: CP_WAIT_REG_MEM flip_latched == flip_seq into dw ; the buffer to write */
 +static FLIP_SMALL uint32_t
-+flip_begin_locked(uint32_t *ib, uint64_t t, bool *fl, uint32_t *target, uint32_t *qi)
++flip_begin_locked(uint32_t *dw, bool *fl, uint32_t *target)
 +{
-+	*fl = flip_mode_at(t);
-+	*target = *fl ? flip_buf ^ 1u : flip_buf;
-+	*qi = flip_qt;
-+	return flip_wait_ib(ib, flip_seq, *qi);
++	uint64_t l = a6_pool_va(FLIP_L_OFF);
++	*fl = !flip_ab;
++	*target = flip_buf ^ (uint32_t)*fl;
++	dw[0] = a6_pkt7(A6_CP_WAIT_REG_MEM, 6);
++	dw[1] = 3u | (1u << 4);		/* FUNCTION = EQ, POLL = memory */
++	dw[2] = (uint32_t)l;
++	dw[3] = (uint32_t)(l >> 32);
++	dw[4] = flip_seq;
++	dw[5] = 0xffffffffu;
++	dw[6] = 16;			/* delay loop cycles between polls */
++	return 7;
 +}
 +
-+/* sweet_gpu_present, once submitted: to the flip thread (statistics for both modes, the flip itself for fl) */
++/* sweet_gpu_present, once a flipping present is submitted: to the flip thread */
 +static FLIP_SMALL void
-+flip_queue_locked(uint64_t t, uint32_t fence, uint32_t target, bool fl, uint32_t qi)
++flip_queue_locked(uint32_t fence, uint32_t target)
 +{
-+	if (fl) {
-+		flip_seq++;
-+		flip_buf = target;
++	if (flip_qt - flip_qh >= FLIP_Q) {
++		flip_on = false;	/* cannot happen with 4 presents in flight: give up rather than hang */
++		return;
 +	}
 +	lck_mtx_lock(&flip_qlock);
-+	if (flip_qt - flip_qh < FLIP_Q) {
-+		struct flip_ent *e = &flip_q[qi % FLIP_Q];
-+		e->t = t;
-+		e->fence = fence;
-+		e->seq = flip_seq;
-+		e->buf = target;
-+		e->flip = fl;
-+		flip_qt = qi + 1;
-+	} else {
-+		flip_on = false;	/* cannot happen with 4 presents in flight: give up rather than hang */
-+	}
++	flip_qf[flip_qt % FLIP_Q] = fence;
++	flip_qb[flip_qt % FLIP_Q] = target;
++	flip_qt++;
++	flip_seq = flip_qt;
++	flip_buf = target;
 +	lck_mtx_unlock(&flip_qlock);
-+	thread_wakeup((event_t)&flip_ev_work);
++	thread_wakeup((event_t)&flip_ev);
 +}
 +
-+/*
-+ * SweetFramebuffer, at the switch to the GPU present (after sweet_gpu_panel_stride, under its fLock): map and
-+ * clear the twin, test the wait, start the thread. Its CPU mapping (the band and the square are drawn into both
-+ * buffers), or 0: no flip.
-+ */
++/* SweetFramebuffer, once the bring-up square is gone: map and clear the twin, start the thread. Its mapping, or 0. */
 +FLIP_SMALL uintptr_t
 +sweet_gpu_flip_prepare(void)
 +{
-+	static bool tried;
-+	if (tried || !a6_a618 || flip_arg == 0 || !gpu_ready) {
++	thread_t th;
++	if (flip_kva1 != 0 || !a6_a618 || flip_arg == 0 || !gpu_ready || flip_npipes == 0) {
 +		return flip_kva1;
 +	}
-+	tried = true;
-+	const char *why = NULL;
-+	if (flip_npipes == 0 || flip_flush == 0) {
-+		why = "no display pipe on the panel memory";
-+	} else if ((uint64_t)SWEET_FB_PITCH_MAX * sweet_panel_h > FLIP_BUF_OFF) {
-+		why = "panel too tall for the twin";
-+	}
-+	vm_offset_t va = 0;
-+	if (why == NULL) {
-+		va = ml_io_map_wcomb((vm_offset_t)(A6_FB_PA + FLIP_BUF_OFF), (vm_size_t)FLIP_BUF_OFF);
-+		if (va == 0) {
-+			why = "no mapping for the twin";
-+		}
-+	}
-+	uint32_t fca = 0, fcb = 0;
-+	if (why == NULL) {
-+		bzero((void *)va, (size_t)FLIP_BUF_OFF);
-+		fca = a6_rd(INTF1_FRAME_COUNT);
-+		delay(50000);			/* 3 frames at 60 Hz */
-+		fcb = a6_rd(INTF1_FRAME_COUNT);
-+		flip_fc = fcb - fca >= 2 && fcb - fca <= 5;
-+		nanoseconds_to_absolutetime(1000000000ULL, &flip_slot_abs);
-+		nanoseconds_to_absolutetime(5000000000ULL, &flip_5s_abs);
-+		lck_mtx_lock(&sweet_gpu_lock);
-+		bool ok = flip_selftest_locked(&why);
-+		lck_mtx_unlock(&sweet_gpu_lock);
-+		thread_t th;
-+		if (ok && kernel_thread_start(flip_thread, NULL, &th) == KERN_SUCCESS) {
-+			thread_deallocate(th);
-+			flip_kva1 = va;
-+			flip_on = true;
-+		} else if (ok) {
-+			why = "no thread";
-+		}
-+	}
-+	if (!flip_on) {
-+		printf("SWEET FLIP: off (davinciflip=%u): %s ; panel copy\n", flip_arg, why ? why : "?");
++	vm_offset_t va = ml_io_map_wcomb((vm_offset_t)(A6_FB_PA + FLIP_BUF_OFF), (vm_size_t)FLIP_BUF_OFF);
++	if (va == 0 || kernel_thread_start(flip_thread, NULL, &th) != KERN_SUCCESS) {
++		printf("SWEET FLIP: off (no mapping or thread)\n");
 +		return 0;
 +	}
-+	printf("SWEET FLIP: on (davinciflip=%u%s): twin at 0x%llx, %u pipe(s), pipe %x SRC0_ADDR %x, ctl0 flush %x, "
-+	    "wait self-test OK, intf1 frames %u -> %u in 50 ms (%s)\n", flip_arg,
-+	    flip_arg == 2 ? ": A/B, flip then copy every 1 s" : "", (unsigned long long)(A6_FB_PA + FLIP_BUF_OFF), flip_npipes,
-+	    flip_pipe_off[0], flip_pipe_addr[0], flip_flush, fca, fcb,
-+	    flip_fc ? "used: taken = flush done + a new frame" : "not counting: taken = flush done");
-+	return flip_kva1;
++	thread_deallocate(th);
++	bzero((void *)va, (size_t)FLIP_BUF_OFF);
++	flip_kva1 = va;
++	lck_mtx_lock(&sweet_gpu_lock);
++	flip_on = true;
++	lck_mtx_unlock(&sweet_gpu_lock);
++	printf("SWEET FLIP: on (davinciflip=%u): twin 0x%llx, pipe %x at %x\n", flip_arg,
++	    (unsigned long long)(A6_FB_PA + FLIP_BUF_OFF), flip_pipe_off[0], flip_pipe_addr[0]);
++	return va;
 +}
 +
 +/* What the panel shows: the twin's mapping when it is on screen, else 0 (the panel memory). */
@@ -462,52 +274,27 @@ index 087d387..8f923b1 100644
 +	return flip_front == 1 ? flip_kva1 : 0;
 +}
 +
-+/* SweetFramebuffer's CPU copy writes the panel memory: put it back on screen first (its fPresentLock held). */
-+FLIP_SMALL void
-+sweet_gpu_flip_to_panel0(void)
++/* SweetFramebuffer's CPU copy writes the panel memory: flip off, the thread puts the panel memory back on screen. */
++void
++sweet_gpu_flip_stop(void)
 +{
-+	if (flip_kva1 == 0) {
-+		return;
-+	}
-+	lck_mtx_lock(&flip_qlock);
-+	for (int i = 0; flip_qh != flip_qt && i < 50; i++) {
-+		(void)assert_wait_timeout((event_t)&flip_ev_idle, THREAD_UNINT, 10, NSEC_PER_MSEC);
-+		lck_mtx_unlock(&flip_qlock);
-+		(void)thread_block(THREAD_CONTINUE_NULL);
-+		lck_mtx_lock(&flip_qlock);
-+	}
-+	bool idle = flip_qh == flip_qt;
-+	lck_mtx_unlock(&flip_qlock);
-+	lck_mtx_lock(&sweet_gpu_lock);
-+	if (flip_buf != 0 || flip_front != 0) {
-+		uint32_t us = 0;
-+		if (!idle) {
-+			flip_on = false;	/* the thread is stuck: no more waits on it */
-+		}
-+		bool ok = flip_program(0, &us);
-+		flip_seq++;
-+		flip_buf = 0;
-+		flip_front = 0;
-+		flip_latched_write(flip_seq);
-+		printf("SWEET FLIP: panel memory back on screen for the CPU copy (%s, %u us)%s\n", ok ? "taken" : "NOT taken",
-+		    us, idle ? "" : " ; flip queue stuck: flip OFF");
-+	}
-+	lck_mtx_unlock(&sweet_gpu_lock);
++	flip_on = false;
++	thread_wakeup((event_t)&flip_ev);
 +}
 +
  /*
   * Blit a mapped surface, scaled to fit and centred, into the panel memory
   * (rows of fb_pitch bytes). With corner_radius, the image gets continuous
-@@ -906,6 +1317,16 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -906,6 +1104,16 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  		dim = 255;
  	}
  	uint32_t n = 0;
 +	/* 0196: page flip (flip_*): the wait first, then the same blits into the buffer chosen */
 +	uint32_t k = present_next & (PRESENT_SLOTS - 1u);
-+	bool waited = flip_on, fl = false;
-+	uint32_t target = 0, qi = 0;
-+	if (waited) {
-+		n = flip_begin_locked(ib, t1, &fl, &target, &qi);
++	bool fl = false;
++	uint32_t target = 0;
++	if (flip_on) {
++		n = flip_begin_locked(ib, &fl, &target);
 +	}
 +	uint64_t fbva = A6_GVA_FB + (uint64_t)target * FLIP_BUF_OFF;
 +	uint64_t stage = fl ? fbva : A6_GVA_POOL + DISPLAY_STAGE_OFF;
@@ -515,7 +302,7 @@ index 087d387..8f923b1 100644
  	if (dim > 0) {
  		/*
  		 * Tear-free AMOLED software dimming: scale into DISPLAY_STAGE_OFF, blend the
-@@ -920,13 +1341,13 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -920,13 +1128,13 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  			display_mask_radius = corner_radius;
  		}
  		struct a6_blit sframe = frame;
@@ -531,7 +318,7 @@ index 087d387..8f923b1 100644
  			.dx = frame.dx, .dy = frame.dy, .dw = frame.dw, .dh = frame.dh,
  			.blend = true,
  		};
-@@ -939,7 +1360,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -939,7 +1147,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  					.src_w = DISPLAY_MASK_DIM, .src_h = DISPLAY_MASK_DIM, .src_pitch = DISPLAY_MASK_PITCH,
  					.sx = (corner & 1) * DISPLAY_MASK_SIDE, .sy = (corner >> 1) * DISPLAY_MASK_SIDE,
  					.sw = ext, .sh = ext,
@@ -540,7 +327,7 @@ index 087d387..8f923b1 100644
  					.dx = (corner & 1) ? frame.dx + frame.dw - ext : frame.dx,
  					.dy = (corner & 2) ? bottom : top,
  					.dw = ext, .dh = ext, .blend = true,
-@@ -951,10 +1372,12 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -951,10 +1159,12 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  			.src_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF,
  			.src_w = PANEL_W, .src_h = PANEL_H, .src_pitch = fb_pitch,
  			.sx = frame.dx, .sy = frame.dy, .sw = frame.dw, .sh = frame.dh,
@@ -555,7 +342,7 @@ index 087d387..8f923b1 100644
  	} else if (ext) {
  		if (display_mask_radius != corner_radius) {
  			display_mask_build(corner_radius, ext);
-@@ -970,7 +1393,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -970,7 +1180,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  		b.cy1 = bottom - 1;
  		n += a6_blit_ib(&gpu, &b, ib + n);
  		/* ... the corner rows to the stage ... */
@@ -564,7 +351,7 @@ index 087d387..8f923b1 100644
  		b.cy0 = top;
  		b.cy1 = top + ext - 1;
  		n += a6_blit_ib(&gpu, &b, ib + n);
-@@ -984,34 +1407,33 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -984,34 +1194,33 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  				.src_w = DISPLAY_MASK_DIM, .src_h = DISPLAY_MASK_DIM, .src_pitch = DISPLAY_MASK_PITCH,
  				.sx = (corner & 1) * DISPLAY_MASK_SIDE, .sy = (corner >> 1) * DISPLAY_MASK_SIDE,
  				.sw = ext, .sh = ext,
@@ -604,18 +391,18 @@ index 087d387..8f923b1 100644
  	int rc = present_wait_locked(k, "present");
  	if (rc == 0) {
  		a6_write(a6_pool_pa(&gpu, PRESENT_IB(k)), ib, 4ULL * n);
-@@ -1020,6 +1442,9 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -1020,6 +1229,9 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  		gpu_owner_locked(present_fence[k], 0);
  		rc = present_fence[k] ? 0 : -1;
  		present_next++;
-+		if (waited && rc == 0) {
-+			flip_queue_locked(t1, present_fence[k], target, fl, qi);	/* 0196 */
++		if (fl && rc == 0) {
++			flip_queue_locked(present_fence[k], target);	/* 0196 */
 +		}
  		/*
  		 * davinci (0158): CoreAnimation renders on the CPU there (no Metal client in the ring) and may draw the
  		 * next frame into this surface as soon as SwapEnd returns: a blit still queued would read a half-redrawn
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index b1cb71c..e4e0bbf 100644
+index b1cb71c..c949346 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -52,6 +52,9 @@ void sweet_gpu_panel_stride(uint32_t stride);
@@ -624,7 +411,7 @@ index b1cb71c..e4e0bbf 100644
  uint32_t sweet_gpu_panel_band(void);	/* davinci: bottom rows the GPU present leaves to the status band (0158) */
 +uintptr_t sweet_gpu_flip_prepare(void);	/* davinci (0196): page-flip twin of the panel memory (mapping) or 0 */
 +uintptr_t sweet_gpu_flip_front_kva(void);	/* the twin when it is on screen, else 0 */
-+void sweet_gpu_flip_to_panel0(void);	/* the panel memory back on screen (before a CPU copy) */
++void sweet_gpu_flip_stop(void);		/* flip off for the boot, panel memory back on screen (before a CPU copy) */
  void sweet_accel_mtl_summary(char *buf, size_t len);	/* SweetAccelerator.cpp (0159): "MTL2 <n> clients ..." */
  uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);	/* bsd/dev/sweet_ufs.c: console log ring */
  uint64_t sweet_log_position(void);
@@ -632,114 +419,55 @@ index b1cb71c..e4e0bbf 100644
  	bool          fDavinci;	/* davincigpu=1 */
  	uint32_t      fBand;		/* bottom rows no frame is copied into (sweet_gpu_panel_band) */
  	bool          fBandRedraw;	/* panel cleared: draw the band at the next tick */
-+	uintptr_t     fPixels1;	/* 0196: the page-flip twin (same rows), 0 = no flip: band, square, fade go to both */
++	uintptr_t     fPixels1;	/* 0196: the page-flip twin (same rows), 0 = no flip */
  	bool          fSquareDone;
  	uint64_t      fFirstSwapAbs;	/* first SwapEnd: the display server is up */
  	uint64_t      fTenSecAbs;
-@@ -389,10 +393,16 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -389,8 +393,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		}
  		IOLockUnlock(fb->fLock);
  		if (step <= 6) {
--			for (uint32_t y = 0; y < fb->fHeight; y++) {
++			uintptr_t px = sweet_gpu_flip_front_kva();	/* 0196: the buffer on screen */
++			px = px ? px : fb->fPixels;
+ 			for (uint32_t y = 0; y < fb->fHeight; y++) {
 -				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
--				for (uint32_t x = 0; x < fb->fWidth; x++) {
--					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
-+			for (uint32_t pb = 0; pb < 2; pb++) {	/* 0196: both buffers, whichever is on screen */
-+				uintptr_t px = pb ? fb->fPixels1 : fb->fPixels;
-+				if (px == 0) {
-+					continue;
-+				}
-+				for (uint32_t y = 0; y < fb->fHeight; y++) {
-+					volatile uint32_t *row = (volatile uint32_t *)(px + (uint64_t)y * fb->fRowBytes);
-+					for (uint32_t x = 0; x < fb->fWidth; x++) {
-+						row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
-+					}
++				volatile uint32_t *row = (volatile uint32_t *)(px + (uint64_t)y * fb->fRowBytes);
+ 				for (uint32_t x = 0; x < fb->fWidth; x++) {
+ 					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
  				}
- 			}
- 		}
-@@ -676,6 +686,7 @@ AppleCLCD::presentGPU(const uint8_t *rec)
- 		bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
- 		fGPU = true;
- 		fBandRedraw = true;
-+		fPixels1 = sweet_gpu_flip_prepare();	/* 0196: cleared twin, or 0 (copy present) */
- 		IOLockUnlock(fLock);
- 		IOLog("SWEET FB: frames now scaled to fit by the GPU (panel stride %u)\n", fRowBytes);
- 	}
-@@ -743,6 +754,7 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -743,6 +749,9 @@ AppleCLCD::present(const uint8_t *rec)
  	}
  	fLastPresentGPU = false;
  	fCpuPresents++;
-+	sweet_gpu_flip_to_panel0();	/* 0196: the CPU copy writes the panel memory */
++	if (fPixels1 != 0) {
++		sweet_gpu_flip_stop();	/* 0196: the CPU copy writes the panel memory */
++	}
  	fLastLayerMask = mask;
  	if (sweet_display_fit_w) {
  		sweet_display_fit_w = 0;        /* touch back to the crop mapping */
-@@ -1021,28 +1033,35 @@ AppleCLCD::drawBand(void)
- 		IOLockUnlock(fLock);
- 		return;
+@@ -1044,6 +1053,10 @@ AppleCLCD::drawBand(void)
+ 		sweet_band_text(fPixels, rb, 0, y, fWidth, stats, (uint32_t)strlen(stats), 2,
+ 		    SWEET_ARGB_WHITE);
  	}
--	uint32_t rb = fRowBytes, y = fHeight - fBand;
--	sweet_band_fill(fPixels, rb, 0, y, fWidth, fBand, SWEET_ARGB_BLACK);
--	y += 2;
--	for (uint32_t k = 0; k < SWEET_BAND_SMALL_LINES && y + 16 <= fHeight; k++, y += 16) {
--		if (line[k] != NULL) {
--			sweet_band_text(fPixels, rb, 0, y, fWidth, line[k], llen[k], 1, k == 0 ? c0 : SWEET_ARGB_GREY);
-+	uint32_t rb = fRowBytes;
-+	for (uint32_t pb = 0; pb < 2; pb++) {	/* 0196: the page-flip twin gets the same band */
-+		uintptr_t px = pb ? fPixels1 : fPixels;
-+		if (px == 0) {
-+			continue;
- 		}
--	}
--	y += 4;
--	const char *t = fBandText;
--	uint32_t len = (uint32_t)strlen(fBandText);
--	for (uint32_t k = 0; k < SWEET_BAND_BIG_LINES && len > 0 && y + 32 <= fHeight; k++, y += 32) {
--		uint32_t n = sweet_band_text(fPixels, rb, 0, y, fWidth, t, len, 2, color);
--		if (n == 0) {
--			break;
-+		uint32_t y = fHeight - fBand;
-+		sweet_band_fill(px, rb, 0, y, fWidth, fBand, SWEET_ARGB_BLACK);
-+		y += 2;
-+		for (uint32_t k = 0; k < SWEET_BAND_SMALL_LINES && y + 16 <= fHeight; k++, y += 16) {
-+			if (line[k] != NULL) {
-+				sweet_band_text(px, rb, 0, y, fWidth, line[k], llen[k], 1, k == 0 ? c0 : SWEET_ARGB_GREY);
-+			}
-+		}
-+		y += 4;
-+		const char *t = fBandText;
-+		uint32_t len = (uint32_t)strlen(fBandText);
-+		for (uint32_t k = 0; k < SWEET_BAND_BIG_LINES && len > 0 && y + 32 <= fHeight; k++, y += 32) {
-+			uint32_t n = sweet_band_text(px, rb, 0, y, fWidth, t, len, 2, color);
-+			if (n == 0) {
-+				break;
-+			}
-+			t += n;
-+			len -= n;
-+		}
-+		if (y + 32 <= fHeight) {
-+			sweet_band_text(px, rb, 0, y, fWidth, stats, (uint32_t)strlen(stats), 2,
-+			    SWEET_ARGB_WHITE);
- 		}
--		t += n;
--		len -= n;
--	}
--	if (y + 32 <= fHeight) {
--		sweet_band_text(fPixels, rb, 0, y, fWidth, stats, (uint32_t)strlen(stats), 2,
--		    SWEET_ARGB_WHITE);
- 	}
++	if (fPixels1 != 0) {	/* 0196: the same band in the page-flip twin (the GPU writes neither) */
++		uint64_t o = (uint64_t)(fHeight - fBand) * rb;
++		memcpy((void *)(fPixels1 + o), (const void *)(fPixels + o), (size_t)fBand * rb);
++	}
  	IOLockUnlock(fLock);
  }
-@@ -1053,6 +1072,9 @@ AppleCLCD::drawSquare(uint32_t argb)
- 	IOLockLock(fLock);
- 	if (!fPowerOff && fPixels != 0 && fWidth >= SWEET_SQUARE && fHeight > SWEET_SQUARE + fBand) {
- 		sweet_band_fill(fPixels, fRowBytes, 0, 0, SWEET_SQUARE, SWEET_SQUARE, argb);
-+		if (fPixels1 != 0) {	/* 0196 */
-+			sweet_band_fill(fPixels1, fRowBytes, 0, 0, SWEET_SQUARE, SWEET_SQUARE, argb);
-+		}
+ 
+@@ -1079,6 +1092,10 @@ AppleCLCD::statusTick(uint64_t count, uint64_t now)
  	}
- 	IOLockUnlock(fLock);
+ 	fSquareDone = true;
+ 	drawSquare(SWEET_ARGB_BLACK);
++	if (fGPU) {
++		fPixels1 = sweet_gpu_flip_prepare();	/* 0196: page flip from now on, the band in both buffers */
++		drawBand();
++	}
+ 	refreshBrightness();		/* the latest frame again over the square's place */
  }
-@@ -1720,7 +1742,8 @@ davinci_screen_source(uintptr_t *kva, uint32_t *w, uint32_t *h, uint32_t *pitch,
+ 
+@@ -1720,7 +1737,8 @@ davinci_screen_source(uintptr_t *kva, uint32_t *w, uint32_t *h, uint32_t *pitch,
  	if (fb == NULL || fb->fPixels == 0 || kva == NULL || w == NULL || h == NULL || pitch == NULL || flags == NULL) {
  		return -1;
  	}
