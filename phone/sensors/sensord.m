@@ -58,6 +58,7 @@
 #define MSGID_ON_CHANGE_CONFIG      514u
 #define MSGID_PHYS_CONFIG_EVENT     768u
 #define MSGID_PROX_EVENT            1024u
+#define MSGID_PROX_EVENT_RECURRENT  1028u
 #define MSGID_SENSOR_EVENT          1025u
 
 #define G_MS2                       9.80665
@@ -332,7 +333,7 @@ on_suid_event(const uint8_t *d, size_t n)
 	for (int s = 0; s < S_N; s++) {
 		if (strcmp(dt, s_type[s]) != 0) continue;
 		slog(2, "%s: SUID event, %u sensor(s)%s%016llx%016llx", s_type[s], nsuid,
-		    nsuid ? ", default " : " (none on this phone)", (unsigned long long)hi, (unsigned long long)lo);
+		    nsuid ? ", default " : " (none yet: drivers still probing, or no such sensor)", (unsigned long long)hi, (unsigned long long)lo);
 		if (nsuid == 0 || sens[s].have_suid) return;
 		sens[s].have_suid = true;
 		sens[s].suid_lo = lo;
@@ -418,7 +419,7 @@ on_sensor_event(int s, uint32_t msg_id, const uint8_t *d, size_t n)
 		if (s == S_PROX && z->nv > 0) {
 			z->prox_near = z->v[0] < 1.0 ? 1 : 0;     /* std event: distance (cm) / 0 = near */
 		}
-	} else if (msg_id == MSGID_PROX_EVENT && s == S_PROX) {
+	} else if ((msg_id == MSGID_PROX_EVENT || msg_id == MSGID_PROX_EVENT_RECURRENT) && s == S_PROX) {
 		while (pbr_next(&r, &f, &wt, &v, &x, &xn)) {
 			if (f == 1 && wt == 0) z->prox_near = (v == 1) ? 1 : 0;   /* SNS_PROXIMITY_EVENT_TYPE_NEAR = 1 */
 			if (f == 2 && wt == 0) z->prox_adc = (int)(int64_t)v;
@@ -482,7 +483,7 @@ on_client_event_msg(const uint8_t *d, size_t n)
 			}
 			if (s == S_N) { unknown_events++; continue; }
 			if (mid == MSGID_ATTR_EVENT && pl) on_attr_event(s, pl, pn);
-			else if (mid == MSGID_SENSOR_EVENT || mid == MSGID_PROX_EVENT) on_sensor_event(s, mid, pl ? pl : (const uint8_t *)"", pn);
+			else if (mid == MSGID_SENSOR_EVENT || mid == MSGID_PROX_EVENT || mid == MSGID_PROX_EVENT_RECURRENT) on_sensor_event(s, mid, pl ? pl : (const uint8_t *)"", pn);
 			else if (mid == MSGID_PHYS_CONFIG_EVENT) slog(1, "%s: physical config event (%zu B)", s_short[s], pn);
 			else if (mid == MSGID_ERROR_EVENT || mid == MSGID_FLUSH_EVENT) slog(2, "%s: msg %u (error/flush) %zu B", s_short[s], mid, pn);
 			else slog(1, "%s: msg %u, %zu B", s_short[s], mid, pn);
@@ -705,6 +706,17 @@ ios_gravity(double out[3])
 	for (int i = 0; i < 3; i++) out[i] = -sens[S_ACCEL].v[i] / G_MS2;
 }
 
+/* what an iPhone would call this pose (iOS gravity in g): flat, portrait, upside down, landscape */
+static const char *
+pose_name(const double g[3])
+{
+	if (fabs(g[0]) < 1e-6 && fabs(g[1]) < 1e-6 && fabs(g[2]) < 1e-6) return "no data";
+	if (g[2] < -0.8) return "face up (flat)";
+	if (g[2] > 0.8) return "face down";
+	if (fabs(g[1]) >= fabs(g[0])) return g[1] < 0 ? "portrait" : "portrait upside down";
+	return g[0] < 0 ? "landscape (gravity -x, turned 90)" : "landscape (gravity +x, turned 270)";
+}
+
 static id
 hid_make_event(int s)
 {
@@ -836,9 +848,9 @@ tick(void)
 		double g[3];
 		ios_gravity(g);
 		slog(t < 600 ? 2 : 1,
-		    "accel %+.2f %+.2f %+.2f m/s2 (iOS g %+.2f %+.2f %+.2f%s, %u ev, hid %u/%u, RI %llu us) gyro %+.3f %+.3f %+.3f rad/s (%u ev) "
+		    "accel %+.2f %+.2f %+.2f m/s2 (iOS g %+.2f %+.2f %+.2f%s = %s, %u ev, hid %u/%u, RI %llu us) gyro %+.3f %+.3f %+.3f rad/s (%u ev) "
 		    "light %.1f lux (%u ev) prox %s adc %d (%u ev) qmi resp %u/%u err, ind %u",
-		    sens[S_ACCEL].v[0], sens[S_ACCEL].v[1], sens[S_ACCEL].v[2], g[0], g[1], g[2], fake_active ? " FAKE" : "",
+		    sens[S_ACCEL].v[0], sens[S_ACCEL].v[1], sens[S_ACCEL].v[2], g[0], g[1], g[2], fake_active ? " FAKE" : "", pose_name(g),
 		    sens[S_ACCEL].events, sens[S_ACCEL].hid_dispatched, sens[S_ACCEL].hid_failed,
 		    (unsigned long long)sens[S_ACCEL].report_interval_us,
 		    sens[S_GYRO].v[0], sens[S_GYRO].v[1], sens[S_GYRO].v[2], sens[S_GYRO].events,
