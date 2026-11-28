@@ -5,7 +5,7 @@ name: adspd-davinci
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-son, davinci-son5]
+    branches: [davinci-son, davinci-son5, davinci-son6]
     paths:
       - "phone/adsp/**"
       - "phone/audio/**"
@@ -67,7 +67,7 @@ jobs:
           strings phone/adsp/out/adspd-davinci | grep -F 'audiomxd: %.230s'
           shasum -a 256 phone/adsp/out/adspd-davinci | tee phone/adsp/out/adspd-davinci.sha256
 
-      - name: Build HotAudio.driver (son6: Actuator IV input, lock-free zero time stamp, telemetry)
+      - name: "Build HotAudio.driver (son6 - Actuator IV input, lock-free zero time stamp, telemetry)"
         run: |
           sh phone/audio/build.sh 2>&1 | tee hotaudio-build.log
           if grep -F 'warning:' hotaudio-build.log; then echo "HotAudio.driver: compiler warnings"; exit 1; fi
