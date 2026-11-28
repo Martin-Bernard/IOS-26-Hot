@@ -29,6 +29,7 @@
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <time.h>
 #include <stdint.h>
 #include <pthread.h>
 #include "pmem.h"
@@ -874,22 +875,69 @@ int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, void *bu
 struct memlimit_properties { int32_t active; uint32_t active_attr; int32_t inactive; uint32_t inactive_attr; };
 
 /*
- * Boot-arg wlandcons=1 (wland auto only): mirror wland's own log lines on /dev/console, so each bring-up step
- * shows on the phone's screen console when nothing else (USB, SSH) reads /var/local/wland.log. All lines go to the
- * log file as before; the console gets the first 300 lines, then only failures and link milestones. The console fd
- * is non-blocking: a slow console drops lines instead of stalling the modem services.
+ * Boot-arg wlandcons=N (wland auto only): mirror some of wland's log lines on /dev/console, so the phone's screen
+ * console shows them when nothing else (USB, SSH) reads /var/local/wland.log. All lines go to the log file as
+ * before. The console fd is non-blocking: a slow console drops lines instead of stalling the modem services.
+ * - wlandcons=1: only the "WIFI " lines (a join asked, how it ended and where its time went, DHCP, en0's address,
+ *   the first DNS and TCP answers) and failures, each failure text (numbers aside) twice at most, 10 a minute at
+ *   most: every console line scrolls the whole panel on the CPU, and iOS draws on the same panel.
+ * - wlandcons=2: the first 300 lines, then failures and link milestones (bring-up diagnosis).
  */
-static int tee_log = -1, tee_cons = -1;
+static int tee_log = -1, tee_cons = -1, cons_mode;
+
+/* a line's text without its digits (stamps, counts, addresses): lines that differ only by numbers are one */
+static uint32_t line_key(const char *l)
+{
+	uint32_t h = 2166136261u;
+	for (; *l; l++)
+		if (*l < '0' || *l > '9')
+			h = (h ^ (uint8_t)*l) * 16777619u;
+	return h;
+}
 
 static int tee_keep(const char *l, unsigned lines)
 {
 	static const char *const keys[] = { "fail", "err", "fatal", "REFUSED", "mission", "ready", "join", "link", "DHCP" };
-	if (lines < 300)
-		return 1;
-	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
-		if (strstr(l, keys[i]))
+	static const char *const bad[] = { "fail", "FAIL", "fatal", "REFUSED", "error", "timeout", "TIMEOUT", "wrong", "lost" };
+	static uint32_t seen_key[64];
+	static uint8_t seen_times[64];
+	static unsigned seen_count, minute_lines;
+	static time_t minute;
+	if (cons_mode >= 2) {
+		if (lines < 300)
 			return 1;
-	return 0;
+		for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+			if (strstr(l, keys[i]))
+				return 1;
+		return 0;
+	}
+	int wifi = strstr(l, "] WIFI ") != NULL || !strncmp(l, "WIFI ", 5), failure = 0;
+	for (unsigned i = 0; !wifi && i < sizeof(bad) / sizeof(bad[0]); i++)
+		if (strstr(l, bad[i]))
+			failure = 1;
+	if (!wifi && !failure)
+		return 0;
+	time_t now = time(NULL);
+	if (now / 60 != minute) {
+		minute = now / 60;
+		minute_lines = 0;
+	}
+	if (wifi)
+		return minute_lines++ < 30;
+	uint32_t k = line_key(l);
+	unsigned i;
+	for (i = 0; i < seen_count && seen_key[i] != k; i++)
+		;
+	if (i == seen_count) {
+		if (seen_count == sizeof(seen_key) / sizeof(seen_key[0]))
+			return 0;			/* 64 different failures said: enough */
+		seen_key[seen_count++] = k;
+	}
+	if (seen_times[i] >= 2 || minute_lines >= 10)
+		return 0;
+	seen_times[i]++;
+	minute_lines++;
+	return 1;
 }
 
 static void *tee_main(void *arg)
@@ -948,7 +996,7 @@ static void cons_tee_start(void)
 	dup2(p[1], 1);
 	dup2(p[1], 2);
 	close(p[1]);
-	printf("wland: console mirror on (wlandcons=1)\n");
+	printf("wland: console mirror on (wlandcons=%d)\n", cons_mode);
 }
 
 static int auto_up(void)
@@ -987,7 +1035,9 @@ static int auto_up(void)
 		dup2(fileno(stdout), 2);
 	setvbuf(stdout, NULL, _IONBF, 0);
 	signal(SIGPIPE, SIG_IGN);
-	if (strstr(args, "wlandcons=1"))
+	const char *wc = strstr(args, "wlandcons=");
+	cons_mode = wc ? atoi(wc + 10) : 0;
+	if (cons_mode > 0)
 		cons_tee_start();
 	printf("wland auto: boot %ld, memory limit 2048 MB -> %d\n", (long)bt.tv_sec, mrc);
 	return up(0);
