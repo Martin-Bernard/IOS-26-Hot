@@ -14,10 +14,19 @@
  *     onto the fd (read()/write() then go to btd);
  *   - getsockopt/setsockopt(level 2 = SYSPROTO_CONTROL) on a marked fd -> 0 (TIOCGETA gives back the last TIOCSETA);
  *   - access("/dev/cu.bluetooth" | "/dev/uart.bluetooth") -> 0 (bluetoothd's main only tests that one exists);
- *   - constructor: BT_DEVICE_ADDRESS (bluetoothd crashes with "No bluetooth on this device." without an address:
- *     no 'bluetooth' node in our ADT) and BT_HCI_TRANSPORT (keeps it off the Skywalk path), unless already set.
- * Every step is one "btshim: ..." line on stderr; launchd points it at /dev/null, which kernel 0048 copies to the
- * console as "|bluetoothd| ..." / "|BlueTool| ..." when both names are in boot-arg sweetnull.
+ *   - constructor: BT_HCI_TRANSPORT (keeps it off the Skywalk path), unless already set.
+ *   - btshim 4, the BD address: bluetoothd crashes with "No bluetooth on this device." (brk #1) when its address
+ *     (6 bytes at 0x100b40aa0 in bluetoothd 26.5.2) is all zeroes. BT_DEVICE_ADDRESS does NOT work on a release
+ *     bluetoothd: main parses it with sscanf, then clears the 6 bytes right after (0x10011ffec/0x10011fff0, seen in
+ *     bt3: "Local address from ENV:..." then "Not a valid MAC address (all 00s)"), and the ENV path skips the
+ *     IORegistry lookup. So the constructor UNSETS BT_DEVICE_ADDRESS, and the IORegistry path is served here:
+ *     IOServiceNameMatching("marconi-bt" | "bluetooth") is remembered, IOServiceGetMatchingService on that dictionary
+ *     returns the registry root (a real object) when no such service exists, and IORegistryEntrySearchCFProperty /
+ *     IORegistryEntryCreateCFProperty(that entry, "local-mac-address") return the 6 bytes of btd's address
+ *     (/private/var/run/btd-hci.addr, else the ADT's mac-address-bluetooth0); other keys on it -> NULL (absent).
+ *     bluetoothd then logs "Got local-mac-address: ..." and sets BT_DEVICE_ADDRESS itself.
+ * Every step is one "BT: shim[pid name]: ..." line on stderr; launchd points it at /dev/null, which kernel 0048 copies
+ * to the console as "|bluetoothd| BT: shim..." / "|BlueTool| BT: shim..." when both names are in boot-arg sweetnull.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -32,6 +41,19 @@
 #include <sys/un.h>
 #include <termios.h>
 #include <unistd.h>
+#include <mach/mach.h>
+#include <CoreFoundation/CoreFoundation.h>
+
+/* IOKit (no IOKit headers in the iPhoneOS SDK: prototypes of IOKitLib.h) */
+typedef mach_port_t btshim_io_object_t;
+extern CFMutableDictionaryRef IOServiceNameMatching(const char *name);
+extern btshim_io_object_t IOServiceGetMatchingService(mach_port_t mainPort, CFDictionaryRef matching);
+extern CFTypeRef IORegistryEntrySearchCFProperty(btshim_io_object_t entry, const char *plane, CFStringRef key,
+						 CFAllocatorRef allocator, uint32_t options);
+extern CFTypeRef IORegistryEntryCreateCFProperty(btshim_io_object_t entry, CFStringRef key, CFAllocatorRef allocator,
+						 uint32_t options);
+extern btshim_io_object_t IORegistryGetRootEntry(mach_port_t mainPort);
+extern kern_return_t IOObjectRelease(btshim_io_object_t object);
 
 #define BTSHIM_SOCK "/private/var/run/btd-hci.sock"
 #define BTSHIM_ADDRFILE "/private/var/run/btd-hci.addr"
@@ -74,7 +96,7 @@ static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void say(const char *fmt, ...)
 {
 	char b[300];
-	int n = snprintf(b, sizeof(b), "btshim[%d %s]: ", getpid(), getprogname());
+	int n = snprintf(b, sizeof(b), "BT: shim[%d %s]: ", getpid(), getprogname());
 	va_list ap;
 	va_start(ap, fmt);
 	if (n > 0 && n < (int)sizeof(b))
@@ -225,28 +247,158 @@ static int my_close(int fd)
 }
 DYLD_INTERPOSE(my_close, close)
 
+/* ---- btshim 4: BD address through the IORegistry path of bluetoothd's FindLocalMacAddress ---- */
+static uint8_t g_addr[6];
+static char g_addr_s[24];
+static CFMutableDictionaryRef g_btdict;	/* last IOServiceNameMatching("marconi-bt" | "bluetooth") */
+static char g_btname[16];
+static btshim_io_object_t g_btsvc;	/* entry handed out for that matching (registry root) */
+static int g_btsvc_refs, g_n_match, g_n_prop;
+
+static int is_bt_service_name(const char *n)
+{
+	return n && (strcmp(n, "bluetooth") == 0 || strcmp(n, "marconi-bt") == 0);
+}
+
+static CFMutableDictionaryRef my_IOServiceNameMatching(const char *name)
+{
+	CFMutableDictionaryRef d = IOServiceNameMatching(name);
+	if (is_bt_service_name(name)) {
+		g_btdict = d;
+		strncpy(g_btname, name, sizeof(g_btname) - 1);
+		g_btname[sizeof(g_btname) - 1] = 0;
+	}
+	if (g_n_match++ < 12)
+		say("IOServiceNameMatching(\"%s\")%s", name ? name : "(null)",
+		    is_bt_service_name(name) ? " : bluetooth service, served by btshim if absent" : "");
+	return d;
+}
+DYLD_INTERPOSE(my_IOServiceNameMatching, IOServiceNameMatching)
+
+static btshim_io_object_t my_IOServiceGetMatchingService(mach_port_t port, CFDictionaryRef matching)
+{
+	int ours = matching && matching == (CFDictionaryRef)g_btdict;
+	if (ours)
+		g_btdict = NULL;
+	btshim_io_object_t r = IOServiceGetMatchingService(port, matching); /* consumes the dictionary */
+	if (!ours)
+		return r;
+	if (r) {
+		say("IOServiceGetMatchingService(\"%s\") -> 0x%x : a real service exists, left as is", g_btname, r);
+		return r;
+	}
+	r = IORegistryGetRootEntry(port);
+	if (r) {
+		g_btsvc = r;
+		g_btsvc_refs++;
+	}
+	say("IOServiceGetMatchingService(\"%s\") -> 0x%x (registry root standing for the absent service ; "
+	    "local-mac-address = %s)", g_btname, r, g_addr_s);
+	return r;
+}
+DYLD_INTERPOSE(my_IOServiceGetMatchingService, IOServiceGetMatchingService)
+
+static int key_is(CFStringRef key, char *buf, size_t bl)
+{
+	buf[0] = 0;
+	if (!key || CFGetTypeID(key) != CFStringGetTypeID())
+		return 0;
+	return CFStringGetCString(key, buf, (CFIndex)bl, kCFStringEncodingUTF8) ? 1 : 0;
+}
+
+static CFTypeRef served_property(const char *fn, btshim_io_object_t entry, CFStringRef key)
+{
+	char k[64];
+	key_is(key, k, sizeof(k));
+	if (strcmp(k, "local-mac-address") == 0) {
+		CFDataRef d = CFDataCreate(kCFAllocatorDefault, g_addr, 6);
+		say("%s(0x%x, \"local-mac-address\") -> %s (6 bytes)", fn, entry, g_addr_s);
+		return d;
+	}
+	if (g_n_prop++ < 12)
+		say("%s(0x%x, \"%s\") -> NULL (property absent from the served bluetooth service)", fn, entry, k);
+	return NULL;
+}
+
+static CFTypeRef my_IORegistryEntrySearchCFProperty(btshim_io_object_t entry, const char *plane, CFStringRef key,
+						    CFAllocatorRef alloc, uint32_t options)
+{
+	if (g_btsvc && entry == g_btsvc && g_btsvc_refs > 0)
+		return served_property("IORegistryEntrySearchCFProperty", entry, key);
+	return IORegistryEntrySearchCFProperty(entry, plane, key, alloc, options);
+}
+DYLD_INTERPOSE(my_IORegistryEntrySearchCFProperty, IORegistryEntrySearchCFProperty)
+
+static CFTypeRef my_IORegistryEntryCreateCFProperty(btshim_io_object_t entry, CFStringRef key, CFAllocatorRef alloc,
+						    uint32_t options)
+{
+	if (g_btsvc && entry == g_btsvc && g_btsvc_refs > 0)
+		return served_property("IORegistryEntryCreateCFProperty", entry, key);
+	return IORegistryEntryCreateCFProperty(entry, key, alloc, options);
+}
+DYLD_INTERPOSE(my_IORegistryEntryCreateCFProperty, IORegistryEntryCreateCFProperty)
+
+static kern_return_t my_IOObjectRelease(btshim_io_object_t o)
+{
+	if (g_btsvc && o == g_btsvc && g_btsvc_refs > 0 && --g_btsvc_refs == 0)
+		g_btsvc = 0;
+	return IOObjectRelease(o);
+}
+DYLD_INTERPOSE(my_IOObjectRelease, IOObjectRelease)
+
+static int hexn(char c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* "aa:bb:cc:dd:ee:ff" -> 6 bytes, nonzero; 0 if malformed */
+static int parse_addr(const char *t, uint8_t *o)
+{
+	unsigned nz = 0;
+	for (int i = 0; i < 6; i++) {
+		int h = hexn(t[3 * i]), l = hexn(t[3 * i + 1]);
+		if (h < 0 || l < 0 || (i < 5 && t[3 * i + 2] != ':'))
+			return 0;
+		o[i] = (uint8_t)(h << 4 | l);
+		nz |= o[i];
+	}
+	return nz != 0;
+}
+
 __attribute__((constructor)) static void btshim_init(void)
 {
 	char addr[24];
-	const char *from = "already in the environment";
-	if (!getenv("BT_DEVICE_ADDRESS")) {
-		strcpy(addr, BTSHIM_DEFADDR);
-		from = "default (ADT mac-address-bluetooth0)";
-		int fd = open(BTSHIM_ADDRFILE, O_RDONLY);
-		if (fd >= 0) {
-			char b[24];
-			ssize_t n = read(fd, b, 17);
-			close(fd);
-			if (n == 17 && b[2] == ':' && b[5] == ':' && b[14] == ':') {
-				memcpy(addr, b, 17);
-				addr[17] = 0;
+	const char *from = "default (ADT mac-address-bluetooth0)";
+	strcpy(addr, BTSHIM_DEFADDR);
+	int fd = open(BTSHIM_ADDRFILE, O_RDONLY);
+	if (fd >= 0) {
+		char b[24];
+		ssize_t n = read(fd, b, 17);
+		close(fd);
+		uint8_t t[6];
+		if (n == 17) {
+			b[17] = 0;
+			if (parse_addr(b, t)) {
+				memcpy(addr, b, 18);
 				from = BTSHIM_ADDRFILE " (written by btd)";
 			}
 		}
-		setenv("BT_DEVICE_ADDRESS", addr, 1);
+	}
+	if (!parse_addr(addr, g_addr)) {
+		strcpy(addr, BTSHIM_DEFADDR);
+		parse_addr(addr, g_addr);
+	}
+	strcpy(g_addr_s, addr);
+	/* release bluetoothd clears an address read from BT_DEVICE_ADDRESS (see the header): never leave it set */
+	const char *env = getenv("BT_DEVICE_ADDRESS");
+	char envw[64];
+	envw[0] = 0;
+	if (env) {
+		snprintf(envw, sizeof(envw), " ; BT_DEVICE_ADDRESS=%.20s removed", env);
+		unsetenv("BT_DEVICE_ADDRESS");
 	}
 	if (!getenv("BT_HCI_TRANSPORT"))
 		setenv("BT_HCI_TRANSPORT", BTSHIM_TRANSPORT, 1);
-	say("btshim 3 loaded: BT_DEVICE_ADDRESS=%s (%s), BT_HCI_TRANSPORT=%s", getenv("BT_DEVICE_ADDRESS"), from,
-	    getenv("BT_HCI_TRANSPORT"));
+	say("btshim 4 loaded: address %s from %s, served as IORegistry local-mac-address%s ; BT_HCI_TRANSPORT=%s", addr,
+	    from, envw, getenv("BT_HCI_TRANSPORT"));
 }

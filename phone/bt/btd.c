@@ -1873,7 +1873,7 @@ static void inject_shim(void)
 	ld(r);
 	ls(" (");
 	ld(n);
-	ls(" car. sur 511) : la librairie entre dans bluetoothd a sa prochaine relance (~10 s)");
+	ls(" car. sur 511) : la librairie entre dans bluetoothd a sa prochaine relance (~10 s) ; lignes |bluetoothd| BT: shim[...]");
 	lend();
 }
 
@@ -2014,7 +2014,8 @@ static int relay(void)
 	inject_shim();
 
 	u64 tsum = now_us() + 10000000;
-	u32 last = 0;
+	u64 t_ready = now_us(), t_wait = t_ready + 30000000;
+	u32 last = 0, n_wait = 0;
 	for (;;) {
 		int busy = 0;
 		unsigned n;
@@ -2123,6 +2124,18 @@ static int relay(void)
 				lend();
 			}
 		}
+		/* btd 4: say it when no client came (bluetoothd stopped before its transport: see |bluetoothd| lines) */
+		if (t > t_wait && n_wait < 8) {
+			t_wait = t + 30000000;
+			n_wait++;
+			if (!g_seq) {
+				lbegin();
+				ls("relais : aucun client depuis ");
+				ld((u32)((t - t_ready) / 1000000));
+				ls(" s (bluetoothd n a pas ouvert le transport : lire ses lignes |bluetoothd| BT: shim et l adresse)");
+				lend();
+			}
+		}
 		if (busy)
 			yield();
 	}
@@ -2144,7 +2157,7 @@ int main(int argc, char **argv)
 	if (baud_code((u32)obaud) < 0 || !hciflow)
 		obaud = 115200;
 	lbegin();
-	ls("btd davinci 3 (WCN3990 par UART QUP0 SE3, relais bluetoothd) : davincibt=");
+	ls("btd davinci 4 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 4) : davincibt=");
 	ld(en);
 	ls(", debit de travail ");
 	ld(obaud);
