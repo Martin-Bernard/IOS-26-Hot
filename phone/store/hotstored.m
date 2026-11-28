@@ -56,6 +56,8 @@ extern char **environ;
 #define MTL2_CLIENTS_PATH       "/private/var/local/mtl2-clients"
 #define APPFIX_LOG_PATH         "/private/var/local/appfix.log"
 #define MARKER_FILE             ".hotstore_installed"
+/* davinci (Mi 9T): presence of this file turns the Wi-Fi .ipa dropzone (:29172) on at boot */
+#define LAN_BOOT_FLAG           "/private/var/local/hotstore-lan-on"
 
 #ifndef CPU_SUBTYPE_ARM64E
 #define CPU_SUBTYPE_ARM64E      ((cpu_subtype_t)2)
@@ -76,6 +78,10 @@ static int g_lan_srv = -1;
 static void set_job(NSString *state, double progress, NSString *step, NSString *appName, NSString *bundleId, NSString *err)
 {
 	pthread_mutex_lock(&g_job_lock);
+	/* davinci: every job step goes to /var/local/hotstored.log (no other trace of an install on this phone) */
+	fprintf(stderr, "hotstored: job %s %.0f%% %s%s%s\n", state ? state.UTF8String : g_state.UTF8String,
+	    (progress >= 0.0 ? progress : g_progress) * 100.0, step ? step.UTF8String : "",
+	    (err.length > 0) ? " | error: " : "", (err.length > 0) ? err.UTF8String : "");
 	if (state) g_state = [state copy];
 	if (progress >= 0.0) g_progress = progress;
 	if (step) g_step = [step copy];
@@ -1510,6 +1516,33 @@ static NSString *current_wifi_ipv4(void)
 
 /* ---- Toggleable Wi-Fi LAN .ipa Dropzone (Port 29172) ---- */
 
+static NSDictionary *build_status_dict(void);
+
+static NSString *lan_query_param(NSString *uri, NSString *key)
+{
+	NSRange q = [uri rangeOfString:@"?"];
+	if (q.location == NSNotFound) return @"";
+	for (NSString *kv in [[uri substringFromIndex:q.location + 1] componentsSeparatedByString:@"&"]) {
+		NSRange eq = [kv rangeOfString:@"="];
+		if (eq.location == NSNotFound) continue;
+		if (![[kv substringToIndex:eq.location] isEqualToString:key]) continue;
+		NSString *v = [[kv substringFromIndex:eq.location + 1] stringByReplacingOccurrencesOfString:@"+" withString:@" "];
+		return [v stringByRemovingPercentEncoding] ?: @"";
+	}
+	return @"";
+}
+
+static void lan_send(int cfd, int status, NSString *ctype, NSData *body)
+{
+	char hdr[256];
+	int n = snprintf(hdr, sizeof(hdr),
+	    "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+	    status, status == 200 ? "OK" : (status == 409 ? "Conflict" : "Bad Request"), ctype.UTF8String,
+	    (unsigned long)body.length);
+	(void)write_all(cfd, hdr, (size_t)n);
+	if (body.length > 0) (void)write_all(cfd, body.bytes, body.length);
+}
+
 static void handle_lan_upload_client(int cfd)
 {
 	@autoreleasepool {
@@ -1550,6 +1583,45 @@ static void handle_lan_upload_client(int cfd)
 		NSArray<NSString *> *parts = [firstLine componentsSeparatedByString:@" "];
 		NSString *method = parts.count > 0 ? parts[0] : @"";
 		NSString *uri    = parts.count > 1 ? parts[1] : @"";
+
+		/* davinci: the PC can watch the installer (GET /status, same JSON as 127.0.0.1:29170/status) */
+		if ([method isEqualToString:@"GET"] && [uri hasPrefix:@"/status"]) {
+			NSData *body = [NSJSONSerialization dataWithJSONObject:build_status_dict() options:0 error:nil] ?: [NSData data];
+			lan_send(cfd, 200, @"application/json; charset=utf-8", body);
+			close(cfd);
+			return;
+		}
+
+		/* davinci: 1-step WebApp from the PC: POST /webapp?name=<name>&url=<http(s) url>[&ua=desktop] */
+		if ([method isEqualToString:@"POST"] && [uri hasPrefix:@"/webapp"]) {
+			NSString *name = lan_query_param(uri, @"name");
+			NSString *url = lan_query_param(uri, @"url");
+			NSString *ua = lan_query_param(uri, @"ua");
+			int st = 200;
+			NSString *msg = @"OK";
+			if (name.length == 0 || url.length < 8 || (![url hasPrefix:@"http://"] && ![url hasPrefix:@"https://"])) {
+				st = 400;
+				msg = @"name and http(s) url required";
+			} else {
+				pthread_mutex_lock(&g_job_lock);
+				if (g_busy) {
+					pthread_mutex_unlock(&g_job_lock);
+					st = 409;
+					msg = @"Another installation is already in progress";
+				} else {
+					g_busy = YES;
+					pthread_mutex_unlock(&g_job_lock);
+					fprintf(stderr, "hotstored: LAN webapp request '%s' -> %s\n", name.UTF8String, url.UTF8String);
+					set_job(@"extracting", 0.10, [NSString stringWithFormat:@"Creating %@ Web App...", name], name, @"", @"");
+					dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+						create_webapp_worker(name, url, ua.length > 0 ? ua : @"mobile", @"", @"");
+					});
+				}
+			}
+			lan_send(cfd, st, @"text/plain; charset=utf-8", [msg dataUsingEncoding:NSUTF8StringEncoding]);
+			close(cfd);
+			return;
+		}
 
 		if ([method isEqualToString:@"GET"]) {
 			static const char *html =
@@ -1617,6 +1689,8 @@ static void handle_lan_upload_client(int cfd)
 			free(ioBuf);
 			close(outFd);
 
+			fprintf(stderr, "hotstored: LAN upload %s: %llu of %llu bytes -> %s\n", rawName.UTF8String,
+			    (unsigned long long)written, (unsigned long long)contentLen, dstPath.UTF8String);
 			if (written == contentLen) {
 				pthread_mutex_lock(&g_job_lock);
 				if (!g_busy) {
@@ -1683,6 +1757,7 @@ static BOOL set_lan_upload_enabled(BOOL enable)
 	}
 	g_lan_srv = srv;
 	pthread_mutex_unlock(&g_lan_lock);
+	fprintf(stderr, "hotstored: LAN dropzone listening on 0.0.0.0:%d\n", HOTUPLOAD_PORT);
 
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 		for (;;) {
@@ -2124,6 +2199,24 @@ int main(int argc, char **argv)
 		chmod("/private/var/mobile/Downloads", 0777);
 
 		int moved = promote_staged_system_apps();
+
+		/* davinci (Mi 9T): no tap needed for the PC dropzone when the flag file exists */
+		if (access(LAN_BOOT_FLAG, F_OK) == 0) {
+			BOOL lanOk = set_lan_upload_enabled(YES);
+			fprintf(stderr, "hotstored: LAN dropzone at boot (%s) -> %s\n", LAN_BOOT_FLAG, lanOk ? "on" : "FAILED");
+			if (lanOk) {
+				dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+					for (int i = 0; i < 120; i++) {
+						NSString *ip = current_wifi_ipv4();
+						if (ip.length > 0) {
+							fprintf(stderr, "hotstored: LAN dropzone URL http://%s:%d (after %d s)\n", ip.UTF8String, HOTUPLOAD_PORT, i * 5);
+							break;
+						}
+						sleep(5);
+					}
+				});
+			}
+		}
 
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 			ensure_first_boot_registration(moved);
