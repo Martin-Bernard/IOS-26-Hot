@@ -1,0 +1,147 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 7c78f21..20c26aa 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -199,6 +199,12 @@ sweet_keys_init(void)
+ 		printf("SWEET KEYS: %s not confirmed enabled as input; volume-up withheld, PMIC unchanged\n",
+ 		    keys_gpio_name);
+ 		keys_gpio_apid = KEYS_NO_APID;
++	} else if (davinci && gok && !(gpio & 1u)) {
++		/* 0191: active low; reading "pressed" before anyone could press it = no pull-up or stuck line. A stuck
++		 * volume-up would be held for iOS forever (volume HUD, power+volume-up = screenshot): leave it out. */
++		printf("SWEET KEYS: %s reads pressed at start (rt=%#x): volume-up withheld, power + volume-down kept\n",
++		    keys_gpio_name, gpio);
++		keys_gpio_apid = KEYS_NO_APID;
+ 	} else {
+ 		printf("SWEET KEYS: polling every 20 ms: power + volume-down (PON %#x), volume-up (%s, dir %u)\n",
+ 		    KEYS_PON_RT, keys_gpio_name, dir);
+diff --git a/iokit/Kernel/arm/SweetAccelerator.cpp b/iokit/Kernel/arm/SweetAccelerator.cpp
+index fcda6ec..b568778 100644
+--- a/iokit/Kernel/arm/SweetAccelerator.cpp
++++ b/iokit/Kernel/arm/SweetAccelerator.cpp
+@@ -271,6 +271,7 @@ class SweetAcceleratorUserClient : public IOUserClient {
+ 	char fName[32];
+ 	bool fSystem;                   /* backboardd / SpringBoard: no pool cap, and the reserve is theirs */
+ 	bool fCapLogged;
++	uint32_t fFailLogged;            /* 0191: refused v2 calls logged for this client (at most 6) */
+ 	bool v2PoolAllowed(uint64_t len);
+ 
+ 	int addMemory(IOMemoryDescriptor *md, uint64_t *handle, uint64_t *va);
+@@ -539,11 +540,27 @@ SweetAcceleratorUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
+ 		void *o = args->structureOutputDescriptor == NULL ? args->structureOutput : NULL;
+ 		uint32_t osz = o != NULL ? args->structureOutputSize : 0;
+ 		IOReturn r;
+-		if (isz >= 8 && w[0] == SWEET_V2_TUNNEL) {
++		bool tunnel = isz >= 8 && w[0] == SWEET_V2_TUNNEL;
++		if (tunnel) {
+ 			r = w[1] == 0xffffffffu ? kIOReturnSuccess : v2Method(w[1], w + 2, isz - 8, o, &osz);
+ 		} else {
+ 			r = v2Method(selector, isz ? args->structureInput : NULL, isz, o, &osz);
+ 		}
++		if (r != kIOReturnSuccess && fFailLogged < 6) {
++			/* 0191: a refused call is a VK_ERROR_* in Turnip (OutOfMemory(Device) in the MTL2 line): name it */
++			const uint8_t *p = tunnel ? (const uint8_t *)(w + 2) : (const uint8_t *)args->structureInput;
++			uint32_t psz = tunnel ? isz - 8 : isz;
++			uint64_t a0 = 0, a1 = 0;
++			if (p != NULL && psz >= 8) {
++				memcpy(&a0, p, 8);
++			}
++			if (p != NULL && psz >= 16) {
++				memcpy(&a1, p + 8, 8);
++			}
++			fFailLogged++;
++			IOLog("SWEET MTL: v2 %s: method %u -> %#x (in %u bytes: %#llx %#llx; holds %llu MB, %llu MB of the pool free)\n",
++			    fName, tunnel ? w[1] : selector, r, psz, a0, a1, fPoolBytes >> 20, sweet_gpu_pool_avail() >> 20);
++		}
+ 		if (o != NULL) {
+ 			args->structureOutputSize = r == kIOReturnSuccess ? osz : 0;
+ 		}
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 9784c8c..0d1f167 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -39,6 +39,10 @@ private:
+ 	int fLastMode;
+ 	unsigned fDesignMah, fPolls, fLogged, fLastPercent;
+ 	int fLastFlags;
++	/* 0191 (davinci): last published reading, shown percentage (1000 = none yet) */
++	unsigned fShownPercent, fLastMv;
++	int fLastMa;
++	bool fLastExternal, fLastCapable, fLastCharging, fLastCurrentValid;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -100,6 +104,10 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fPolls = fLogged = 0;
+ 	fLastPercent = 1000;
+ 	fLastFlags = -1;
++	fShownPercent = 1000;
++	fLastMv = 0;
++	fLastMa = 0;
++	fLastExternal = fLastCapable = fLastCharging = fLastCurrentValid = false;
+ 	return true;
+ }
+ 
+@@ -370,12 +378,20 @@ SweetBattery::poll(void)
+ 	}
+ 	fPolls++;
+ 	if (!valid) {
++		/* 0191: one failed read after good ones (p1: poll 8, step 4, vraw 0) keeps the last reading; flipping to
++		 * 100 % / not charging for 30 s is what iOS would show. */
++		bool keep = fDesignMah == 4000 && fShownPercent <= 100;
+ 		if (fReal && fLogged < 40 && (fPolls <= 3 || fLastFlags != -2)) {
+ 			fLogged++;
+-			IOLog("SWEET BATTERY: poll %u: PMIC read stopped at step %u (type=%#x present=%#x vraw=%#x %umV); static fallback\n",
+-			    fPolls, step, type, present, rawVoltage, mv);
++			IOLog("SWEET BATTERY: poll %u: PMIC read stopped at step %u (type=%#x present=%#x vraw=%#x %umV); %s\n",
++			    fPolls, step, type, present, rawVoltage, mv, keep ? "last reading kept" : "static fallback");
+ 		}
+ 		fLastFlags = -2;
++		if (keep) {
++			publish(fShownPercent, fLastMv, fLastMa, fLastExternal, fLastCapable, fLastCharging, false, true,
++			    fLastCurrentValid);
++			return;
++		}
+ 		publish(100, 4200, 0, true, true, false, true, false, false);
+ 		return;
+ 	}
+@@ -408,16 +424,36 @@ SweetBattery::poll(void)
+ 		}
+ 		ocv = (unsigned)((int)mv - comp);
+ 	}
+-	unsigned percent = full ? 100 : estimatePercent(ocv);
++	unsigned raw = full ? 100 : estimatePercent(ocv);
++	/*
++	 * 0191 (davinci): the voltage curve swings with the load (p1: 56, 19, 45, 35, 42, 50 % in 2 min, -675 to +106 mA),
++	 * and a 19 % sample raised iOS's low battery alert over the Control Center gesture. A 4000 mAh pack cannot lose
++	 * or gain 1 % (40 mAh) in 30 s below 4.8 A: the shown percentage moves at most 1 point per poll.
++	 */
++	unsigned percent = raw;
++	if (fDesignMah == 4000 && fShownPercent <= 100 && !full) {
++		if (raw > fShownPercent + 1u) {
++			percent = fShownPercent + 1u;
++		} else if (raw + 1u < fShownPercent) {
++			percent = fShownPercent - 1u;
++		}
++	}
+ 	int flags = (external ? 1 : 0) | (charging ? 2 : 0) | (full ? 4 : 0);
+ 	if (fLogged < 200 && (fPolls <= 3 || percent != fLastPercent || flags != fLastFlags)) {
+ 		fLogged++;
+-		IOLog("SWEET BATTERY: poll %u: %u%% from %umV (ocv %umV, %dmA%s) usb=%#x path=%#x chg=%#x err=%#x temp=%#x -> external=%d charging=%d full=%d\n",
+-		    fPolls, percent, mv, ocv, ma, currentValid ? "" : " invalid", usb, path, charger, error,
++		IOLog("SWEET BATTERY: poll %u: %u%% (raw %u%%) from %umV (ocv %umV, %dmA%s) usb=%#x path=%#x chg=%#x err=%#x temp=%#x -> external=%d charging=%d full=%d\n",
++		    fPolls, percent, raw, mv, ocv, ma, currentValid ? "" : " invalid", usb, path, charger, error,
+ 		    temperature, external, charging, full);
+ 	}
+ 	fLastPercent = percent;
+ 	fLastFlags = flags;
++	fShownPercent = percent;
++	fLastMv = mv;
++	fLastMa = ma;
++	fLastExternal = external;
++	fLastCapable = capable;
++	fLastCharging = charging;
++	fLastCurrentValid = currentValid;
+ 	publish(percent, mv, ma, external, capable,
+ 	    charging, full, true, currentValid);
+ }
