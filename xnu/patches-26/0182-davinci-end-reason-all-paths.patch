@@ -1,0 +1,222 @@
+diff --git a/bsd/dev/sweet_files.c b/bsd/dev/sweet_files.c
+index 666c400..9dc1857 100644
+--- a/bsd/dev/sweet_files.c
++++ b/bsd/dev/sweet_files.c
+@@ -558,6 +558,7 @@ extern const char *davinci_wdt_summary(void);                   /* SweetPlatform
+ extern void sweet_log_flush_now(void);                          /* sweet_ufs.c */
+ extern uint32_t sweet_prevlog_size(void);                       /* sweet_ufs.c (0180) */
+ extern uint32_t sweet_prevlog_copy(uint64_t off, char *out, uint32_t max);
++extern const char *sweet_prevlog_reason(int full);              /* sweet_ufs.c (0182): why the boot before ended */
+ extern int sweet_ufs_read_part(const char *name, uint64_t off, uint8_t *dst, uint64_t len, uint64_t *part_bytes);
+ void davinci_netlog_start(void);
+ void davinci_netlog_band(char *buf, size_t len);
+@@ -867,9 +868,10 @@ nl_info(socket_t so)
+ 	const uint8_t *b = (const uint8_t *)&ip;
+ 	int w = snprintf(out, 4096,
+ 	    "uptime %u s\nnetlog %u.%u.%u.%u:%u en0, %u PC connections, %u open\nlog %llu bytes since boot\n"
+-	    "prevlog %u bytes\nwatchdog %s\nboot-args %s\n",
++	    "prevlog %u bytes\nprevious boot ended: %s\nwatchdog %s\nboot-args %s\n",
+ 	    nl_uptime_s(), b[0], b[1], b[2], b[3], nl_port, nl_auth, nl_live,
+-	    (unsigned long long)sweet_log_position(), sweet_prevlog_size(), davinci_wdt_summary(), PE_boot_args());
++	    (unsigned long long)sweet_log_position(), sweet_prevlog_size(), sweet_prevlog_reason(1), davinci_wdt_summary(),
++	    PE_boot_args());
+ 	nl_send_text(so, out, w > 0 ? MIN((uint32_t)w, 4095u) : 0u);
+ 	kfree_data(out, 4096);
+ }
+@@ -1054,6 +1056,11 @@ davinci_netlog_band(char *buf, size_t len)
+ 	} else {
+ 		snprintf(buf, len, "%s", w);
+ 	}
++	const char *prev = sweet_prevlog_reason(0);    /* 0182: why the boot before ended ("PREV no IPv4") */
++	size_t used = strlen(buf);
++	if (prev[0] != 0 && used < len) {
++		snprintf(buf + used, len - used, "%sPREV %s", used ? " | " : "", prev);
++	}
+ }
+ 
+ void
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 3601b1f..e80ef04 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -976,6 +976,106 @@ sweet_prevlog_copy(uint64_t off, char *out, uint32_t max)
+ 	return n;
+ }
+ 
++/*
++ * davinci (0182): every way back to fastboot (netlog FASTBOOT, the netlog timeouts, the watchdog's "no SpringBoard",
++ * a panic, a reboot or shutdown asked by iOS) first puts one line "DAVINCI END: <why>, <n> s after boot" in the
++ * ring, then the ring goes to disk. The next boot finds the last such line in the previous log (sweet_prevlog_read)
++ * and says, first thing in its own log and in the netlog status band: "DAVINCI PREV: the boot before ended: <why>".
++ * No such line = the boot before stopped with no warning (a hang then the watchdog bite, a long press, power cut):
++ * then the last line it wrote (at most ufslogsecs before the end) is quoted instead.
++ */
++void sweet_log_end_mark(const char *why);
++const char *sweet_prevlog_reason(int full);
++static char sweet_prev_text[176];
++static const char *sweet_prev_code = "";
++
++void
++sweet_log_end_mark(const char *why)
++{
++	char line[208];
++	uint64_t ms = mach_absolute_time() / 19200;   /* the clock of the ring's own time stamps */
++	int n = snprintf(line, sizeof(line), "\nDAVINCI END: %s, %llu s after boot\n", why != NULL ? why : "?", ms / 1000);
++	if (n > 0) {
++		sweet_log_append(line, MIN(n, (int)sizeof(line) - 1));
++	}
++}
++
++const char *
++sweet_prevlog_reason(int full)
++{
++	return full ? sweet_prev_text : sweet_prev_code;
++}
++
++#define SWEET_PREV_SCAN         (256u << 10)
++#define SWEET_PB(i)             sweet_prevlog[(sweet_prevlog_start + (i)) % SWEET_LOG_SIZE]
++
++/* Last occurrence of tag in the last SWEET_PREV_SCAN bytes of the previous log: offset just after it, or -1. */
++static int64_t
++sweet_prev_last(const char *tag)
++{
++	uint32_t tl = (uint32_t)strlen(tag), len = sweet_prevlog_len;
++	uint32_t from = len > SWEET_PREV_SCAN ? len - SWEET_PREV_SCAN : 0;
++	for (uint32_t i = len; i-- > from;) {
++		if (i + tl > len) {
++			continue;
++		}
++		uint32_t k = 0;
++		while (k < tl && SWEET_PB(i + k) == tag[k]) {
++			k++;
++		}
++		if (k == tl) {
++			return (int64_t)i + tl;
++		}
++	}
++	return -1;
++}
++
++/* Copies the previous log from off to the end of its line (printable bytes only) after prefix. */
++static void
++sweet_prev_copy(const char *prefix, uint32_t off)
++{
++	size_t w = strlcpy(sweet_prev_text, prefix, sizeof(sweet_prev_text));
++	for (uint32_t i = off; i < sweet_prevlog_len && w + 1 < sizeof(sweet_prev_text); i++) {
++		char c = SWEET_PB(i);
++		if (c == '\n' || c == 0) {
++			break;
++		}
++		sweet_prev_text[w++] = (c >= 0x20 && c < 0x7f) ? c : '?';
++	}
++	sweet_prev_text[w] = 0;
++}
++
++static void
++sweet_prev_find(void)
++{
++	int64_t at = sweet_prev_last("DAVINCI END: ");
++	if (at >= 0) {
++		sweet_prev_copy("", (uint32_t)at);
++		const char *t = sweet_prev_text;
++		sweet_prev_code = strncmp(t, "panic", 5) == 0 ? "panic" :
++		    strncmp(t, "netlog: no IPv4", 15) == 0 ? "no IPv4" :
++		    strncmp(t, "netlog: no PC", 13) == 0 ? "no PC" :
++		    strncmp(t, "netlog FASTBOOT", 15) == 0 ? "PC asked" :
++		    strncmp(t, "watchdog", 8) == 0 ? "WDT no SB" :
++		    strncmp(t, "reboot", 6) == 0 ? "iOS reboot" :
++		    strncmp(t, "shutdown", 8) == 0 ? "iOS off" : "end";
++	} else if ((at = sweet_prev_last("panic(")) >= 0) {
++		sweet_prev_copy("a panic with no end line: panic(", (uint32_t)at);
++		sweet_prev_code = "panic?";
++	} else {
++		/* the start of the last complete line */
++		uint32_t len = sweet_prevlog_len, end = len, i;
++		while (end > 0 && (SWEET_PB(end - 1) == '\n' || SWEET_PB(end - 1) == 0)) {
++			end--;
++		}
++		for (i = end; i > 0 && SWEET_PB(i - 1) != '\n' && end - i < 160; i--) {
++		}
++		sweet_prev_copy("no end line (a hang then the watchdog bite, a long press or a power cut); its last line: ", i);
++		sweet_prev_code = "hang?";
++	}
++	printf("DAVINCI PREV: the boot before ended: %s\n", sweet_prev_text);
++}
++
+ static void
+ sweet_prevlog_read(uint64_t base)
+ {
+@@ -997,6 +1097,8 @@ sweet_prevlog_read(uint64_t base)
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ 	if (err != 0 || memcmp(h.magic, "SWEETLOG", 8) != 0 || h.size != SWEET_LOG_SIZE || h.total == 0) {
+ 		printf("SWEET LOG: no previous boot's log at block 0x%llx (%d)\n", base, err);
++		strlcpy(sweet_prev_text, "no previous log on disk", sizeof(sweet_prev_text));
++		sweet_prev_code = "no log";
+ 		return;
+ 	}
+ 	char *ring = kalloc_data(SWEET_LOG_SIZE, Z_WAITOK);
+@@ -1024,6 +1126,7 @@ sweet_prevlog_read(uint64_t base)
+ 	sweet_prevlog = ring;
+ 	printf("SWEET LOG: previous boot's log kept for netlog PREVLOG: %u bytes (%llu written, flush %llu)\n",
+ 	    len, h.total, h.seq);
++	sweet_prev_find();              /* davinci (0182): why the boot before ended, first thing in this log */
+ }
+ 
+ /* Panic path only (interrupts off, other CPUs stopped): ring + header to disk, once; skipped if a transfer was on. */
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index ee2102d..d5a9709 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -168,6 +168,7 @@ extern "C" int davinci_proc_running(const char *name);	/* bsd/dev/sweet_files.c
+ extern "C" void davinci_netlog_start(void);		/* bsd/dev/sweet_files.c (0180) */
+ extern "C" void sweet_log_flush_now(void);		/* bsd/dev/sweet_ufs.c */
+ extern "C" void sweet_log_flush_panic(void);		/* bsd/dev/sweet_ufs.c (0180): ring to disk, once */
++extern "C" void sweet_log_end_mark(const char *why);	/* bsd/dev/sweet_ufs.c (0182): "DAVINCI END: <why>" */
+ 
+ #define DV_SPMI_CORE            0x0c440000UL
+ #define DV_SPMI_CFG             0x0c40a000UL
+@@ -341,8 +342,10 @@ dv_psci_reset(void)
+ extern "C" void
+ davinci_reset_to_fastboot(const char *why)
+ {
++	sweet_log_end_mark(why != NULL ? why : "fastboot asked");     /* 0182: read back at the next boot */
+ 	IOLog("DAVINCI FASTBOOT: %s: reason bootloader, then reset\n", why != NULL ? why : "asked");
+ 	(void)dv_set_reason();
++	sweet_log_flush_now();          /* 0182: the end line and the PMIC result reach the disk before the reset */
+ 	IOSleep(300);
+ 	dv_psci_reset();
+ }
+@@ -383,6 +386,7 @@ dv_halt_restart(unsigned int type)
+ 		if (dv_wdt != NULL) {
+ 			dv_wdt_arm(30);
+ 		}
++		sweet_log_end_mark("panic (its text is just above), 10 s on screen then fastboot");     /* 0182 */
+ 		sweet_log_flush_panic();        /* the panic text to disk: netlog PREVLOG at the next boot */
+ 		uint64_t end = mach_absolute_time() + dv_abs_10s;      /* the screen keeps the panic 10 s */
+ 		while (mach_absolute_time() < end) {
+@@ -390,6 +394,14 @@ dv_halt_restart(unsigned int type)
+ 		}
+ 	} else if (type != kPERestartCPU && type != kPEHaltCPU) {
+ 		return 0;
++	} else {
++		/* 0182: a reboot or shutdown asked by iOS writes its log too (it did not before) */
++		if (dv_wdt != NULL) {
++			dv_wdt_arm(30);         /* if the write hangs */
++		}
++		sweet_log_end_mark(type == kPERestartCPU ? "reboot asked by iOS (goes to fastboot)" :
++		    "shutdown asked by iOS (goes to fastboot)");
++		sweet_log_flush_panic();
+ 	}
+ 	if (dv_imem != 0) {
+ 		*(volatile uint32_t *)(dv_imem + DV_IMEM_RESTART) = DV_RESTART_BOOTLOADER;
+@@ -417,6 +429,10 @@ dv_wdt_thread(void *arg __unused)
+ 			dv_wdt_mode = 3;
+ 			IOLog("DAVINCI WDT: no SpringBoard %u s after boot (davinciwdtboot=%u): no more pets, "
+ 			    "the watchdog resets into fastboot within %u s\n", up, dv_wdt_boot_s, dv_wdt_bite_s);
++			char why[96];
++			snprintf(why, sizeof(why), "watchdog: no SpringBoard %u s after boot (davinciwdtboot), bite within %u s",
++			    up, dv_wdt_bite_s);
++			sweet_log_end_mark(why);        /* 0182 */
+ 			sweet_log_flush_now();
+ 		}
+ 		if (dv_wdt_mode != 3) {
