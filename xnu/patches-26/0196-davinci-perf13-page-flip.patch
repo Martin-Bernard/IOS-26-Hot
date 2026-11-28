@@ -22,7 +22,7 @@ index 44d0e48..83be79a 100644
  #define A6_CP_INDIRECT_BUFFER	0x3f
  #define A6_CP_EVENT_WRITE	0x46
 diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
-index 087d387..94ac7ec 100644
+index 087d387..9f78553 100644
 --- a/bsd/dev/sweet_gpu.c
 +++ b/bsd/dev/sweet_gpu.c
 @@ -43,6 +43,7 @@ extern void thread_deallocate(thread_t);
@@ -96,7 +96,7 @@ index 087d387..94ac7ec 100644
  
  static uint32_t display_mask_radius;
  static bool display_dim_built;
-@@ -850,6 +866,352 @@ display_mask_build(uint32_t r, uint32_t ext)
+@@ -850,6 +866,363 @@ display_mask_build(uint32_t r, uint32_t ext)
  	flush_dcache64((addr64_t)(uintptr_t)atlas, DISPLAY_MASK_PITCH * DISPLAY_MASK_DIM, FALSE);
  }
  
@@ -127,6 +127,7 @@ index 087d387..94ac7ec 100644
 +#define FLIP_LATCH_US	50000ULL
 +#define FLIP_POLL_US	250u
 +#define SSPP_SRC0_ADDR	0x14
++#define INTF1_FRAME_COUNT	(MDP + 0x6b800 + 0xac)	/* DSI0 interface (qcom,sde-intf-off/-type: dp dsi dsi dp) */
 +
 +static volatile bool flip_on;		/* twin mapped, pipe known, self-test passed, thread up, not given up */
 +static uint32_t flip_seq;		/* last flip queued (presents: fPresentLock, then sweet_gpu_lock) */
@@ -142,6 +143,7 @@ index 087d387..94ac7ec 100644
 +static volatile uint32_t flip_qh, flip_qt;	/* next entry for the thread / for the presents */
 +static LCK_MTX_DECLARE(flip_qlock, &sweet_gpu_grp);
 +static uint32_t flip_timeouts;
++static bool flip_fc;			/* INTF_1 frame counter counts: a flip is taken once it moved after the flush too */
 +static uint64_t flip_slot_abs, flip_5s_abs;
 +static uint64_t fst_win = ~0ULL, fst_n[2], fst_gpu[2], fst_wait[2], fst_taken, fst_taken_us, fst_late;
 +
@@ -192,10 +194,12 @@ index 087d387..94ac7ec 100644
 +		a6_wr(MDP + flip_pipe_off[i] + SSPP_SRC0_ADDR, flip_pipe_addr[i] + b * (uint32_t)FLIP_BUF_OFF);
 +	}
 +	a6_wr(CTL0_FLUSH, flip_flush);
++	/* frame count read after the flush: any frame start after it applied the flush (one frame more if one raced) */
++	uint32_t fc1 = flip_fc ? a6_rd(INTF1_FRAME_COUNT) : 0;
 +	uint64_t t0 = mach_absolute_time(), lim, ns;
 +	nanoseconds_to_absolutetime(FLIP_LATCH_US * 1000ULL, &lim);
 +	bool ok = true;
-+	while (a6_rd(CTL0_FLUSH) & flip_flush) {
++	while ((a6_rd(CTL0_FLUSH) & flip_flush) || (flip_fc && a6_rd(INTF1_FRAME_COUNT) == fc1)) {
 +		if (mach_absolute_time() - t0 > lim) {
 +			ok = false;
 +			break;
@@ -380,8 +384,13 @@ index 087d387..94ac7ec 100644
 +			why = "no mapping for the twin";
 +		}
 +	}
++	uint32_t fca = 0, fcb = 0;
 +	if (why == NULL) {
 +		bzero((void *)va, (size_t)FLIP_BUF_OFF);
++		fca = a6_rd(INTF1_FRAME_COUNT);
++		delay(50000);			/* 3 frames at 60 Hz */
++		fcb = a6_rd(INTF1_FRAME_COUNT);
++		flip_fc = fcb - fca >= 2 && fcb - fca <= 5;
 +		nanoseconds_to_absolutetime(2000000000ULL, &flip_slot_abs);
 +		nanoseconds_to_absolutetime(5000000000ULL, &flip_5s_abs);
 +		lck_mtx_lock(&sweet_gpu_lock);
@@ -401,8 +410,10 @@ index 087d387..94ac7ec 100644
 +		return 0;
 +	}
 +	printf("SWEET FLIP: on (davinciflip=%u%s): twin at 0x%llx, %u pipe(s), pipe %x SRC0_ADDR %x, ctl0 flush %x, "
-+	    "wait self-test OK\n", flip_arg, flip_arg == 2 ? ": A/B, flip then copy every 2 s" : "",
-+	    (unsigned long long)(A6_FB_PA + FLIP_BUF_OFF), flip_npipes, flip_pipe_off[0], flip_pipe_addr[0], flip_flush);
++	    "wait self-test OK, intf1 frames %u -> %u in 50 ms (%s)\n", flip_arg,
++	    flip_arg == 2 ? ": A/B, flip then copy every 2 s" : "", (unsigned long long)(A6_FB_PA + FLIP_BUF_OFF), flip_npipes,
++	    flip_pipe_off[0], flip_pipe_addr[0], flip_flush, fca, fcb,
++	    flip_fc ? "used: taken = flush done + a new frame" : "not counting: taken = flush done");
 +	return flip_kva1;
 +}
 +
@@ -449,7 +460,7 @@ index 087d387..94ac7ec 100644
  /*
   * Blit a mapped surface, scaled to fit and centred, into the panel memory
   * (rows of fb_pitch bytes). With corner_radius, the image gets continuous
-@@ -906,6 +1268,19 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -906,6 +1279,19 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  		dim = 255;
  	}
  	uint32_t n = 0;
@@ -469,7 +480,7 @@ index 087d387..94ac7ec 100644
  	if (dim > 0) {
  		/*
  		 * Tear-free AMOLED software dimming: scale into DISPLAY_STAGE_OFF, blend the
-@@ -920,13 +1295,13 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -920,13 +1306,13 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  			display_mask_radius = corner_radius;
  		}
  		struct a6_blit sframe = frame;
@@ -485,7 +496,7 @@ index 087d387..94ac7ec 100644
  			.dx = frame.dx, .dy = frame.dy, .dw = frame.dw, .dh = frame.dh,
  			.blend = true,
  		};
-@@ -939,7 +1314,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -939,7 +1325,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  					.src_w = DISPLAY_MASK_DIM, .src_h = DISPLAY_MASK_DIM, .src_pitch = DISPLAY_MASK_PITCH,
  					.sx = (corner & 1) * DISPLAY_MASK_SIDE, .sy = (corner >> 1) * DISPLAY_MASK_SIDE,
  					.sw = ext, .sh = ext,
@@ -494,7 +505,7 @@ index 087d387..94ac7ec 100644
  					.dx = (corner & 1) ? frame.dx + frame.dw - ext : frame.dx,
  					.dy = (corner & 2) ? bottom : top,
  					.dw = ext, .dh = ext, .blend = true,
-@@ -951,10 +1326,12 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -951,10 +1337,12 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  			.src_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF,
  			.src_w = PANEL_W, .src_h = PANEL_H, .src_pitch = fb_pitch,
  			.sx = frame.dx, .sy = frame.dy, .sw = frame.dw, .sh = frame.dh,
@@ -509,7 +520,7 @@ index 087d387..94ac7ec 100644
  	} else if (ext) {
  		if (display_mask_radius != corner_radius) {
  			display_mask_build(corner_radius, ext);
-@@ -970,7 +1347,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -970,7 +1358,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  		b.cy1 = bottom - 1;
  		n += a6_blit_ib(&gpu, &b, ib + n);
  		/* ... the corner rows to the stage ... */
@@ -518,7 +529,7 @@ index 087d387..94ac7ec 100644
  		b.cy0 = top;
  		b.cy1 = top + ext - 1;
  		n += a6_blit_ib(&gpu, &b, ib + n);
-@@ -984,34 +1361,33 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -984,34 +1372,33 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  				.src_w = DISPLAY_MASK_DIM, .src_h = DISPLAY_MASK_DIM, .src_pitch = DISPLAY_MASK_PITCH,
  				.sx = (corner & 1) * DISPLAY_MASK_SIDE, .sy = (corner >> 1) * DISPLAY_MASK_SIDE,
  				.sw = ext, .sh = ext,
@@ -558,7 +569,7 @@ index 087d387..94ac7ec 100644
  	int rc = present_wait_locked(k, "present");
  	if (rc == 0) {
  		a6_write(a6_pool_pa(&gpu, PRESENT_IB(k)), ib, 4ULL * n);
-@@ -1020,6 +1396,24 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -1020,6 +1407,24 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  		gpu_owner_locked(present_fence[k], 0);
  		rc = present_fence[k] ? 0 : -1;
  		present_next++;
