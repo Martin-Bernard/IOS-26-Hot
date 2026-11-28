@@ -51,6 +51,16 @@
  *     bluetoothd on the relay gets its 400 os_log lines again (bt7 read "launch 99").
  *   - btshim 9: os_log budget per format string (6 lines, 300 for states / power / stack / XPC / TCC / sessions /
  *     scanning) under 4000 information lines: bt8's 400 lines ran out before bluetoothd's stack started.
+ *   - btshim 10, Settings (btd 10 inserts the library into Preferences too): bt9 showed Settings frozen on its main list
+ *     right after the tap on Bluetooth. -[BTSDevicesController specifiers] (BluetoothSettings.bundle) asks
+ *     [[NRPairedDeviceRegistry sharedInstance] isPaired] when MobileGestalt says watch-companion; NanoRegistry then
+ *     waits for nanoregistryd in -[NRRegistryClient syncGrabRegistryWithReadBlock:] (dispatch_semaphore_wait FOREVER),
+ *     and nanoregistryd is not in our launchd.plist (tools/sweet-root-tweaks.py SKIP_LABELS): the main thread never
+ *     came back, so the pane never appeared and its CBCentralManager (main queue) never handled bluetoothd's
+ *     ReadyForTCC: no TCC Done, session "Unknown". In Preferences libbtshim 10 only: isPaired -> NO and
+ *     getPairedDevices -> empty (no Apple Watch can be paired here), os_log is left alone, and the IOKit part above
+ *     serves the absent "bluetooth" service so MobileBluetooth's BTSessionAttachWithQueue (IONameMatch marconi-bt /
+ *     bluetooth, else error 9) attaches BluetoothManager (device scanning, classic devices in "Other Devices").
  * Every step is one "BT: shim[pid name]: ..." line on stderr; launchd points it at /dev/null, which kernel 0048 copies
  * to the console as "|bluetoothd| BT: shim..." / "|BlueTool| BT: shim..." when both names are in boot-arg sweetnull.
  */
@@ -71,6 +81,11 @@
 #include <pthread.h>
 #include <dispatch/dispatch.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include <stdbool.h>
+#include <mach-o/loader.h>
+#include <objc/runtime.h>
+#include <objc/message.h>
 
 /* libxpc (prototypes of xpc/xpc.h and xpc/connection.h, C view: objects are opaque pointers) */
 typedef void *btshim_xpc_t;
@@ -134,6 +149,7 @@ struct bt_sockaddr_ctl {
 										 (const void *)(unsigned long)&_orig };
 
 static uint8_t g_mark[1024]; /* fd -> 1 = CTLIOCGINFO on a bluetooth uart control, 2 = connected to btd */
+static int g_pref; /* btshim 10: loaded into Preferences (Settings): os_log untouched, NanoRegistry answered */
 static struct termios g_tio;
 static int g_tio_set, g_n_access, g_n_sockopt;
 
@@ -583,7 +599,8 @@ static void oslog_line(const char *lvl, const char *fmt, const uint8_t *buf, uin
 
 static void my_os_log_impl(void *dso, void *log, uint8_t type, const char *format, uint8_t *buf, uint32_t size)
 {
-	oslog_line(type == 0x10 ? "E" : type == 0x11 ? "F" : type == 0x01 ? "i" : type == 0x02 ? "d" : "-", format, buf, size,
+	if (!g_pref)
+		oslog_line(type == 0x10 ? "E" : type == 0x11 ? "F" : type == 0x01 ? "i" : type == 0x02 ? "d" : "-", format, buf, size,
 		   __builtin_return_address(0));
 	_os_log_impl(dso, log, type, format, buf, size);
 }
@@ -592,7 +609,8 @@ DYLD_INTERPOSE(my_os_log_impl, _os_log_impl)
 static void my_os_log_error_impl(void *dso, void *log, uint8_t type, const char *format, uint8_t *buf,
 				 uint32_t size)
 {
-	oslog_line("E", format, buf, size, __builtin_return_address(0));
+	if (!g_pref)
+		oslog_line("E", format, buf, size, __builtin_return_address(0));
 	_os_log_error_impl(dso, log, type, format, buf, size);
 }
 DYLD_INTERPOSE(my_os_log_error_impl, _os_log_error_impl)
@@ -600,7 +618,8 @@ DYLD_INTERPOSE(my_os_log_error_impl, _os_log_error_impl)
 static void my_os_log_fault_impl(void *dso, void *log, uint8_t type, const char *format, uint8_t *buf,
 				 uint32_t size)
 {
-	oslog_line("F", format, buf, size, __builtin_return_address(0));
+	if (!g_pref)
+		oslog_line("F", format, buf, size, __builtin_return_address(0));
 	_os_log_fault_impl(dso, log, type, format, buf, size);
 }
 DYLD_INTERPOSE(my_os_log_fault_impl, _os_log_fault_impl)
@@ -666,6 +685,60 @@ static void count_runs(void)
 	g_runs = v + 1;
 }
 
+/* ---- btshim 10: Settings (Preferences) -- NanoRegistry answered here (nanoregistryd absent) ---- */
+static volatile int g_n_ispaired, g_n_getpaired, g_nr_done;
+
+static bool my_nr_isPaired(id self, SEL cmd)
+{
+	if (__sync_add_and_fetch(&g_n_ispaired, 1) <= 6)
+		say("-[NRPairedDeviceRegistry isPaired] -> NO here (nanoregistryd absent: Settings used to wait for it forever)");
+	return false;
+}
+
+static id my_nr_getPairedDevices(id self, SEL cmd)
+{
+	if (__sync_add_and_fetch(&g_n_getpaired, 1) <= 6)
+		say("-[NRPairedDeviceRegistry getPairedDevices] -> empty array here (nanoregistryd absent)");
+	return ((id(*)(id, SEL))objc_msgSend)((id)objc_getClass("NSArray"), sel_registerName("array"));
+}
+
+static int nr_patch(const char *how)
+{
+	if (g_nr_done)
+		return 1;
+	Class c = objc_getClass("NRPairedDeviceRegistry");
+	if (!c)
+		return 0;
+	Method m1 = class_getInstanceMethod(c, sel_registerName("isPaired"));
+	Method m2 = class_getInstanceMethod(c, sel_registerName("getPairedDevices"));
+	if (m1)
+		method_setImplementation(m1, (IMP)my_nr_isPaired);
+	if (m2)
+		method_setImplementation(m2, (IMP)my_nr_getPairedDevices);
+	g_nr_done = 1;
+	say("NanoRegistry answered here (%s): isPaired %s, getPairedDevices %s", how, m1 ? "replaced" : "ABSENT",
+	    m2 ? "replaced" : "ABSENT");
+	return 1;
+}
+
+static void nr_add_image(const struct mach_header *mh, intptr_t slide)
+{
+	if (!g_nr_done)
+		nr_patch("when NanoRegistry was loaded");
+}
+
+extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_header *mh, intptr_t vmaddr_slide));
+
+static void pref_init(void)
+{
+	g_pref = 1;
+	void *h = dlopen("/System/Library/PrivateFrameworks/NanoRegistry.framework/NanoRegistry", RTLD_NOW | RTLD_GLOBAL);
+	if (!h || !nr_patch("NanoRegistry loaded by libbtshim"))
+		_dyld_register_func_for_add_image(nr_add_image);
+	say("btshim 10 loaded in Settings: NanoRegistry %s ; \"bluetooth\" IOService served for BluetoothManager ; "
+	    "os_log untouched", g_nr_done ? "answered" : (h ? "loaded, class missing: waiting" : "not loaded yet: waiting"));
+}
+
 __attribute__((constructor)) static void btshim_init(void)
 {
 	char addr[24];
@@ -690,6 +763,11 @@ __attribute__((constructor)) static void btshim_init(void)
 		parse_addr(addr, g_addr);
 	}
 	strcpy(g_addr_s, addr);
+	/* btshim 10: in Settings, only the NanoRegistry answers and the served "bluetooth" IOService (no env changes) */
+	if (strcmp(getprogname(), "Preferences") == 0) {
+		pref_init();
+		return;
+	}
 	/* release bluetoothd clears an address read from BT_DEVICE_ADDRESS (see the header): never leave it set */
 	const char *env = getenv("BT_DEVICE_ADDRESS");
 	char envw[64];
@@ -702,7 +780,7 @@ __attribute__((constructor)) static void btshim_init(void)
 		setenv("BT_HCI_TRANSPORT", BTSHIM_TRANSPORT, 1);
 	if (strcmp(getprogname(), "bluetoothd") == 0)
 		count_runs();
-	say("btshim 9 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit + abort traced, "
+	say("btshim 10 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit + abort traced, "
 	    "os_log budget per format (6 / 300 lines, 4000 in all)",
 	    addr, from, envw, getenv("BT_HCI_TRANSPORT"), g_runs);
 }

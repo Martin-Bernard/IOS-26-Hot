@@ -39,6 +39,9 @@
  *      multi-core, 0xFE29 scan enable, still answered here) into the standard LE_Set_Ext_Scan_Parameters /
  *      LE_Set_Ext_Scan_Enable sent to the chip by btd itself: bluetoothd never sends the standard ones on a "mura"
  *      chip ("Scan With New Vsc : enabled"), so the WCN3990 never scanned (bt8: 0 LE advertising reports).
+ *  11. (version 10) also inserts libbtshim into Preferences (Settings): there libbtshim 10 only answers
+ *      -[NRPairedDeviceRegistry isPaired] (nanoregistryd is not in our launchd.plist, the Bluetooth pane waited for
+ *      it forever on the main thread: bt9) and serves the absent "bluetooth" IOService for BluetoothManager.
  * Boot-args: davincibt=0 (do nothing), davincibtdelay=N (seconds before starting, default 30),
  * davincibtrelay=0 (stop after stage 1, as btd 2), davincibtaddr=aa:bb:cc:dd:ee:ff (BD_ADDR to set),
  * davincibtfw=0 (never download the firmware), davincibtflow=0 (CTS ignored, stays at 115200),
@@ -2159,7 +2162,7 @@ static void inject_shim(void)
 			say("injection : libbtshim deja dans kern.exec_inject");
 			return;
 		}
-	const char *add = SHIM_LIB " bluetoothd BlueTool";
+	const char *add = SHIM_LIB " bluetoothd BlueTool Preferences";
 	unsigned al = (unsigned)slen(add);
 	if (n + 3 + al + 1 > 512) {
 		lbegin();
@@ -2338,7 +2341,7 @@ static int relay(void)
 	ls(path);
 	ls(" (0666) @");
 	ld(g_baud);
-	ls(" ; commandes fabricant simulees AVEC parametres de retour, sous-opcode 0xFCE9/0xFD23/0xFE2C/0xFE6E renvoye, scan Broadcom 0xFE37/0xFE29 traduit en scan LE standard pour la puce (btd 9), le reste vers la puce");
+	ls(" ; commandes fabricant simulees AVEC parametres de retour, sous-opcode 0xFCE9/0xFD23/0xFE2C/0xFE6E renvoye, scan Broadcom 0xFE37/0xFE29 traduit en scan LE standard pour la puce (btd 9), libbtshim aussi dans Reglages (btd 10), le reste vers la puce");
 	lend();
 	/* btd 8: the libbtshim launch counter. bt7 unlinked it here, but bluetoothd's sandbox cannot create or write
 	 * /private/var/run/btshim-runs (bt7 read "launch 99" = open failed: 40 os_log lines, the info lines after
@@ -2502,7 +2505,7 @@ int main(int argc, char **argv)
 	if (baud_code((u32)obaud) < 0 || !hciflow)
 		obaud = 115200;
 	lbegin();
-	ls("btd davinci 9 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 9 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcodes renvoyes, scan LE Broadcom traduit) : davincibt=");
+	ls("btd davinci 10 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 10 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcodes renvoyes, scan LE Broadcom traduit, libbtshim dans Reglages) : davincibt=");
 	ld(en);
 	ls(", debit de travail ");
 	ld(obaud);

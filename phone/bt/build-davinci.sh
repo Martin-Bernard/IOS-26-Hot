@@ -13,6 +13,7 @@ ls -la out/btd
 # btd 3: libbtshim.dylib, inserted by the kernel (kern.exec_inject, appended by btd) into bluetoothd and BlueTool:
 # their kernel-control HCI socket becomes a connection to btd's /private/var/run/btd-hci.sock (see btshim.c).
 # btshim 4 also serves the BD address as the IORegistry "local-mac-address" (IOKit + CoreFoundation interposed).
+# btshim 10 (btd 10 inserts it into Preferences too) answers NanoRegistry there through the ObjC runtime (-lobjc).
 SDK=$(xcrun --sdk iphoneos --show-sdk-path)
 if [ -e "$SDK/System/Library/Frameworks/IOKit.framework" ]; then
 	IOKIT="-framework IOKit"
@@ -24,7 +25,7 @@ else
 fi
 ../../work/userland/bin/ios-cc -O2 -Wall -Wextra -Wno-unused-parameter -dynamiclib \
 	-install_name /private/var/local/lib/libbtshim.dylib -Wl,-dead_strip -o out/libbtshim.dylib btshim.c \
-	-framework CoreFoundation $IOKIT
+	-framework CoreFoundation -lobjc $IOKIT
 strip -x out/libbtshim.dylib
 codesign -f -s - out/libbtshim.dylib 2>/dev/null
 ls -la out/libbtshim.dylib
