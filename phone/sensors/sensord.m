@@ -102,6 +102,7 @@ static dispatch_source_t src_rd, src_tm;
 static double fake_at = -1, fake_for = 0, fake_g[3] = { -1, 0, 0 };
 static double open_at = -1;
 static char open_app[128];
+static char hid_off[64];                 /* hid_off=light,prox : sensors read and logged but not given to iOS */
 static bool fake_active, opened;
 
 static double
@@ -677,6 +678,10 @@ static void
 hid_publish(int s)
 {
 	if (!c_virt || hid_svc[s]) return;
+	if (hid_off[0] && strstr(hid_off, s_short[s])) {
+		slog(2, "hid %s: not published (hid_off=%s in %s): values logged only", s_short[s], hid_off, CONF_PATH);
+		return;
+	}
 	id<SensVirtualService> v = [[c_virt alloc] init];
 	if (!v) {
 		slog(2, "hid %s: HIDVirtualEventService init returned nil (entitlement com.apple.private.hid.client.event-dispatch?)", s_short[s]);
@@ -777,10 +782,11 @@ conf_load(void)
 		sscanf(l, "fake_gravity=%lf,%lf,%lf", &fake_g[0], &fake_g[1], &fake_g[2]);
 		sscanf(l, "open_app_at=%lf", &open_at);
 		if (sscanf(l, "open_app=%127s", open_app) == 1) {}
+		if (sscanf(l, "hid_off=%63s", hid_off) == 1) {}
 	}
 	fclose(f);
-	slog(2, "test mode (%s): open '%s' at %.0f s, gravity (%.2f,%.2f,%.2f) g from %.0f s for %.0f s", CONF_PATH, open_app,
-	    open_at, fake_g[0], fake_g[1], fake_g[2], fake_at, fake_for);
+	slog(2, "conf %s: open '%s' at %.0f s, gravity (%.2f,%.2f,%.2f) g from %.0f s for %.0f s, HID off for '%s'", CONF_PATH, open_app,
+	    open_at, fake_g[0], fake_g[1], fake_g[2], fake_at, fake_for, hid_off);
 }
 
 static void
