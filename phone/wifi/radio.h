@@ -16,6 +16,7 @@ extern const uint8_t radio_mac[6];
 /* station: join SSID (passphrase, 64 hex digits = PMK, or "" for open); after the first scan */
 int radio_join(const char *ssid, const char *pass);
 int radio_join_result(void);	/* -1 while it runs, 0 joined, ENOTCONN joined then lost, else an errno */
+uint64_t radio_join_t0(void);	/* link_ms() when the last join was asked (0: none) */
 void radio_disconnect(void);	/* drop a joined link (tests the rejoin) */
 /* what scans heard, for wifid (flamewlan.c) */
 struct radio_bss {

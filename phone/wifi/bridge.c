@@ -11,7 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/sysctl.h>
 #include "flamewlan.h"
 #include "link.h"
@@ -114,10 +118,205 @@ static void bridge_status(uint16_t type, int32_t status)
 	bridge_send(type, &status, sizeof(status));
 }
 
+/*
+ * What iOS does with the link once it is up, read from the frames that pass here (nothing is changed): its DHCP
+ * (DISCOVER/REQUEST out, OFFER/ACK in: address, router, DNS, lease), the address it then puts on en0 (getifaddrs),
+ * its first DNS answer, its first TCP connection and the time server. A "WIFI " line each on the screen console
+ * (wland.c, wlandcons=1), with the time since the join was asked; the rest in the log only.
+ */
+static struct {
+	uint64_t link_ms, ack_ms, en0_next, summary_at;
+	unsigned discovers, requests, offers, acks, naks, out, in;
+	unsigned dns_q, dns_a, syn, synack, ntp_q, ntp_a, summaries;
+	uint32_t ip, mask, router, dns[2], lease;
+	int en0_said, dns_said, tcp_said, ntp_said, late_said;
+} nw;
+
+#define IPQ(a)	(unsigned)((a) >> 24), (unsigned)(((a) >> 16) & 0xff), (unsigned)(((a) >> 8) & 0xff), (unsigned)((a) & 0xff)
+
+static unsigned since_join(void)
+{
+	uint64_t t0 = radio_join_t0(), now = link_ms();
+	return t0 && now >= t0 ? (unsigned)(now - t0) : 0;
+}
+
+static uint32_t be32(const uint8_t *p)
+{
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static unsigned prefix_len(uint32_t mask)
+{
+	unsigned n = 0;
+	while (n < 32 && (mask & (0x80000000u >> n)))
+		n++;
+	return n;
+}
+
+static void watch_dhcp(const uint8_t *b, uint32_t n, int out)
+{
+	static const char *const names[] = { "?", "DISCOVER", "OFFER", "REQUEST", "DECLINE", "ACK", "NAK", "RELEASE", "INFORM" };
+	uint32_t mask = 0, router = 0, dns[2] = { 0, 0 }, lease = 0, server = 0;
+	int type = 0;
+	if (n < 240 || b[236] != 99 || b[237] != 130 || b[238] != 83 || b[239] != 99)
+		return;
+	for (uint32_t o = 240; o < n;) {
+		uint8_t c = b[o];
+		if (c == 0) {
+			o++;
+			continue;
+		}
+		if (c == 255 || o + 2 > n || o + 2u + b[o + 1] > n)
+			break;
+		uint8_t l = b[o + 1];
+		const uint8_t *v = b + o + 2;
+		if (c == 53 && l >= 1)
+			type = v[0];
+		else if (c == 1 && l >= 4)
+			mask = be32(v);
+		else if (c == 3 && l >= 4)
+			router = be32(v);
+		else if (c == 6 && l >= 4) {
+			dns[0] = be32(v);
+			dns[1] = l >= 8 ? be32(v + 4) : 0;
+		} else if (c == 51 && l >= 4)
+			lease = be32(v);
+		else if (c == 54 && l >= 4)
+			server = be32(v);
+		o += 2u + l;
+	}
+	uint32_t yiaddr = be32(b + 16);
+	printf("[%6llu] wifi +%u ms DHCP %s %s (address %u.%u.%u.%u, server %u.%u.%u.%u)\n", (unsigned long long)link_ms(),
+	       since_join(), names[type >= 1 && type <= 8 ? type : 0], out ? "sent" : "received", IPQ(yiaddr), IPQ(server));
+	if (out) {
+		nw.discovers += type == 1;
+		nw.requests += type == 3;
+		return;
+	}
+	if (type == 2) {
+		nw.offers++;
+	} else if (type == 6) {
+		nw.naks++;
+		printf("[%6llu] WIFI +%u ms DHCP NAK from %u.%u.%u.%u: the router refused the address asked\n",
+		       (unsigned long long)link_ms(), since_join(), IPQ(server));
+	} else if (type == 5) {
+		nw.acks++;
+		nw.ip = yiaddr;
+		nw.mask = mask;
+		nw.router = router;
+		nw.dns[0] = dns[0];
+		nw.dns[1] = dns[1];
+		nw.lease = lease;
+		nw.ack_ms = link_ms();
+		nw.en0_said = 0;
+		nw.en0_next = nw.ack_ms + 300;
+		printf("[%6llu] WIFI +%u ms DHCP ACK %u.%u.%u.%u/%u router %u.%u.%u.%u DNS %u.%u.%u.%u %u.%u.%u.%u lease %u s"
+		       " (%u DISCOVER, %u REQUEST, %u ms after the link)\n", (unsigned long long)nw.ack_ms, since_join(), IPQ(yiaddr),
+		       prefix_len(mask), IPQ(router), IPQ(dns[0]), IPQ(dns[1]), lease, nw.discovers, nw.requests,
+		       nw.link_ms ? (unsigned)(nw.ack_ms - nw.link_ms) : 0);
+	}
+}
+
+/* an Ethernet II frame out (from en0) or in (to en0) */
+static void watch(const uint8_t *e, uint32_t len, int out)
+{
+	if (out)
+		nw.out++;
+	else
+		nw.in++;
+	if (len < 14 + 20 + 8 || e[12] != 0x08 || e[13] != 0x00 || (e[14] >> 4) != 4)
+		return;
+	const uint8_t *ip = e + 14;
+	uint32_t ihl = (ip[0] & 0xfu) * 4u;
+	if (ihl < 20 || len < 14 + ihl + 8)
+		return;
+	const uint8_t *l4 = ip + ihl;
+	uint32_t l4len = len - 14 - ihl, src = be32(ip + 12), dst = be32(ip + 16);
+	uint16_t sport = (uint16_t)(l4[0] << 8 | l4[1]), dport = (uint16_t)(l4[2] << 8 | l4[3]);
+	int off_link = nw.mask && ((out ? dst : src) & nw.mask) != (nw.ip & nw.mask);
+	if (ip[9] == 17) {
+		if (out && sport == 68 && dport == 67) {
+			watch_dhcp(l4 + 8, l4len - 8, 1);
+		} else if (!out && sport == 67 && dport == 68) {
+			watch_dhcp(l4 + 8, l4len - 8, 0);
+		} else if (out && dport == 53) {
+			nw.dns_q++;
+		} else if (!out && sport == 53) {
+			nw.dns_a++;
+			if (!nw.dns_said) {
+				nw.dns_said = 1;
+				printf("[%6llu] WIFI +%u ms DNS works: first answer from %u.%u.%u.%u (%u question(s) so far)\n",
+				       (unsigned long long)link_ms(), since_join(), IPQ(src), nw.dns_q);
+			}
+		} else if (out && dport == 123) {
+			nw.ntp_q++;
+		} else if (!out && sport == 123) {
+			nw.ntp_a++;
+			if (!nw.ntp_said) {
+				nw.ntp_said = 1;
+				printf("[%6llu] WIFI +%u ms a time server (NTP %u.%u.%u.%u) answered: the clock can be set\n",
+				       (unsigned long long)link_ms(), since_join(), IPQ(src));
+			}
+		}
+	} else if (ip[9] == 6 && l4len >= 14) {
+		uint8_t fl = l4[13];
+		if (out && (fl & 0x12) == 0x02) {
+			nw.syn++;
+		} else if (!out && (fl & 0x12) == 0x12) {
+			nw.synack++;
+			if (!nw.tcp_said) {
+				nw.tcp_said = 1;
+				printf("[%6llu] WIFI +%u ms TCP works: first answer from %u.%u.%u.%u port %u%s (%u connection(s) asked)\n",
+				       (unsigned long long)link_ms(), since_join(), IPQ(src), sport,
+				       off_link ? ", through the router: default route OK" : " (on the local network)", nw.syn);
+			}
+		}
+	}
+}
+
+/* from bridge_poll: en0's address once the ACK is in, the late DHCP, the traffic summary */
+static void watch_poll(void)
+{
+	uint64_t now = link_ms();
+	if (nw.ack_ms && !nw.en0_said && now >= nw.en0_next) {
+		struct ifaddrs *list = NULL;
+		uint32_t have = 0;
+		nw.en0_next = now + 500;
+		if (getifaddrs(&list) == 0) {
+			for (struct ifaddrs *i = list; i; i = i->ifa_next)
+				if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && !strcmp(i->ifa_name, "en0"))
+					have = ntohl(((const struct sockaddr_in *)(const void *)i->ifa_addr)->sin_addr.s_addr);
+			freeifaddrs(list);
+		}
+		if (have == nw.ip) {
+			nw.en0_said = 1;
+			printf("[%6llu] WIFI +%u ms en0 has %u.%u.%u.%u: iOS took the lease (%u ms after the ACK)\n",
+			       (unsigned long long)now, since_join(), IPQ(have), (unsigned)(now - nw.ack_ms));
+		} else if (now > nw.ack_ms + 10000) {
+			nw.en0_said = 1;
+			printf("[%6llu] WIFI en0 has %u.%u.%u.%u, not the %u.%u.%u.%u of the ACK, 10 s after it\n",
+			       (unsigned long long)now, IPQ(have), IPQ(nw.ip));
+		}
+	}
+	if (nw.link_ms && !nw.acks && !nw.late_said && now > nw.link_ms + 20000) {
+		nw.late_said = 1;
+		printf("[%6llu] WIFI no DHCP ACK 20 s after the link came up (%u DISCOVER, %u REQUEST sent, %u OFFER, %u NAK received)\n",
+		       (unsigned long long)now, nw.discovers, nw.requests, nw.offers, nw.naks);
+	}
+	if (nw.ack_ms && nw.summaries < 2 && now >= nw.ack_ms + (nw.summaries ? 300000u : 60000u)) {
+		nw.summaries++;
+		printf("[%6llu] WIFI %u s after the ACK: DNS %u questions / %u answers, TCP %u asked / %u answered, NTP %u/%u, "
+		       "frames %u out / %u in\n", (unsigned long long)now, (unsigned)((now - nw.ack_ms) / 1000), nw.dns_q, nw.dns_a,
+		       nw.syn, nw.synack, nw.ntp_q, nw.ntp_a, nw.out, nw.in);
+	}
+}
+
 static void bridge_rx(const uint8_t *frame, uint32_t len)
 {
-	if (len <= FW_FRAME_MAX)
+	if (len <= FW_FRAME_MAX) {
+		watch(frame, len, 0);
 		bridge_send(FW_RX, frame, len);
+	}
 }
 
 static void bridge_link(int up)
@@ -127,6 +326,12 @@ static void bridge_link(int up)
 	l.up = (uint8_t)(up != 0);
 	l.ssid_len = (uint8_t)radio_ssid(l.ssid, l.bssid);
 	printf("[%6llu] bridge: link %s '%.*s'\n", (unsigned long long)link_ms(), up ? "up" : "down", l.ssid_len, l.ssid);
+	if (up) {
+		memset(&nw, 0, sizeof(nw));	/* a new link: its own DHCP, DNS, TCP */
+		nw.link_ms = link_ms();
+	} else {
+		nw.link_ms = 0;
+	}
 	bridge_send(FW_LINK, &l, sizeof(l));
 }
 
@@ -226,9 +431,12 @@ static void on_join(const struct fw_join *j)
 	}
 	if (radio_joined())
 		radio_disconnect();
+	int scanning_now = radio_scanning();
 	int r = radio_join(ssid, pass);
-	printf("[%6llu] bridge: join '%s' (%s) -> %d\n", (unsigned long long)link_ms(), ssid,
-	       j->key_kind == FW_KEY_PMK ? "PMK" : j->key_kind == FW_KEY_PASSPHRASE ? "passphrase" : "open", r);
+	memset(pass, 0, sizeof(pass));
+	printf("[%6llu] WIFI join '%s' asked by wifid (%s)%s -> %d\n", (unsigned long long)link_ms(), ssid,
+	       j->key_kind == FW_KEY_PMK ? "PMK" : j->key_kind == FW_KEY_PASSPHRASE ? "passphrase" : "open",
+	       scanning_now ? ", a scan is running: the join starts after it" : "", r);
 	if (r) {
 		bridge_status(FW_JOIN_DONE, r);
 		return;
@@ -298,12 +506,14 @@ void bridge_poll(void)
 			bridge_status(FW_LEFT, 0);
 			break;
 		case FW_TX:
+			watch(p, h.len, 1);
 			radio_tx_ether(p, h.len);
 			break;
 		default:
 			break;
 		}
 	}
+	watch_poll();
 	uint64_t now = link_ms();
 	if (scan_pending && (radio_scans() > scans_at || now > scan_deadline)) {
 		scan_pending = 0;
@@ -314,6 +524,8 @@ void bridge_poll(void)
 		if (r != -1 || now > join_deadline) {
 			join_pending = 0;
 			bridge_status(FW_JOIN_DONE, r == -1 ? ETIMEDOUT : r);
+			if (r == -1)
+				printf("[%6llu] WIFI join timed out for the kernel (35 s): told wifid\n", (unsigned long long)now);
 		}
 	}
 }

@@ -1250,6 +1250,35 @@ static uint32_t tx_sent, tx_done, tx_fail, rx_up;
 void (*radio_rx_hook)(const uint8_t *frame, uint32_t len);
 void (*radio_link_hook)(int up);
 
+/*
+ * Each join step stamped (link_ms) from the moment it was asked, for one line when it ends: where a slow join
+ * spends its time. Lines that start with "WIFI " go to the screen console too (wland.c, wlandcons=1).
+ */
+static uint64_t s_t0, s_t_begin, s_t_auth, s_t_assoc, s_t_m1, s_t_m3, s_t_keys;
+static int s_scan_at_ask, s_keys_pending;
+static uint32_t s_auth_tries, s_assoc_tries;
+/*
+ * davinci: once the keys are in, the link is said up only LINK_SETTLE_MS later. The key installs are WMI commands
+ * the firmware takes in its own time, and the access point authorizes the port once message 4 is in: iOS's first
+ * DHCP DISCOVER, sent the moment the link is up, was lost (the author's measure: DHCP 4 s, the retry 2 s later
+ * working), and every second of it shows as a join that "turns" in Settings.
+ */
+#ifdef WLAND_BOARD_DAVINCI
+#define LINK_SETTLE_MS	150
+#else
+#define LINK_SETTLE_MS	0
+#endif
+
+uint64_t radio_join_t0(void)
+{
+	return s_t0;
+}
+
+static unsigned since_t0(uint64_t t)
+{
+	return t && s_t0 && t >= s_t0 ? (unsigned)(t - s_t0) : 0;
+}
+
 static uint8_t *put_mac(uint8_t *p, const uint8_t *mac) { memset(p, 0, 8); memcpy(p, mac, 6); return p + 8; }
 
 static uint8_t *w_channel(uint8_t *p, uint32_t freq)
@@ -1610,16 +1639,29 @@ static void w_teardown(void)
 		w_link(0);
 	s_state = S_IDLE;
 	s_ptk_set = 0;
+	s_keys_pending = 0;
 }
+
+static const char *const state_name[] = { "idle", "vdev start", "auth", "assoc", "4-way", "up" };
 
 static void w_join_end(int result)
 {
+	uint64_t now = link_ms();
+	s_keys_pending = 0;
 	if (result) {
 		LOG("join: failed (%s) in state %u", strerror(result), s_state);
+		/* (the step it stopped at, the tries, how many EAPOL 1/4 came: a wrong password is 1/4 again and again) */
+		printf("[%6llu] WIFI join '%.*s' FAILED (%s) at %s after %u ms: auth tries %u, assoc tries %u, EAPOL 1/4 seen %u\n",
+		       (unsigned long long)now, (int)s_ssid_len, s_ssid, strerror(result), state_name[s_state <= S_UP ? s_state : 0],
+		       since_t0(now), s_auth_tries, s_assoc_tries, s_msg1s);
 		w_teardown();
 	} else {
 		s_state = S_UP;
 		LOG("*** joined '%.*s' ***", (int)s_ssid_len, s_ssid);
+		printf("[%6llu] WIFI join '%.*s' OK in %u ms: start +%u%s, auth +%u, assoc +%u, EAPOL 1/4 +%u, 3/4 +%u, keys +%u, link +%u\n",
+		       (unsigned long long)now, (int)s_ssid_len, s_ssid, since_t0(now), since_t0(s_t_begin),
+		       s_scan_at_ask ? " (after a scan)" : "", since_t0(s_t_auth), since_t0(s_t_assoc), since_t0(s_t_m1),
+		       since_t0(s_t_m3), since_t0(s_t_keys), since_t0(now));
 		w_link(1);
 	}
 	s_result = result;
@@ -1667,8 +1709,13 @@ static void w_join_begin(void)
 		dtim = tim[3];
 	s_msg1s = 0;
 	s_start_resp = 0;
+	s_keys_pending = 0;
+	s_t_begin = link_ms();
+	s_t_auth = s_t_assoc = s_t_m1 = s_t_m3 = s_t_keys = 0;
+	s_auth_tries = s_assoc_tries = 0;
 	LOG("join: '%.*s' %02x:%02x:%02x:**:**:** %u MHz %d dBm %s", (int)s_ssid_len, s_ssid, s_bssid[0], s_bssid[1],
 	    s_bssid[2], s_freq, bss[best].rssi, s_rsn ? "WPA2" : "open");
+	LOG("wifi +%u ms: join begins%s", since_t0(s_t_begin), s_scan_at_ask ? " (after the scan that was running)" : "");
 	w_ps_off();
 	if (w_vdev_start(s_freq, bcn, dtim)) {
 		w_join_end(EIO);
@@ -1686,20 +1733,23 @@ static void sta_mgmt_rx(const uint8_t *f, uint32_t len)
 	uint16_t v = (uint16_t)(f[24] | f[25] << 8);
 	if (fc == FC_AUTH && s_state == S_AUTH && len >= 30 && f[26] == 2) {
 		v = (uint16_t)(f[28] | f[29] << 8);
-		LOG("join: auth reply status %u", v);
+		s_t_auth = link_ms();
+		LOG("join: auth reply status %u (+%u ms, try %u)", v, since_t0(s_t_auth), s_auth_tries);
 		if (v) {
 			w_join_end(ECONNREFUSED);
 			return;
 		}
 		s_state = S_ASSOC;
 		s_tries = 1;
+		s_assoc_tries = 1;
 		w_build_assoc_req();
 		w_mgmt_tx(s_assoc_req, s_assoc_req_len);
 		s_deadline = link_ms() + 400;
 	} else if (fc == FC_ASSOC_RESP && s_state == S_ASSOC && len >= 30) {
 		v = (uint16_t)(f[26] | f[27] << 8);
 		s_aid = (uint32_t)(f[28] | f[29] << 8) & 0x3fff;
-		LOG("join: assoc reply status %u aid %u", v, s_aid);
+		s_t_assoc = link_ms();
+		LOG("join: assoc reply status %u aid %u (+%u ms, try %u)", v, s_aid, since_t0(s_t_assoc), s_assoc_tries);
 		if (v) {
 			w_join_end(ECONNREFUSED);
 			return;
@@ -1814,6 +1864,8 @@ static void w_eapol_rx(const uint8_t *e, size_t elen)
 			w_join_end(EAUTH);
 			return;
 		}
+		if (!s_t_m1)
+			s_t_m1 = link_ms();
 		s_replay = replay;
 		memcpy(s_anonce, k + 13, 32);
 		arc4random_buf(s_snonce, 32);
@@ -1826,7 +1878,7 @@ static void w_eapol_rx(const uint8_t *e, size_t elen)
 		memcpy(data + 44, nmin ? s_snonce : s_anonce, 32);
 		prf(s_pmk, 32, "Pairwise key expansion", data, sizeof(data), s_ptk, 48);
 		w_eapol_send(0x010a, s_snonce, s_rsn_ie, sizeof(s_rsn_ie));
-		LOG("wpa: message 1 -> message 2 sent");
+		LOG("wpa: message 1 -> message 2 sent (+%u ms, %u time(s))", since_t0(link_ms()), s_msg1s);
 		return;
 	}
 	if (pairwise && ack && has_mic && install) {
@@ -1836,6 +1888,14 @@ static void w_eapol_rx(const uint8_t *e, size_t elen)
 			w_join_end(EAUTH);
 			return;
 		}
+		if (s_ptk_set) {
+			/* message 3 again while the link settles (our message 4 lost): message 4 again, keys already in */
+			s_replay = replay;
+			w_eapol_send(0x030a, NULL, NULL, 0);
+			LOG("wpa: message 3 again -> message 4 again (+%u ms)", since_t0(link_ms()));
+			return;
+		}
+		s_t_m3 = link_ms();
 		s_replay = replay;
 		uint8_t plain[256], gtk[32], gtk_len = 0, gtk_idx = 1;
 		if ((info & 0x1000) && dlen >= 24 && dlen <= sizeof(plain) + 8 && aes_unwrap(s_ptk + 16, k + 95, dlen, plain)) {
@@ -1857,7 +1917,13 @@ static void w_eapol_rx(const uint8_t *e, size_t elen)
 		w_peer_param(PEER_PARAM_AUTHORIZE, 1);
 		s_ptk_set = 1;
 		memset(gtk, 0, sizeof(gtk));
-		LOG("*** WPA2 keys installed (group key %s, idx %u) ***", gtk_len ? "yes" : "NO", gtk_idx);
+		s_t_keys = link_ms();
+		LOG("*** WPA2 keys installed (group key %s, idx %u) *** (+%u ms; link up in %u ms)", gtk_len ? "yes" : "NO", gtk_idx,
+		    since_t0(s_t_keys), (unsigned)LINK_SETTLE_MS);
+		if (LINK_SETTLE_MS) {
+			s_keys_pending = 1;		/* sta_poll says the link up once it has settled */
+			return;
+		}
 		w_join_end(0);
 	}
 }
@@ -1899,6 +1965,11 @@ static void sta_poll(void)
 		w_join_begin();
 		return;
 	}
+	if (s_keys_pending) {
+		if (s_state == S_4WAY && now >= s_t_keys + LINK_SETTLE_MS)
+			w_join_end(0);
+		return;
+	}
 	if (s_state == S_START) {
 		if (s_start_resp) {
 			if (s_start_status) {
@@ -1908,6 +1979,7 @@ static void sta_poll(void)
 			}
 			s_state = S_AUTH;
 			s_tries = 1;
+			s_auth_tries = 1;
 			w_peer(CMD_PEER_CREATE, TAG_PEER_CREATE, 1);
 			w_send_auth();
 			s_deadline = now + 400;
@@ -1919,10 +1991,14 @@ static void sta_poll(void)
 			w_join_end(ETIMEDOUT);
 		} else {
 			s_tries++;
-			if (s_state == S_AUTH)
+			if (s_state == S_AUTH) {
+				s_auth_tries = s_tries;
 				w_send_auth();
-			else
+			} else {
+				s_assoc_tries = s_tries;
 				w_mgmt_tx(s_assoc_req, s_assoc_req_len);
+			}
+			LOG("join: no %s reply in 400 ms, try %u", s_state == S_AUTH ? "auth" : "assoc", s_tries);
 			s_deadline = now + 400;
 		}
 	} else if (s_state == S_4WAY && now > s_deadline) {
@@ -1939,6 +2015,7 @@ int radio_join(const char *ssid, const char *pass)
 {
 	static int tested, crypto_ok;
 	size_t sl = strlen(ssid), pl = strlen(pass);
+	uint64_t asked = link_ms();
 	if (!sl || sl > 32)
 		return EINVAL;
 	if (!tested) {
@@ -1957,11 +2034,14 @@ int radio_join(const char *ssid, const char *pass)
 		}
 	} else if (pl) {
 		pbkdf2_pmk(pass, pl, (const uint8_t *)ssid, sl, s_pmk);
+		LOG("wpa: PMK from the passphrase in %llu ms", (unsigned long long)(link_ms() - asked));
 	}
 	memcpy(s_ssid, ssid, sl);
 	s_ssid_len = (uint8_t)sl;
 	s_result = -1;
 	s_join_asked = 1;
+	s_t0 = asked;
+	s_scan_at_ask = scanning;
 	return 0;
 }
 
