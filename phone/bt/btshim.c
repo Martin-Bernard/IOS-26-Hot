@@ -63,6 +63,21 @@
  *     empty (no Apple Watch can be paired here), os_log is left alone, and the IOKit part above
  *     serves the absent "bluetooth" service so MobileBluetooth's BTSessionAttachWithQueue (IONameMatch marconi-bt /
  *     bluetooth, else error 9) attaches BluetoothManager (device scanning, classic devices in "Other Devices").
+ *   - btshim 11, the grey Bluetooth switch (bt10: the pane opens, its switch stays grey and off, no device list): the
+ *     switch is -[BTSDevicesController bluetoothEnabled:]: PSEnabled = [[BluetoothManager sharedInstance] available]
+ *     (_available == 2), value = powerState == 2. -[BluetoothManager init] returns nil when -_attach fails, and -_attach
+ *     fails because BTSessionAttachWithQueue (MobileBluetooth) finds no IOService "marconi-bt" / "bluetooth" (error 9):
+ *     the IOKit interposition of libbtshim 10 never sees that lookup, since in the iOS 26 dyld cache MobileBluetooth
+ *     reaches IOServiceNameMatching / IOServiceGetMatchingService through stub islands that branch straight to IOKit
+ *     (adrp/add/br, no GOT: nothing dyld can interpose; bt10 shows no "|Preferences| IOService..." line, while
+ *     backboardd and SpringBoard log "IONameMatch marconi-bt / bluetooth -> none" from the same function). In
+ *     Preferences, libbtshim 11 replaces -[BluetoothManager _attach] (ObjC runtime): the original runs first; only when it
+ *     fails, libbtshim does what BTSessionAttachWithQueue does after its IOKit test (0x60-byte session: name, first
+ *     session callback, BluetoothManager, its queue; dispatch_after_f of the static _MBTAsyncAttach on the queue of
+ *     _MBTGetAsyncAttachQueue), then _available = 1 like -_attach. The addresses of the 23F84 cache (MobileBluetooth
+ *     195.7.1.2) are checked word by word against the running code first; any difference -> left as is (bt10).
+ *     Logged too (Settings only): available / powerState changes, setDeviceScanningEnabled:, the number of devices
+ *     discovered by the pane (never their names or addresses).
  * Every step is one "BT: shim[pid name]: ..." line on stderr; launchd points it at /dev/null, which kernel 0048 copies
  * to the console as "|bluetoothd| BT: shim..." / "|BlueTool| BT: shim..." when both names are in boot-arg sweetnull.
  */
@@ -734,22 +749,262 @@ static int nr_patch(const char *how)
 	return 1;
 }
 
-static void nr_add_image(const struct mach_header *mh, intptr_t slide)
+extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_header *mh, intptr_t vmaddr_slide));
+
+/* ---- btshim 11: Settings -- BluetoothManager attached although MobileBluetooth's IOKit test fails (see the header) ----
+ * Static addresses of the iOS 26.5.2 (23F84) iPhone12,3 dyld cache, read with ipsw (periph/bt/analyse-bt11). The whole
+ * cache slides by one amount, so slide = runtime IMP of -[BluetoothManager _attach] - C_BM_ATTACH, and every other address
+ * is checked against the instruction words seen in the cache before anything is used. */
+#define C_BM_ATTACH 0x2481da298ULL	 /* -[BluetoothManager _attach]: ldr w8, [x0, #0x18] (_available) */
+#define C_BM_CB_ADRP 0x2481da3acULL /* in -_attach: adrp x1 / add x1, #0xb30 = &_SessionCallbacks */
+#define C_BM_CB 0x284ef1b30ULL	 /* _SessionCallbacks (BluetoothManager): its first pointer = session event callback */
+#define C_MB_ATTACHQ 0x1db4a1fa4ULL /* BTSessionAttachWithQueue (MobileBluetooth, exported) */
+#define C_MB_ERR9 0x1db4a200cULL	 /* mov w0, #9 (no marconi-bt / bluetooth IOService, or no "bluetooth" gestalt) */
+#define C_MB_ASYNCREF 0x1db4a21c8ULL /* adrp x16 / add x16, #0x308 / paciza x16 = _MBTAsyncAttach for dispatch_after_f */
+#define C_MB_ASYNC 0x1db4a2308ULL	 /* _MBTAsyncAttach (static) */
+#define C_VA_MASK 0x7fffffffffULL
+
+static IMP g_bm_attach_orig, g_bm_avail_orig, g_bm_power_orig, g_bm_scan_orig, g_bts_disc_orig;
+static uintptr_t g_bm_slide;
+static ptrdiff_t g_bm_off_avail = -1;
+static int g_bm_ok = -1, g_bm_done, g_bts_done, g_bm_tries, g_bm_last_avail = -1, g_bm_last_power = -1;
+static volatile int g_n_bmlog, g_n_disc;
+
+static int code_is(uintptr_t a, const uint32_t *w, int n)
+{
+	for (int i = 0; i < n; i++)
+		if (((const volatile uint32_t *)a)[i] != w[i])
+			return 0;
+	return 1;
+}
+
+/* 1 when every address used below matches the running cache, else 0 (logged once) */
+static int bm_check(void)
+{
+	if (g_bm_ok >= 0)
+		return g_bm_ok;
+	g_bm_ok = 0;
+	uintptr_t imp = (uintptr_t)g_bm_attach_orig & C_VA_MASK;
+	uintptr_t s = imp - (uintptr_t)C_BM_ATTACH;
+	void *q = dlsym(RTLD_DEFAULT, "BTSessionAttachWithQueue");
+	static const uint32_t w_attach[] = { 0xb9401808, 0x34000068 };			/* ldr w8,[x0,#0x18] ; cbz w8 */
+	static const uint32_t w_cb[] = { 0xf01e68a1, 0x912cc021, 0xaa1403e0, 0xaa1303e2 }; /* adrp x1 ; add x1 ; mov x0 ; mov x2 */
+	static const uint32_t w_q[] = { 0xd503237f, 0xd10183ff, 0xa9025ff8 };		/* pacibsp ; sub sp,#0x60 ; stp x24,x23 */
+	static const uint32_t w_e9[] = { 0x52800120 };					/* mov w0, #9 */
+	static const uint32_t w_ref[] = { 0x90000010, 0x910c2210 };			/* adrp x16 ; add x16,#0x308 */
+	/* then paciza x16 (0xdac123f0) in the IPSW cache, a nop (0xd503201f) once tools/de-pac-arm64e.py has run */
+	static const uint32_t w_paciza[] = { 0xdac123f0 }, w_nop[] = { 0xd503201f };
+	static const uint32_t w_as[] = { 0xd503237f, 0xd10283ff, 0xa90757f6, 0xa9084ff4 };	/* _MBTAsyncAttach prologue */
+	const char *bad = NULL;
+	if (!imp)
+		bad = "no -[BluetoothManager _attach]";
+	else if (!q || ((uintptr_t)q & C_VA_MASK) != (uintptr_t)C_MB_ATTACHQ + s)
+		bad = "BTSessionAttachWithQueue not at the 23F84 place";
+	else if (!code_is(imp, w_attach, 2))
+		bad = "-_attach code differs";
+	else if (!code_is((uintptr_t)C_BM_CB_ADRP + s, w_cb, 4))
+		bad = "-_attach callbacks reference differs";
+	else if (!code_is((uintptr_t)C_MB_ATTACHQ + s, w_q, 3) || !code_is((uintptr_t)C_MB_ERR9 + s, w_e9, 1))
+		bad = "BTSessionAttachWithQueue code differs";
+	else if (!code_is((uintptr_t)C_MB_ASYNCREF + s, w_ref, 2) ||
+		 !(code_is((uintptr_t)C_MB_ASYNCREF + s + 8, w_paciza, 1) || code_is((uintptr_t)C_MB_ASYNCREF + s + 8, w_nop, 1)) ||
+		 !code_is((uintptr_t)C_MB_ASYNC + s, w_as, 4))
+		bad = "_MBTAsyncAttach differs";
+	else if (g_bm_off_avail != 0x18)
+		bad = "_available ivar not at 0x18";
+	if (bad) {
+		say("BluetoothManager: cache layout check FAILED (%s): -_attach left as is (bt10 behaviour)", bad);
+		return 0;
+	}
+	g_bm_slide = s;
+	g_bm_ok = 1;
+	return 1;
+}
+
+/* what BTSessionAttachWithQueue (MobileBluetooth 0x1db4a2088..0x1db4a21e8) does once its IOKit test has passed */
+static int bm_session_attach(const char *name, const void *const *callbacks, void *userdata, dispatch_queue_t queue,
+			     int64_t delay_ns)
+{
+	uint8_t *s = calloc(1, 0x60);
+	if (!s)
+		return 1;
+	*(char **)(s + 0x08) = strdup(name);
+	*(const void **)(s + 0x10) = callbacks[0];
+	*(void **)(s + 0x18) = userdata;
+	dispatch_queue_t q = queue ? queue : dispatch_get_main_queue();
+	*(dispatch_queue_t *)(s + 0x20) = q;
+	dispatch_retain(q);
+	/* _MBTGetAsyncAttachQueue: the session queue, or the QOS 0x19 global queue when it is the main queue */
+	dispatch_queue_t aq = q == dispatch_get_main_queue() ? dispatch_get_global_queue(0x19, 0) : q;
+	dispatch_function_t fn = (dispatch_function_t)((uintptr_t)C_MB_ASYNC + g_bm_slide);
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, delay_ns), aq, s, fn);
+	return 0;
+}
+
+static bool my_bm_attach(id self, SEL cmd)
+{
+	bool r = ((bool (*)(id, SEL))g_bm_attach_orig)(self, cmd);
+	int av = g_bm_off_avail >= 0 ? *(int *)((char *)self + g_bm_off_avail) : -1;
+	if (r) {
+		if (__sync_add_and_fetch(&g_n_bmlog, 1) <= 30)
+			say("-[BluetoothManager _attach] -> YES by itself (_available %d): nothing to add", av);
+		return r;
+	}
+	if (!bm_check())
+		return r;
+	if (g_bm_tries >= 8) {
+		if (g_bm_tries++ == 8)
+			say("-[BluetoothManager _attach]: 8 attaches made here already, no more (left failing)");
+		return r;
+	}
+	/* name as -_attach builds it: "<bundle id>-<pid>" */
+	char bid[128], name[160];
+	strcpy(bid, getprogname());
+	CFBundleRef b = CFBundleGetMainBundle();
+	CFStringRef bs = b ? CFBundleGetIdentifier(b) : NULL;
+	if (bs)
+		CFStringGetCString(bs, bid, sizeof(bid), kCFStringEncodingUTF8);
+	snprintf(name, sizeof(name), "%s-%u", bid, (unsigned)getpid());
+	dispatch_queue_t q = ((dispatch_queue_t(*)(id, SEL))objc_msgSend)((id)objc_getClass("BluetoothManager"),
+									   sel_registerName("sharedInstanceQueue"));
+	int64_t delay = g_bm_tries ? (int64_t)(100000000LL << (g_bm_tries < 6 ? g_bm_tries : 6)) : 0; /* 0, 0.2 s .. 6.4 s */
+	g_bm_tries++;
+	const void *const *cb = (const void *const *)((uintptr_t)C_BM_CB + g_bm_slide);
+	if (bm_session_attach(name, cb, (void *)self, q, delay)) {
+		say("-[BluetoothManager _attach]: session allocation failed");
+		return r;
+	}
+	*(int *)((char *)self + g_bm_off_avail) = 1; /* what -_attach does after BTSessionAttachWithQueue returned 0 */
+	say("-[BluetoothManager _attach]: BTSessionAttachWithQueue failed here (no marconi-bt / bluetooth IOService ; "
+	    "MobileBluetooth's IOKit calls bypass the interposition) -> session \"%s\" attached by libbtshim (attempt %d, "
+	    "delay %lld ms, queue %s) ; _available 1, 2 once bluetoothd answers",
+	    name, g_bm_tries, (long long)(delay / 1000000), q == dispatch_get_main_queue() ? "main" : "other");
+	return true;
+}
+
+static long my_bm_available(id self, SEL cmd)
+{
+	long r = ((long (*)(id, SEL))g_bm_avail_orig)(self, cmd);
+	int v = (int)(r & 1);
+	if (v != g_bm_last_avail) {
+		g_bm_last_avail = v;
+		if (__sync_add_and_fetch(&g_n_bmlog, 1) <= 30)
+			say("[BluetoothManager available] -> %s (Settings switch %s)", v ? "YES" : "NO",
+			    v ? "enabled" : "greyed");
+	}
+	return r;
+}
+
+static long my_bm_powerState(id self, SEL cmd)
+{
+	long r = ((long (*)(id, SEL))g_bm_power_orig)(self, cmd);
+	int v = (int)r;
+	if (v != g_bm_last_power) {
+		g_bm_last_power = v;
+		if (__sync_add_and_fetch(&g_n_bmlog, 1) <= 30)
+			say("[BluetoothManager powerState] -> %d (%s)", v,
+			    v == 2 ? "on: switch green" : v == 1 ? "changing" : "off/unknown: switch off");
+	}
+	return r;
+}
+
+static void my_bm_setScan(id self, SEL cmd, long on)
+{
+	if (__sync_add_and_fetch(&g_n_bmlog, 1) <= 30)
+		say("[BluetoothManager setDeviceScanningEnabled:%s] (classic discovery for \"Other Devices\")",
+		    (on & 1) ? "YES" : "NO");
+	((void (*)(id, SEL, long))g_bm_scan_orig)(self, cmd, on);
+}
+
+static void my_bts_discovered(id self, SEL cmd, id note)
+{
+	int n = __sync_add_and_fetch(&g_n_disc, 1);
+	if (n <= 3 || n == 5 || n == 10 || n == 20 || n == 50 || n == 100 || n == 200)
+		say("-[BTSDevicesController deviceDiscoveredHandler:] #%d (a device found by BluetoothManager ; names and "
+		    "addresses not logged)", n);
+	((void (*)(id, SEL, id))g_bts_disc_orig)(self, cmd, note);
+}
+
+static IMP imp_swap(Class c, const char *sel, IMP repl, int *ok)
+{
+	Method m = c ? class_getInstanceMethod(c, sel_registerName(sel)) : NULL;
+	if (!m) {
+		*ok = 0;
+		return NULL;
+	}
+	return method_setImplementation(m, repl);
+}
+
+static int bm_patch(const char *how)
+{
+	if (g_bm_done)
+		return 1;
+	Class c = objc_getClass("BluetoothManager");
+	if (!c)
+		return 0;
+	g_bm_done = 1;
+	Ivar iv = class_getInstanceVariable(c, "_available");
+	g_bm_off_avail = iv ? ivar_getOffset(iv) : -1;
+	int ok = 1;
+	g_bm_attach_orig = imp_swap(c, "_attach", (IMP)my_bm_attach, &ok);
+	g_bm_avail_orig = imp_swap(c, "available", (IMP)my_bm_available, &ok);
+	g_bm_power_orig = imp_swap(c, "powerState", (IMP)my_bm_powerState, &ok);
+	g_bm_scan_orig = imp_swap(c, "setDeviceScanningEnabled:", (IMP)my_bm_setScan, &ok);
+	say("BluetoothManager answered here (%s): -_attach completed by libbtshim when MobileBluetooth fails, available / "
+	    "powerState / setDeviceScanningEnabled: logged%s ; _available ivar at 0x%lx",
+	    how, ok ? "" : " (a method is MISSING)", (unsigned long)g_bm_off_avail);
+	if (g_bm_attach_orig)
+		(void)bm_check(); /* logs a layout mismatch now, before the pane opens */
+	return 1;
+}
+
+static int bts_patch(void)
+{
+	if (g_bts_done)
+		return 1;
+	Class c = objc_getClass("BTSDevicesController");
+	if (!c)
+		return 0;
+	g_bts_done = 1;
+	int ok = 1;
+	g_bts_disc_orig = imp_swap(c, "deviceDiscoveredHandler:", (IMP)my_bts_discovered, &ok);
+	say("BTSDevicesController (Bluetooth pane) loaded: discovered devices counted%s", ok ? "" : " (method MISSING)");
+	return 1;
+}
+
+static volatile int g_bts_pending;
+
+static void pref_add_image(const struct mach_header *mh, intptr_t slide)
 {
 	if (!g_nr_done)
 		nr_patch("when NanoRegistry was loaded");
+	if (!g_bm_done)
+		bm_patch("when BluetoothManager was loaded");
+	if (!g_bts_done && !bts_patch() && !g_bts_pending) {
+		/* the bundle's classes may be registered after this notification: try again on the main queue (one pending) */
+		g_bts_pending = 1;
+		dispatch_async(dispatch_get_main_queue(), ^{
+			g_bts_pending = 0;
+			bts_patch();
+		});
+	}
 }
-
-extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_header *mh, intptr_t vmaddr_slide));
 
 static void pref_init(void)
 {
 	g_pref = 1;
 	void *h = dlopen("/System/Library/PrivateFrameworks/NanoRegistry.framework/NanoRegistry", RTLD_NOW | RTLD_GLOBAL);
-	if (!h || !nr_patch("NanoRegistry loaded by libbtshim"))
-		_dyld_register_func_for_add_image(nr_add_image);
-	say("btshim 10 loaded in Settings: NanoRegistry %s ; \"bluetooth\" IOService served for BluetoothManager ; "
-	    "os_log untouched", g_nr_done ? "answered" : (h ? "loaded, class missing: waiting" : "not loaded yet: waiting"));
+	if (h)
+		nr_patch("NanoRegistry loaded by libbtshim");
+	void *hb = dlopen("/System/Library/PrivateFrameworks/BluetoothManager.framework/BluetoothManager",
+			  RTLD_NOW | RTLD_GLOBAL);
+	if (hb)
+		bm_patch("BluetoothManager loaded by libbtshim");
+	_dyld_register_func_for_add_image(pref_add_image);
+	say("btshim 11 loaded in Settings: NanoRegistry %s ; BluetoothManager %s ; \"bluetooth\" IOService served for "
+	    "BluetoothManager ; os_log untouched",
+	    g_nr_done ? "answered" : (h ? "loaded, class missing: waiting" : "not loaded yet: waiting"),
+	    g_bm_done ? "attach completed here" : (hb ? "loaded, class missing: waiting" : "not loaded yet: waiting"));
 }
 
 __attribute__((constructor)) static void btshim_init(void)
@@ -793,7 +1048,7 @@ __attribute__((constructor)) static void btshim_init(void)
 		setenv("BT_HCI_TRANSPORT", BTSHIM_TRANSPORT, 1);
 	if (strcmp(getprogname(), "bluetoothd") == 0)
 		count_runs();
-	say("btshim 10 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit + abort traced, "
+	say("btshim 11 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit + abort traced, "
 	    "os_log budget per format (6 / 300 lines, 4000 in all)",
 	    addr, from, envw, getenv("BT_HCI_TRANSPORT"), g_runs);
 }

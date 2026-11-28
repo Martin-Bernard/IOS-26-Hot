@@ -1,6 +1,6 @@
 name: bt-davinci
 
-# btd 10 for the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990) + libbtshim.dylib: phone/bt/build-davinci.sh -> phone/bt/out/.
+# btd 10 + libbtshim 11 for the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990): phone/bt/build-davinci.sh -> phone/bt/out/.
 on:
   workflow_dispatch:
   push:
@@ -65,8 +65,13 @@ jobs:
           otool -l $L | grep -B2 -A6 '__interpose'
           echo "libbtshim imports:"; nm -u $L | tee phone/bt/out/libbtshim.imports
           for s in _access _close _connect _getsockopt _ioctl _setsockopt _dup2 _setenv _unsetenv _IOServiceNameMatching _IOServiceGetMatchingService _IORegistryEntrySearchCFProperty _IORegistryEntryCreateCFProperty _IORegistryGetRootEntry _IOObjectRelease _CFDataCreate _xpc_connection_send_message_with_reply_sync _xpc_connection_send_message_with_reply _xpc_connection_get_name _xpc_dictionary_create _xpc_dictionary_set_int64 _xpc_dictionary_set_string _xpc_get_type _dispatch_async __os_log_impl __os_log_error_impl __os_log_fault_impl __exit _exit _abort _abort_with_payload __dyld_get_image_vmaddr_slide _pthread_get_stackaddr_np; do grep -qx "$s" phone/bt/out/libbtshim.imports || { echo "missing import $s"; exit 1; }; done
-          strings $L | grep -F 'btshim 10 loaded'
-          strings $L | grep -F 'btshim 10 loaded in Settings'
+          strings $L | grep -F 'btshim 11 loaded: address'
+          strings $L | grep -F 'btshim 11 loaded in Settings'
+          strings $L | grep -F 'attached by libbtshim (attempt'
+          strings $L | grep -xF 'BTSessionAttachWithQueue'
+          strings $L | grep -xF '/System/Library/PrivateFrameworks/BluetoothManager.framework/BluetoothManager'
+          strings $L | grep -xF 'deviceDiscoveredHandler:'
+          for s in _dispatch_after_f _dispatch_time _dlsym _ivar_getOffset _class_getInstanceVariable _CFBundleGetIdentifier _objc_msgSend; do grep -qx "$s" phone/bt/out/libbtshim.imports || { echo "missing import $s"; exit 1; }; done
           strings $L | grep -xF 'NRPairedDeviceRegistry'
           strings $L | grep -F '+[NRPairedDeviceRegistry sharedInstance] -> nil here'
           grep -qx '_class_getClassMethod' phone/bt/out/libbtshim.imports || { echo 'missing import _class_getClassMethod'; exit 1; }
