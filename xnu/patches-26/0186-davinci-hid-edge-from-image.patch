@@ -1,0 +1,23 @@
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 934ce58..07cb1bd 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -532,8 +532,16 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 		return;
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > SWEET_PANEL_W - 1 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > SWEET_PANEL_H - 1 - SWEET_TOUCH_EDGE_PX;
++		/*
++		 * davinci (Mi 9T, 0186): the edge band is measured from the presented image (the GPU fit rect,
++		 * else the whole panel as before), not from the 1080x2400 RMX1931 panel. On davinci the image ends
++		 * at panel row 2171 (status band below) and the panel at 2339 < 2400 - 48: no contact ever got
++		 * kIOHIDDigitizerEventFromEdgeTip, so the home / app-switcher swipe scrolled the app instead.
++		 * A contact that starts in the bars outside the image counts as an edge contact (bezel start).
++		 * Identical to the old test whenever the fit rect is the whole panel (RMX1931, CPU path).
++		 */
++		fEdge[finger] = x < fitX + SWEET_TOUCH_EDGE_PX || x > fitX + fitW - 1 - SWEET_TOUCH_EDGE_PX ||
++		    y < fitY + SWEET_TOUCH_EDGE_PX || y > fitY + fitH - 1 - SWEET_TOUCH_EDGE_PX;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
