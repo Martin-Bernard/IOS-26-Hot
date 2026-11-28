@@ -1,0 +1,57 @@
+name: bt-davinci
+
+# btd for the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990): phone/bt/build-davinci.sh -> phone/bt/out/btd.
+on:
+  workflow_dispatch:
+  push:
+    branches: [davinci-bt]
+    paths:
+      - "phone/bt/**"
+      - ".github/workflows/bt-davinci.yml"
+
+concurrency:
+  group: bt-davinci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        run: |
+          DEV_DIR=$(xcode-select -p 2>/dev/null || true)
+          if [ -z "$DEV_DIR" ] || [ ! -d "$DEV_DIR" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=/Applications/Xcode.app
+            sudo xcode-select -s "$XC"
+            DEV_DIR="$XC/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          chmod +x work/userland/bin/ios-cc
+
+      - name: Build btd
+        run: |
+          sh phone/bt/build-davinci.sh
+          B=phone/bt/out/btd
+          file $B
+          otool -l $B | grep -E -A5 'LC_SEGMENT_64' | grep -E 'segname|filesize|vmsize'
+          otool -L $B
+          echo "imported symbols:"; nm -u $B | tee phone/bt/out/btd.imports
+          strings $B | grep -F 'btd davinci 1 (WCN3990 par UART QUP0 SE3)'
+          SZ=$(stat -f %z $B); echo "size $SZ"
+          [ "$SZ" -le 22528 ] || { echo "btd too big for the boot image: $SZ > 22528"; exit 1; }
+          if grep -v -E '^(dyld_stub_binder)?$' phone/bt/out/btd.imports | grep -q .; then echo "btd imports symbols"; exit 1; fi
+          shasum -a 256 $B | tee phone/bt/out/btd.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: btd-davinci
+          path: |
+            phone/bt/out/btd
+            phone/bt/out/btd.sha256
+          if-no-files-found: error
