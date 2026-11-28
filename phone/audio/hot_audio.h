@@ -66,4 +66,36 @@ struct hot_audio_shm {
                                           /dev/hakios-haptic itself (else adspd forwards the events) */
 #define HOT_AUDIO_ACT_FD_OK         0x80000000u
 
+/*
+ * son6 (davinci): more HotAudio.driver telemetry in the LAST 128 bytes of mic_pcm (struct layout and size unchanged).
+ * The mic ring is not fed on davinci (no microphone path in adspd) and the plugin only reads mic_pcm when
+ * mic_write_frames moves, so these words are never played or read as audio. adspd zeroes them when it maps the ring.
+ * A microphone path must move them first.
+ */
+#define HOT_AUDIO_T_WORDS           32u
+#define HOT_AUDIO_TELE(s)           ((uint32_t *)(void *)&(s)->mic_pcm[HOT_AUDIO_MIC_RING_FRAMES * 4u - HOT_AUDIO_T_WORDS * 2u])
+#define HOT_AUDIO_T_MAGIC_V         0x48533606u /* 'HS6', 6 */
+#define HOT_AUDIO_T_MAGIC           0  /* HOT_AUDIO_T_MAGIC_V once a son6 plugin did IO this boot */
+#define HOT_AUDIO_T_WM_MAX_US       1  /* longest Speaker WriteMix inside the plugin (us): a page-fault stall shows here */
+#define HOT_AUDIO_T_LEAD_MIN_US     2  /* int32: smallest mOutputTime.mHostTime - now at Speaker WriteMix (us, < 0 = late) */
+#define HOT_AUDIO_T_LEAD_MAX_US     3  /* int32: largest lead */
+#define HOT_AUDIO_T_CALL_GAP_MAX_US 4  /* longest host time between two Speaker WriteMix of one IO run (us) */
+#define HOT_AUDIO_T_LATE_CYCLES     5  /* Speaker WriteMix with lead < 0 */
+#define HOT_AUDIO_T_GAP_LEAD_US     6  /* int32: lead at the last mSampleTime discontinuity */
+#define HOT_AUDIO_T_GAP_CALL_US     7  /* host time since the previous WriteMix at the last discontinuity (us) */
+#define HOT_AUDIO_T_HAL_LEAD_FR     8  /* low 16: mOutputTime - mCurrentTime sample lead of the last cycle, high 16: nominal IO size */
+#define HOT_AUDIO_T_SHM_LOCK        9  /* 1: mlock of the ring ok; else 0x100 | errno */
+#define HOT_AUDIO_T_START_SPK       10 /* StartIO calls per device (monotonic) */
+#define HOT_AUDIO_T_START_HAW       11
+#define HOT_AUDIO_T_START_ACT       12
+#define HOT_AUDIO_T_START_COD       13
+#define HOT_AUDIO_T_START_BBV       14
+#define HOT_AUDIO_T_ACT_CALLS       15 /* Actuator WriteMix calls, silent ones included */
+#define HOT_AUDIO_T_ACT_IV_READS    16 /* Actuator IV (sense) ReadInput calls */
+#define HOT_AUDIO_T_ACT_CLIENTS     17 /* AddDeviceClient on Actuator */
+#define HOT_AUDIO_T_SPK_CLIENTS     18 /* AddDeviceClient on Speaker */
+#define HOT_AUDIO_T_ZTS_MAX_GAP_US  19 /* longest host time between two Speaker GetZeroTimeStamp calls while running (us) */
+#define HOT_AUDIO_T_ACT_PROPS       20 /* property reads on the Actuator device or its streams */
+#define HOT_AUDIO_T_LAST_CLIENT     21 /* pid of the last AddDeviceClient (any device) */
+
 #endif /* _HOT_AUDIO_H_ */

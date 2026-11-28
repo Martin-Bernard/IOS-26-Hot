@@ -710,6 +710,80 @@ jb_observe(uint64_t cur)
 	jb_wrote = true;
 }
 
+/*
+ * son6: audiomxd's stderr (launchd StandardErrorPath /tmp/audiomxd.log in the son6 trial image, os_log copied there by
+ * OS_ACTIVITY_DT_MODE=YES, plus HotAudio.driver's own "hot: audio:" lines) -> this journal, filtered and capped: why the
+ * ringtone previews and the Actuator never reach the plugin is said by VirtualAudio / ToneLibrary themselves.
+ * adspd.c truncates the file when it maps the ring (before audiomxd starts). Read at most 64 KiB every 250 ms.
+ */
+#define AMX_LOG_PATH      "/tmp/audiomxd.log"
+#define AMX_MAX_LINES     1200u
+static int      amx_fd = -1;
+static uint64_t amx_last_ms, amx_bytes, amx_lines, amx_matched, amx_forwarded, amx_suppressed;
+static char     amx_buf[65536 + 1024];
+static size_t   amx_have;
+
+static bool
+amx_wanted(const char *l)
+{
+	static const char *const keys[] = {
+		"hot: audio", "ctuator", "aptic", "ibrat", "ingtone", "TLAlert", "ToneLibrary", "Ringer", "EXCEPTION",
+		"Culling route", "verload", "skipping", "Could not find", "SystemSound", "paiv", "'pact'", "VAD_",
+		"IOWorkLoop", NULL
+	};
+	for (unsigned i = 0; keys[i] != NULL; i++) {
+		if (strstr(l, keys[i]) != NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+amx_forward(uint64_t cur)
+{
+	ssize_t n;
+	char *p, *e;
+
+	if (cur - amx_last_ms < 250u) {
+		return;
+	}
+	amx_last_ms = cur;
+	if (amx_fd < 0) {
+		amx_fd = open(AMX_LOG_PATH, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (amx_fd < 0) {
+			return;
+		}
+	}
+	n = read(amx_fd, amx_buf + amx_have, 65536u - amx_have);
+	if (n <= 0) {
+		return;
+	}
+	amx_bytes += (uint64_t)n;
+	amx_have += (size_t)n;
+	amx_buf[amx_have] = '\0';
+	p = amx_buf;
+	while ((e = memchr(p, '\n', amx_have - (size_t)(p - amx_buf))) != NULL) {
+		*e = '\0';
+		amx_lines++;
+		if (amx_wanted(p)) {
+			amx_matched++;
+			if (amx_forwarded < AMX_MAX_LINES) {
+				amx_forwarded++;
+				adsp_log_level(2, "audiomxd: %.230s", p);
+			} else {
+				amx_suppressed++;
+			}
+		}
+		p = e + 1;
+	}
+	amx_have -= (size_t)(p - amx_buf);
+	memmove(amx_buf, p, amx_have);
+	if (amx_have >= 65536u) {
+		amx_have = 0; /* a line longer than the buffer: dropped */
+	}
+}
+
 /* son5: Actuator events of a son5 HotAudio.driver that cannot write /dev/hakios-haptic itself (sandbox) -> kernel */
 static void
 jb_haptic_forward(void)
@@ -1973,6 +2047,7 @@ adsp_q6_davinci_hot_service(void)
 	cur = now_ms();
 	jb_observe(cur);
 	jb_haptic_forward();
+	amx_forward(cur);
 	if (g_status.amp_enabled) {
 		if (cur - hot_last_guard >= 250u) {
 			uint64_t g0;
@@ -2051,6 +2126,33 @@ adsp_q6_davinci_hot_report(void)
 			adsp_log_level(2, "davinci step 3 plugin: no son5 telemetry (HotAudio.driver before son5, or no Speaker/Actuator IO "
 			    "since adspd started)");
 		}
+		/* son6: HAL timing seen from inside the plugin, devices iOS started, Actuator use, audiomxd log relay */
+		if (g_shm != NULL) {
+			uint32_t t[HOT_AUDIO_T_WORDS];
+			const uint32_t *src = HOT_AUDIO_TELE(g_shm);
+			uint32_t lk;
+
+			for (unsigned i = 0; i < HOT_AUDIO_T_WORDS; i++) {
+				t[i] = __atomic_load_n(&src[i], __ATOMIC_ACQUIRE);
+			}
+			lk = t[HOT_AUDIO_T_SHM_LOCK];
+			adsp_log_level(2, "davinci step 3 plugin son6: %s; WriteMix max %u us, cycle lead min %d us max %d us, late cycles %u, "
+			    "WriteMix gap max %u us, ZeroTimeStamp gap max %u us, last discontinuity at lead %d us after %u us, HAL lead %u frames "
+			    "(nominal IO %u), ring mlock %s (%u); StartIO Speaker %u Hawking %u Actuator %u Codec %u Baseband %u; Actuator: "
+			    "clients %u, property reads %u, WriteMix %u, IV reads %u; Speaker clients %u, last client pid %u",
+			    t[HOT_AUDIO_T_MAGIC] == HOT_AUDIO_T_MAGIC_V ? "son6 IO seen" : "no son6 Speaker IO yet",
+			    t[HOT_AUDIO_T_WM_MAX_US], (int32_t)t[HOT_AUDIO_T_LEAD_MIN_US], (int32_t)t[HOT_AUDIO_T_LEAD_MAX_US],
+			    t[HOT_AUDIO_T_LATE_CYCLES], t[HOT_AUDIO_T_CALL_GAP_MAX_US], t[HOT_AUDIO_T_ZTS_MAX_GAP_US],
+			    (int32_t)t[HOT_AUDIO_T_GAP_LEAD_US], t[HOT_AUDIO_T_GAP_CALL_US], t[HOT_AUDIO_T_HAL_LEAD_FR] & 0xffffu,
+			    t[HOT_AUDIO_T_HAL_LEAD_FR] >> 16, lk == 1u ? "ok" : lk == 0u ? "unknown" : "FAILED", lk & 0xffu,
+			    t[HOT_AUDIO_T_START_SPK], t[HOT_AUDIO_T_START_HAW], t[HOT_AUDIO_T_START_ACT], t[HOT_AUDIO_T_START_COD],
+			    t[HOT_AUDIO_T_START_BBV], t[HOT_AUDIO_T_ACT_CLIENTS], t[HOT_AUDIO_T_ACT_PROPS], t[HOT_AUDIO_T_ACT_CALLS],
+			    t[HOT_AUDIO_T_ACT_IV_READS], t[HOT_AUDIO_T_SPK_CLIENTS], t[HOT_AUDIO_T_LAST_CLIENT]);
+		}
+		adsp_log_level(2, "davinci step 3 audiomxd log: %s, %llu bytes read, %llu lines, %llu matched, %llu forwarded, %llu suppressed "
+		    "(cap %u)", amx_fd >= 0 ? AMX_LOG_PATH " open" : AMX_LOG_PATH " absent (image without the son6 audiomxd stderr)",
+		    (unsigned long long)amx_bytes, (unsigned long long)amx_lines, (unsigned long long)amx_matched,
+		    (unsigned long long)amx_forwarded, (unsigned long long)amx_suppressed, AMX_MAX_LINES);
 	}
 	hot_peak = 0;
 }

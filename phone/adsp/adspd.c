@@ -305,6 +305,15 @@ shm_init_ring(void)
 	}
 	/* son5: the file outlives reboots: a son5 HotAudio.driver sets the magic again on its first IO of this boot */
 	__atomic_store_n(&m->reserved[HOT_AUDIO_R_MAGIC], 0u, __ATOMIC_RELEASE);
+	/* son6: telemetry words of this boot only; audiomxd stderr log of this boot only (launchd opens it O_APPEND later) */
+	memset(HOT_AUDIO_TELE(m), 0, HOT_AUDIO_T_WORDS * sizeof(uint32_t));
+	{
+		int lf = open("/tmp/audiomxd.log", O_WRONLY | O_TRUNC | O_CLOEXEC);
+		if (lf >= 0) {
+			close(lf);
+			adsp_log("shm: /tmp/audiomxd.log truncated (son6 relay of audiomxd stderr)");
+		}
+	}
 	g_shm = m;
 	return 0;
 }

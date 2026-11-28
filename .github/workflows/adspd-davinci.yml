@@ -61,9 +61,13 @@ jobs:
           strings phone/adsp/out/adspd-davinci | grep -F 'boot beep off by default'
           strings phone/adsp/out/adspd-davinci | grep -F 'davinci step 3 plugin: HotAudio son5 telemetry'
           strings phone/adsp/out/adspd-davinci | grep -F 'davinci haptics: iOS Actuator event'
+          strings phone/adsp/out/adspd-davinci | grep -F 'davinci step 3 plugin son6:'
+          strings phone/adsp/out/adspd-davinci | grep -F 'davinci step 3 audiomxd log:'
+          strings phone/adsp/out/adspd-davinci | grep -F '/tmp/audiomxd.log'
+          strings phone/adsp/out/adspd-davinci | grep -F 'audiomxd: %.230s'
           shasum -a 256 phone/adsp/out/adspd-davinci | tee phone/adsp/out/adspd-davinci.sha256
 
-      - name: Build HotAudio.driver (son5 telemetry + haptic hand-off)
+      - name: Build HotAudio.driver (son6: Actuator IV input, lock-free zero time stamp, telemetry)
         run: |
           sh phone/audio/build.sh 2>&1 | tee hotaudio-build.log
           if grep -F 'warning:' hotaudio-build.log; then echo "HotAudio.driver: compiler warnings"; exit 1; fi
@@ -71,6 +75,9 @@ jobs:
           codesign -dv phone/audio/out/HotAudio.driver 2>&1 | head -5
           strings phone/audio/out/HotAudio.driver/HotAudio | grep -F '/dev/hakios-haptic'
           strings phone/audio/out/HotAudio.driver/HotAudio | grep -F '/tmp/hot-audio.shm'
+          strings phone/audio/out/HotAudio.driver/HotAudio | grep -F 'HotAudio son6 initialized'
+          strings phone/audio/out/HotAudio.driver/HotAudio | grep -F 'ring mlock'
+          strings phone/audio/out/HotAudio.driver/HotAudio | grep -F 'AddDeviceClient'
           nm phone/audio/out/HotAudio.driver/HotAudio | grep -F 'HotAudio_Create'
           cd phone/audio/out && find HotAudio.driver -type f | sort | xargs shasum -a 256 | tee HotAudio.driver.sha256
 

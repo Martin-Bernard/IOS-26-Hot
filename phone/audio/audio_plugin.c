@@ -11,7 +11,10 @@
  *                      /dev/hakios-audio (+ HAKIOS_AUDIO_SET_VOLUME ioctl),
  *                      plus silent stereo reference input
  *   - "Hawking"        silent mono input required by 'vhaw' companion route
- *   - "Actuator"       mono 48 kHz Taptic Engine waveform -> /dev/hakios-haptic
+ *   - "Actuator"       mono 48 kHz Taptic Engine waveform -> /dev/hakios-haptic,
+ *                      plus silent stereo IV (current/voltage sense) input (son6: VirtualAudio has an
+ *                      ActuatorIV port 'paiv' next to the actuator port 'pact', as the speaker has its
+ *                      telemetry input 'pspr' fed by the Speaker reference input)
  *   - "Codec"          4-ch 48 kHz built-in microphone ('mc01'..'mc04') ->
  *                      /tmp/hot-audio.shm mic_pcm or /dev/hakios-mic
  *   - "Baseband Voice" mono 48 kHz cellular call route (signals adspd MVM/CVS/CVP)
@@ -185,7 +188,8 @@ enum {
 	OBJECT_SPEAKER_VOLUME,
 	OBJECT_CODEC_SOURCE,
 	OBJECT_BASEBAND_VOICE, OBJECT_BASEBAND_VOICE_OUTPUT, OBJECT_BASEBAND_VOICE_INPUT,
-	OBJECT_LAST = OBJECT_BASEBAND_VOICE_INPUT
+	OBJECT_ACTUATOR_INPUT, /* son6: appended so that every older object ID stays the same */
+	OBJECT_LAST = OBJECT_ACTUATOR_INPUT
 };
 
 #define VOLUME_RANGE_DB   48.0
@@ -205,7 +209,8 @@ static struct device devices[] = {
 	{ .object = OBJECT_SPEAKER, .uid = CFSTR("Speaker"), .output = OBJECT_SPEAKER_OUTPUT,
 	  .input = OBJECT_SPEAKER_INPUT, .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 2 },
 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
-	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
+	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1,
+	  .input = OBJECT_ACTUATOR_INPUT, .input_channels = 2 },
 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_CHANNELS },
 	{ .object = OBJECT_BASEBAND_VOICE, .uid = CFSTR("Baseband Voice"),
 	  .output = OBJECT_BASEBAND_VOICE_OUTPUT, .input = OBJECT_BASEBAND_VOICE_INPUT,
@@ -237,6 +242,8 @@ static Float32 volume = 1.0f;
 static UInt32 mic_source = MIC_SOURCE_1;
 static uint32_t mic_read_pos;
 static Float64 spk_next_sample = -1.0; /* son5: expected mOutputTime.mSampleTime of the next Speaker WriteMix */
+static Float64 ns_per_tick = 1.0;       /* son6: host ticks -> ns (telemetry) */
+static UInt64 spk_last_call, spk_last_zts; /* son6: host time of the previous Speaker WriteMix / GetZeroTimeStamp */
 
 static void
 say(const char *format, ...)
@@ -341,10 +348,47 @@ ensure_shm(void)
 	__atomic_store_n(&mapped->speaker_running, devices[0].running != 0 ? 1u : 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&mapped->baseband_voice_io, devices[4].running != 0 ? 1u : 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&mapped->codec_mic_source, mic_source, __ATOMIC_RELEASE);
+	/*
+	 * son6: the ring is a file on the data disk (/tmp outlives reboots): wire it so that the IO thread never waits
+	 * in a page fault (page cleaned or compressed under memory pressure) while it writes a cycle.
+	 */
+	{
+		int lk = mlock(mapped, sizeof(struct hot_audio_shm));
+		uint32_t st = lk == 0 ? 1u : (0x100u | ((uint32_t)errno & 0xffu));
+		__atomic_store_n(&HOT_AUDIO_TELE(mapped)[HOT_AUDIO_T_SHM_LOCK], st, __ATOMIC_RELAXED);
+		say("hot: audio: ring mlock %s\n", lk == 0 ? "ok" : strerror(errno));
+	}
 	__atomic_store_n(&shm_ptr, mapped, __ATOMIC_RELEASE);
 	say("hot: audio: attached %s (vol_q16=%u)\n", HOT_AUDIO_SHM_PATH,
 	    (unsigned)volume_to_q16(volume));
 	return mapped;
+}
+
+/* son6: telemetry words (NULL until the ring is attached) */
+static uint32_t *
+tele(void)
+{
+	struct hot_audio_shm *s = ensure_shm();
+
+	return s != NULL ? HOT_AUDIO_TELE(s) : NULL;
+}
+
+static void
+tele_add(unsigned word, uint32_t n)
+{
+	uint32_t *t = tele();
+
+	if (t != NULL) {
+		__atomic_fetch_add(&t[word], n, __ATOMIC_RELAXED);
+	}
+}
+
+static uint32_t
+ticks_to_us(UInt64 ticks)
+{
+	Float64 us = (Float64)ticks * ns_per_tick / 1000.0;
+
+	return us > 4.0e9 ? 0xffffffffu : (uint32_t)us;
 }
 
 static void
@@ -480,11 +524,12 @@ initialize(__unused AudioServerPlugInDriverRef drv, AudioServerPlugInHostRef the
 	host = the_host;
 	mach_timebase_info(&timebase);
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / HAKIOS_AUDIO_RATE;
+	ns_per_tick = (Float64)timebase.numer / (Float64)timebase.denom;
 	retry_interval_ticks = (UInt64)(0.25e9 * timebase.denom / timebase.numer);
 	sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
 	sink_open_tries = 1;
 	(void)ensure_shm();
-	say("hot: audio: HotAudio initialized (D421AP 5-device HAL, %s: %s, shm: %s)\n",
+	say("hot: audio: HotAudio son6 initialized (D421AP 5-device HAL, Actuator with IV input, %s: %s, shm: %s)\n",
 	    HAKIOS_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open",
 	    shm_ptr != NULL ? "attached" : "waiting");
 	return 0;
@@ -507,6 +552,32 @@ static OSStatus
 device_client(__unused AudioServerPlugInDriverRef drv, __unused AudioObjectID object,
     __unused const AudioServerPlugInClientInfo *client)
 {
+	return 0;
+}
+
+/* son6: who opens which device (the Actuator never ran in son5: is it ever asked for?) */
+static OSStatus
+add_device_client(__unused AudioServerPlugInDriverRef drv, AudioObjectID object,
+    const AudioServerPlugInClientInfo *client)
+{
+	const struct device *d = device_of(object);
+	char bundle[96] = "?";
+	uint32_t *t = tele();
+
+	if (client != NULL && client->mBundleID != NULL) {
+		(void)CFStringGetCString(client->mBundleID, bundle, sizeof(bundle), kCFStringEncodingUTF8);
+	}
+	if (t != NULL) {
+		if (object == OBJECT_ACTUATOR) {
+			__atomic_fetch_add(&t[HOT_AUDIO_T_ACT_CLIENTS], 1u, __ATOMIC_RELAXED);
+		} else if (object == OBJECT_SPEAKER) {
+			__atomic_fetch_add(&t[HOT_AUDIO_T_SPK_CLIENTS], 1u, __ATOMIC_RELAXED);
+		}
+		__atomic_store_n(&t[HOT_AUDIO_T_LAST_CLIENT], client != NULL ? (uint32_t)client->mProcessID : 0u, __ATOMIC_RELAXED);
+	}
+	say("hot: audio: AddDeviceClient %s client %u pid %d %s\n", d != NULL ? CFStringGetCStringPtr(d->uid,
+	    kCFStringEncodingUTF8) != NULL ? CFStringGetCStringPtr(d->uid, kCFStringEncodingUTF8) : "dev" : "?",
+	    client != NULL ? (unsigned)client->mClientID : 0u, client != NULL ? (int)client->mProcessID : -1, bundle);
 	return 0;
 }
 
@@ -874,6 +945,9 @@ get_property_data(AudioServerPlugInDriverRef drv, AudioObjectID object, pid_t cl
 		*size = sizeof(Float32);
 		return 0;
 	}
+	if (object == OBJECT_ACTUATOR || object == OBJECT_ACTUATOR_OUTPUT || object == OBJECT_ACTUATOR_INPUT) {
+		tele_add(HOT_AUDIO_T_ACT_PROPS, 1u); /* son6 */
+	}
 	pthread_mutex_lock(&lock);
 	v = property(object, address, qualifier_size, qualifier);
 	pthread_mutex_unlock(&lock);
@@ -1065,13 +1139,20 @@ start_io(__unused AudioServerPlugInDriverRef drv, AudioObjectID object, __unused
 	if (d == NULL || object != d->object) {
 		return kAudioHardwareBadObjectError;
 	}
+	tele_add(d->object == OBJECT_SPEAKER ? HOT_AUDIO_T_START_SPK : d->object == OBJECT_HAWKING ? HOT_AUDIO_T_START_HAW :
+	    d->object == OBJECT_ACTUATOR ? HOT_AUDIO_T_START_ACT : d->object == OBJECT_CODEC ? HOT_AUDIO_T_START_COD :
+	    HOT_AUDIO_T_START_BBV, 1u);
 	pthread_mutex_lock(&lock);
+	say("hot: audio: StartIO %s (running %u -> %u)\n", CFStringGetCStringPtr(d->uid, kCFStringEncodingUTF8) != NULL ?
+	    CFStringGetCStringPtr(d->uid, kCFStringEncodingUTF8) : "dev", d->running, d->running + 1);
 	if (d->running++ == 0) {
-		d->anchor = mach_absolute_time();
+		/* son6: GetZeroTimeStamp reads anchor without the lock (IO thread): publish it atomically */
+		__atomic_store_n(&d->anchor, mach_absolute_time(), __ATOMIC_RELEASE);
 		d->periods = 0;
 		if (d->object == OBJECT_SPEAKER) {
 			written = refused = 0;
 			spk_next_sample = -1.0;
+			spk_last_call = spk_last_zts = 0;
 			s = ensure_shm();
 			if (s != NULL) {
 				__atomic_store_n(&s->speaker_running, 1u, __ATOMIC_RELEASE);
@@ -1100,6 +1181,8 @@ stop_io(__unused AudioServerPlugInDriverRef drv, AudioObjectID object, __unused 
 		return kAudioHardwareBadObjectError;
 	}
 	pthread_mutex_lock(&lock);
+	say("hot: audio: StopIO %s (running %u)\n", CFStringGetCStringPtr(d->uid, kCFStringEncodingUTF8) != NULL ?
+	    CFStringGetCStringPtr(d->uid, kCFStringEncodingUTF8) : "dev", d->running);
 	if (d->running != 0 && --d->running == 0) {
 		if (d->object == OBJECT_SPEAKER) {
 			s = ensure_shm();
@@ -1125,20 +1208,35 @@ get_zero_time_stamp(__unused AudioServerPlugInDriverRef drv, AudioObjectID objec
     Float64 *sample_time, UInt64 *host_time, UInt64 *seed)
 {
 	Float64 ticks_per_period = ticks_per_frame * TIMESTAMP_PERIOD;
-	UInt64 now = mach_absolute_time();
+	UInt64 now = mach_absolute_time(), anchor, periods;
 	struct device *d = device_of(object);
 
 	if (d == NULL) {
 		return kAudioHardwareBadObjectError;
 	}
-	pthread_mutex_lock(&lock);
-	while (now >= d->anchor + (UInt64)((Float64)(d->periods + 1) * ticks_per_period)) {
-		d->periods++;
+	/*
+	 * son6: no mutex on the IO thread. son5 took the plugin lock here, shared with property reads, volume changes
+	 * (open/ioctl/stderr under the lock) and StartIO/StopIO of the other devices: a preempted holder made the
+	 * real-time IO thread wait. Same timeline as before: whole periods since the StartIO anchor.
+	 */
+	anchor = __atomic_load_n(&d->anchor, __ATOMIC_ACQUIRE);
+	periods = now > anchor ? (UInt64)((Float64)(now - anchor) / ticks_per_period) : 0;
+	while (periods > 0 && anchor + (UInt64)((Float64)periods * ticks_per_period) > now) {
+		periods--; /* rounding guard: the zero time stamp is never in the future */
 	}
-	*sample_time = (Float64)d->periods * TIMESTAMP_PERIOD;
-	*host_time = d->anchor + (UInt64)((Float64)d->periods * ticks_per_period);
+	*sample_time = (Float64)periods * TIMESTAMP_PERIOD;
+	*host_time = anchor + (UInt64)((Float64)periods * ticks_per_period);
 	*seed = 1;
-	pthread_mutex_unlock(&lock);
+	if (d->object == OBJECT_SPEAKER && d->running != 0) {
+		uint32_t *t = tele();
+		if (t != NULL && spk_last_zts != 0 && now > spk_last_zts) {
+			uint32_t g = ticks_to_us(now - spk_last_zts);
+			if (g > __atomic_load_n(&t[HOT_AUDIO_T_ZTS_MAX_GAP_US], __ATOMIC_RELAXED)) {
+				__atomic_store_n(&t[HOT_AUDIO_T_ZTS_MAX_GAP_US], g, __ATOMIC_RELAXED);
+			}
+		}
+		spk_last_zts = now;
+	}
 	return 0;
 }
 
@@ -1210,13 +1308,57 @@ actuator_write(const int16_t *samples, UInt32 frames)
 
 /* son5: Speaker telemetry for adspd (HAL buffer size and IO cycle discontinuities = overloads) */
 static void
-speaker_stats(const AudioServerPlugInIOCycleInfo *cycle, UInt32 frames)
+speaker_stats(const AudioServerPlugInIOCycleInfo *cycle, UInt32 frames, UInt64 t_entry)
 {
 	struct hot_audio_shm *s = ensure_shm();
-	uint32_t fr, mx;
+	uint32_t fr, mx, *tw;
+	UInt64 now = mach_absolute_time();
+	int32_t lead = 0;
+	uint32_t since_prev = 0;
 
 	if (s == NULL) {
 		return;
+	}
+	/* son6: where does the HAL lose cycles? time inside the plugin, lead of the cycle, gaps between calls */
+	tw = HOT_AUDIO_TELE(s);
+	__atomic_store_n(&tw[HOT_AUDIO_T_MAGIC], HOT_AUDIO_T_MAGIC_V, __ATOMIC_RELAXED);
+	{
+		uint32_t wm = ticks_to_us(now - t_entry);
+		if (wm > __atomic_load_n(&tw[HOT_AUDIO_T_WM_MAX_US], __ATOMIC_RELAXED)) {
+			__atomic_store_n(&tw[HOT_AUDIO_T_WM_MAX_US], wm, __ATOMIC_RELAXED);
+		}
+	}
+	if (spk_last_call != 0 && t_entry > spk_last_call) {
+		since_prev = ticks_to_us(t_entry - spk_last_call);
+		if (since_prev > __atomic_load_n(&tw[HOT_AUDIO_T_CALL_GAP_MAX_US], __ATOMIC_RELAXED)) {
+			__atomic_store_n(&tw[HOT_AUDIO_T_CALL_GAP_MAX_US], since_prev, __ATOMIC_RELAXED);
+		}
+	}
+	spk_last_call = t_entry;
+	if (cycle != NULL && cycle->mOutputTime.mHostTime != 0) {
+		Float64 l = ((Float64)cycle->mOutputTime.mHostTime - (Float64)t_entry) * ns_per_tick / 1000.0;
+		lead = l > 2.0e9 ? 2000000000 : l < -2.0e9 ? -2000000000 : (int32_t)l;
+		if (__atomic_load_n(&tw[HOT_AUDIO_T_LATE_CYCLES], __ATOMIC_RELAXED) == 0 &&
+		    __atomic_load_n(&tw[HOT_AUDIO_T_LEAD_MIN_US], __ATOMIC_RELAXED) == 0 &&
+		    __atomic_load_n(&tw[HOT_AUDIO_T_LEAD_MAX_US], __ATOMIC_RELAXED) == 0) {
+			__atomic_store_n(&tw[HOT_AUDIO_T_LEAD_MIN_US], (uint32_t)lead, __ATOMIC_RELAXED);
+			__atomic_store_n(&tw[HOT_AUDIO_T_LEAD_MAX_US], (uint32_t)lead, __ATOMIC_RELAXED);
+		}
+		if (lead < (int32_t)__atomic_load_n(&tw[HOT_AUDIO_T_LEAD_MIN_US], __ATOMIC_RELAXED)) {
+			__atomic_store_n(&tw[HOT_AUDIO_T_LEAD_MIN_US], (uint32_t)lead, __ATOMIC_RELAXED);
+		}
+		if (lead > (int32_t)__atomic_load_n(&tw[HOT_AUDIO_T_LEAD_MAX_US], __ATOMIC_RELAXED)) {
+			__atomic_store_n(&tw[HOT_AUDIO_T_LEAD_MAX_US], (uint32_t)lead, __ATOMIC_RELAXED);
+		}
+		if (lead < 0) {
+			__atomic_fetch_add(&tw[HOT_AUDIO_T_LATE_CYCLES], 1u, __ATOMIC_RELAXED);
+		}
+	}
+	if (cycle != NULL) {
+		Float64 hl = cycle->mOutputTime.mSampleTime - cycle->mCurrentTime.mSampleTime;
+		uint32_t h = hl < 0 ? 0u : hl > 65535.0 ? 0xffffu : (uint32_t)hl;
+		uint32_t nom = cycle->mNominalIOBufferFrameSize > 0xffffu ? 0xffffu : cycle->mNominalIOBufferFrameSize;
+		__atomic_store_n(&tw[HOT_AUDIO_T_HAL_LEAD_FR], nom << 16 | h, __ATOMIC_RELAXED);
 	}
 	__atomic_store_n(&s->reserved[HOT_AUDIO_R_MAGIC], HOT_AUDIO_STATS_MAGIC, __ATOMIC_RELAXED);
 	__atomic_fetch_add(&s->reserved[HOT_AUDIO_R_SPK_CALLS], 1u, __ATOMIC_RELAXED);
@@ -1235,6 +1377,8 @@ speaker_stats(const AudioServerPlugInIOCycleInfo *cycle, UInt32 frames)
 			__atomic_fetch_add(&s->reserved[HOT_AUDIO_R_SPK_GAPS], 1u, __ATOMIC_RELAXED);
 			__atomic_store_n(&s->reserved[HOT_AUDIO_R_SPK_GAP_FRAMES],
 			    old > 0xffffffffu - add ? 0xffffffffu : old + add, __ATOMIC_RELAXED);
+			__atomic_store_n(&tw[HOT_AUDIO_T_GAP_LEAD_US], (uint32_t)lead, __ATOMIC_RELAXED);
+			__atomic_store_n(&tw[HOT_AUDIO_T_GAP_CALL_US], since_prev, __ATOMIC_RELAXED);
 		}
 		spk_next_sample = t + (Float64)frames;
 	}
@@ -1246,6 +1390,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef drv, __unused AudioObjectID 
     void *buffer, __unused void *secondary)
 {
 	const struct device *d = device_of(stream);
+	UInt64 t_entry = mach_absolute_time();
 
 	if (d == NULL) {
 		return kAudioHardwareBadObjectError;
@@ -1253,14 +1398,18 @@ do_io_operation(__unused AudioServerPlugInDriverRef drv, __unused AudioObjectID 
 	if (operation == kAudioServerPlugInIOOperationReadInput && stream == OBJECT_CODEC_INPUT) {
 		codec_read(buffer, frames);
 	} else if (operation == kAudioServerPlugInIOOperationReadInput) {
+		if (stream == OBJECT_ACTUATOR_INPUT) {
+			tele_add(HOT_AUDIO_T_ACT_IV_READS, 1u); /* son6: silent IV sense */
+		}
 		memset(buffer, 0, (size_t)frames * 2 * d->input_channels);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_ACTUATOR_OUTPUT) {
+		tele_add(HOT_AUDIO_T_ACT_CALLS, 1u);
 		actuator_write(buffer, frames);
 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == OBJECT_SPEAKER_OUTPUT) {
 		int fd = ensure_sink_fd();
 
 		shm_write_speaker(buffer, frames);
-		speaker_stats(cycle, frames);
+		speaker_stats(cycle, frames, t_entry);
 		if (fd < 0 || write(fd, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {
 			refused += frames;
 		}
@@ -1271,7 +1420,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef drv, __unused AudioObjectID 
 
 static AudioServerPlugInDriverInterface interface_vtable = {
 	NULL, query_interface, add_ref, release, initialize, create_device, destroy_device,
-	device_client, device_client, configuration_change, configuration_change,
+	add_device_client, device_client, configuration_change, configuration_change,
 	has_property, is_property_settable, get_property_data_size, get_property_data,
 	set_property_data, start_io, stop_io, get_zero_time_stamp, will_do_io_operation,
 	begin_end_io_operation, do_io_operation, begin_end_io_operation,
