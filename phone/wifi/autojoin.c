@@ -920,7 +920,8 @@ static void auto_poll(uint64_t now)
 		ssid[e->sl] = 0;
 		text_of(t, sizeof(t), e->ssid, e->sl);
 		int r = radio_join(ssid, e->pass);	/* the PMK is derived here, on the phone (PBKDF2-SHA1 4096) */
-		SAY("AUTO: '%s' join (keychain password, %s, ch%u %d) -> %d", t, strlen(e->pass) == 64 ? "PMK" : "PMK derived here",
+		SAY("AUTO: '%s' join (%s, ch%u %d) -> %d", t, strlen(e->pass) == 64 ? "the PMK kept in memory" :
+		    "keychain password, PMK derived here",
 		    channel_of(e->freq), e->rssi, r);
 		if (r) {
 			a_tries = 3;			/* refused at once: the next candidate */
