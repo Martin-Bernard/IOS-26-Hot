@@ -122,6 +122,13 @@ static bool skipDraw(NSString *fragment) {
  skipNote(false,drop?1:0);
  return drop;
 }
+// perf8: the token "!elide" of HOT_SKIP_CYCLE drops no draw (no function name holds "!"); during its slot the exact repeats
+// are drawn (M2V_ELIDE off), so the S lines compare frames with and without the elision in one run (an instrument).
+static bool elideOffInSlot() {
+ const SkipCycle &c=skipCycle();if(!c.on)return false;
+ const size_t slot=skipSlotOf(skipEpochNow());
+ return slot && c.tokens[slot-1]=="!elide";
+}
 static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates;
 struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;};
 struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
@@ -1272,7 +1279,7 @@ static void waitForResource(id resource) {
  if(_full && skipDraw(_inventoryFragment))return;
  if(_elide) {
   elide::Call call;call.type=t;call.count=n;call.instances=i;call.baseInstance=b;call.first=s;
-  if(_elide->draw(call,nullptr,0))return;
+  if(_elide->draw(call,nullptr,0,elideOffInSlot()))return;
  }
  [self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];
 }
@@ -1295,7 +1302,7 @@ static void waitForResource(id resource) {
   const uint8_t *contents=(const uint8_t *)[(NBBuffer *)b contents];const uint64_t length=[(NBBuffer *)b length];
   // As metal2vulkan's draw_indexed_primitives reads them: from the offset's low 32 bits, rounded down to an index.
   const uint64_t size=k==MTLIndexTypeUInt16?2:4,low=(uint64_t)(uint32_t)o,at=low-low%size;
-  if(_elide->draw(call,contents && at<=length?contents+at:nullptr,contents && at<=length?length-at:0))return;
+  if(_elide->draw(call,contents && at<=length?contents+at:nullptr,contents && at<=length?length-at:0,elideOffInSlot()))return;
  }
  [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
 }
