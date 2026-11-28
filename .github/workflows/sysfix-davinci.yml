@@ -1,0 +1,54 @@
+name: sysfix-davinci
+
+# libhot_sysfix.dylib for the Xiaomi Mi 9T "davinci" image chain (phone/media/build.sh, unchanged): the perf2 work adds a
+# Preferences branch (CABackdropLayer live-capture bypass, same switch as SpringBoard/backboardd). Artifact only; the
+# davinci image chain (ios26/perf) replaces the overlay member usr/local/lib/libhot_sysfix.dylib with it.
+on:
+  workflow_dispatch:
+  push:
+    branches: [davinci-perf]
+    paths:
+      - "phone/media/**"
+      - ".github/workflows/sysfix-davinci.yml"
+
+concurrency:
+  group: sysfix-davinci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        run: |
+          DEV_DIR=$(xcode-select -p 2>/dev/null || true)
+          if [ -z "$DEV_DIR" ] || [ ! -d "$DEV_DIR" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=/Applications/Xcode.app
+            sudo xcode-select -s "$XC"
+            DEV_DIR="$XC/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          chmod +x work/userland/bin/ios-cc
+
+      - name: Build libhot_media + libhot_sysfix (phone/media/build.sh)
+        run: |
+          sh phone/media/build.sh
+          file phone/media/out/libhot_sysfix.dylib
+          strings phone/media/out/libhot_sysfix.dylib | grep -F 'CABackdropLayer live capture bypass active'
+          strings phone/media/out/libhot_sysfix.dylib | grep -xF 'Preferences'
+          otool -l phone/media/out/libhot_sysfix.dylib | grep -A4 LC_BUILD_VERSION || true
+          shasum -a 256 phone/media/out/libhot_sysfix.dylib | tee phone/media/out/libhot_sysfix.dylib.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sysfix-davinci
+          path: |
+            phone/media/out/libhot_sysfix.dylib
+            phone/media/out/libhot_sysfix.dylib.sha256
+          if-no-files-found: error

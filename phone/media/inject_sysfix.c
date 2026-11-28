@@ -783,6 +783,19 @@ hot_try_hook_backdrop_layer(const char *who)
 	    who);
 }
 
+/* ---- Settings (Preferences): same CABackdropLayer live capture bypass (davinci, Mi 9T) ----
+ *
+ * On the Adreno 618 (610 MHz max for the Mi 9T speed bin) scrolling Settings keeps backboardd at ~3 GPU
+ * submissions of ~15 ms per displayed frame (Liquid Glass bars and the scroll-edge blur re-captured each frame):
+ * ~20 fps. SpringBoard and backboardd already skip live backdrop capture above; Preferences gets the same hook
+ * (same /var/local/live-glass switch to restore live refraction).
+ */
+static void
+pref_image_added(__unused const struct mach_header *header, __unused intptr_t slide)
+{
+	hot_try_hook_backdrop_layer("Preferences");
+}
+
 /* ---- SpringBoard: snapshot format & iOS 26+ CloudConfiguration bypass ---- */
 
 #define SNAPSHOT_FORMAT_PNG  0L
@@ -1503,6 +1516,9 @@ hot_sysfix_init(void)
 		_dyld_register_func_for_add_image(sb_image_added);
 		sb_image_added(NULL, 0);
 		sb_start_ringer_unmute();
+	} else if (strcmp(name, "Preferences") == 0) {
+		_dyld_register_func_for_add_image(pref_image_added);
+		pref_image_added(NULL, 0);
 	} else if (strcmp(name, "akd") == 0) {
 		_dyld_register_func_for_add_image(akd_image_added);
 		akd_image_added(NULL, 0);
