@@ -70,6 +70,16 @@ jobs:
           /tmp/test-autojoin | tee /tmp/test-autojoin.log
           grep -q '^AUTOJOIN_TEST_OK$' /tmp/test-autojoin.log
 
+      - name: Host test of bridge.c wifiui1 (wland's own join announced to the kernel station; fake radio and kernel)
+        run: |
+          cd phone/wifi
+          clang -O1 -Wall -Wextra -Werror -Wno-unused-parameter -o /tmp/test-wifiui test-wifiui.c
+          /tmp/test-wifiui | tee /tmp/test-wifiui.log
+          grep -q '^WIFIUI_TEST_OK$' /tmp/test-wifiui.log
+          grep -q "WIFI UI: 'Maison' joined by wland: told to the kernel station for wifid (ASSOCIATE en0, try 1) -> 0" /tmp/test-wifiui.log
+          grep -q "WIFI UI: 'Maison' taken by the kernel station" /tmp/test-wifiui.log
+          ! grep -iE 'a0a1a2a3|a0 a1 a2' /tmp/test-wifiui.log
+
       - name: Host test of gnss.c (gps1 QMI LOC client; fake modem, synthetic position)
         run: |
           cd phone/wifi

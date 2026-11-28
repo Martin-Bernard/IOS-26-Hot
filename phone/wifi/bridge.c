@@ -376,7 +376,7 @@ _Static_assert(sizeof(struct ui_assoc) == 908 && offsetof(struct ui_assoc, ssid_
 
 enum { UI_IDLE, UI_LIST, UI_ASK, UI_WAIT, UI_DONE };
 static struct {
-	int state, tries, refused, in_on_join;
+	int state, tries, refused, in_on_join, pending;	/* pending: requests the station has not brought back yet */
 	unsigned announced;
 	uint64_t at, asked_ms, done_ms;
 	uint8_t ssid[32];
@@ -469,8 +469,9 @@ static void ui_poll(uint64_t now)
 		       (unsigned long long)now, ssid, ui.tries, rc);
 		if (rc == 0) {
 			ui.state = UI_WAIT;
+			ui.pending++;
 			ui.asked_ms = now;
-			ui.at = now + 15000;
+			ui.at = now + 30000;	/* (the station may first finish a scan of wifid's: <= 25 s) */
 		} else if (ui.tries < 3) {
 			ui.at = now + 5000;
 		} else {
@@ -494,15 +495,23 @@ static int ui_own_join(const struct fw_join *j)
 	uint8_t cur[32];
 	char ssid[33];
 	unsigned cl = radio_ssid(cur, NULL);
-	if (ui.state != UI_WAIT || j->ssid_len != ui.ssid_len || memcmp(j->ssid, ui.ssid, ui.ssid_len))
+	if (ui.pending > 0 && link_ms() - ui.asked_ms > 60000)
+		ui.pending = 0;			/* (requests the station merged into one) */
+	if (ui.pending <= 0 || j->ssid_len != ui.ssid_len || memcmp(j->ssid, ui.ssid, ui.ssid_len))
 		return 0;
+	ui.pending--;
 	memcpy(ssid, ui.ssid, ui.ssid_len);
 	ssid[ui.ssid_len] = 0;
 	if (!radio_joined() || cl != j->ssid_len || memcmp(cur, j->ssid, cl)) {
-		ui.state = UI_IDLE;
+		if (ui.state == UI_WAIT)
+			ui.state = UI_IDLE;
 		printf("[%6llu] WIFI UI: '%s': the station asked after the link went (%llu ms): answered ENOTCONN\n",
 		       (unsigned long long)link_ms(), ssid, (unsigned long long)(link_ms() - ui.asked_ms));
 		bridge_status(FW_JOIN_DONE, ENOTCONN);
+		return 1;
+	}
+	if (ui.state == UI_DONE) {		/* a late answer to a repeated request: already announced */
+		bridge_status(FW_JOIN_DONE, 0);
 		return 1;
 	}
 	ui.state = UI_DONE;
