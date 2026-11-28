@@ -1,0 +1,333 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index f2530c5..f207b11 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -41,6 +41,7 @@
+ #include <machine/atomic.h>
+ #include <sys/fcntl.h>
+ #include <sys/vnode.h>
++#include <sys/mount.h>
+ #include <kern/kalloc.h>
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -66,6 +67,10 @@ extern void flame_wlan_init(void);
+ extern void sweet_gpu_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_publish_disk0(uint64_t bytes);       /* SweetPlatformExpert.cpp (0193) */
++extern void sweet_disk0_size(uint64_t bytes);          /* SweetPlatformExpert.cpp (0194) */
++static void sweet_ufs_window(void);                    /* 0194: iOS window of the partition */
++static void sweet_growfs_start(void);                  /* 0194: hot-growfs (davincigrowfs=1) */
++static void sweet_ufs_refused(uint64_t off, uint32_t count);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -119,6 +124,7 @@ static struct {
+ 	uint8_t part_lun;                       /* LUN of the named partition: the only one written */
+ 	uint8_t tag;
+ 	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
++	uint64_t ios_blocks;                    /* 0194: blocks exposed as ufsroot0 (0 = not set: no I/O) */
+ 	uint32_t secsize;                       /* logical sector size for the BSD layer */
+ 	bool writable;                          /* boot-arg ufsrw=1 */
+ 	bool cache;                             /* boot-arg ufscache=1 */
+@@ -432,7 +438,7 @@ sweet_ufs_strategy(buf_t bp)
+ 	caddr_t vaddr = NULL;
+ 	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
+ 	uint32_t count = buf_count(bp);
+-	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
++	uint64_t part_bytes = su.ios_blocks * UFS_BLOCK;      /* 0194: the iOS window, never the reserved tail */
+ 
+ 	bool rd = buf_flags(bp) & B_READ;
+ 
+@@ -442,7 +448,10 @@ sweet_ufs_strategy(buf_t bp)
+ 		goto done;
+ 	}
+ 	if (off > part_bytes || count > part_bytes - off) {
+-		error = EINVAL;
++		if (!rd) {
++			sweet_ufs_refused(off, count);
++		}
++		error = rd ? EINVAL : EPERM;
+ 		goto done;
+ 	}
+ 	if (count == 0) {
+@@ -515,8 +524,8 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 	case DKIOCGETPHYSICALBLOCKSIZE:
+ 		*f = UFS_BLOCK;
+ 		return 0;
+-	case DKIOCGETBLOCKCOUNT:
+-		*o = su.nblocks * UFS_BLOCK / su.secsize;
++	case DKIOCGETBLOCKCOUNT:        /* 0194: hfs_extendfs never goes past this */
++		*o = su.ios_blocks * UFS_BLOCK / su.secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+ 		*f = su.writable;
+@@ -561,7 +570,7 @@ sweet_ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+ static int
+ sweet_ufs_psize(__unused dev_t dev)
+ {
+-	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
++	return su.ready ? (int)MIN(su.ios_blocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
+ }
+ 
+ static int
+@@ -785,7 +794,9 @@ sweet_ufs_init(void)
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
++	sweet_ufs_window();                             /* 0194: before anyone can open ufsroot0 */
+ 	sweet_publish_disk0(sweet_ufs_fs_bytes());     /* 0193: Settings > iPhone Storage capacity */
++	sweet_growfs_start();                           /* 0194: davincigrowfs=1 */
+ 	(void)sweet_davinci_wifi();
+ 	sweet_log_start();
+ 	sweet_sample_start();
+@@ -1624,6 +1635,205 @@ sweet_log_start(void)
+ 	}
+ }
+ 
++/*
++ * 0194 (stockage2, 28/11, Martin: "coupe en 2 et prends que 64 giga"): the iOS window.
++ * ufsroot0 / rufsroot0 expose only the first su.ios_blocks blocks of the partition:
++ * strategy, DKIOCGETBLOCKCOUNT and psize stop there, so HFS (hfs_extendfs included,
++ * which refuses a size above DKIOCGETBLOCKCOUNT x DKIOCGETBLOCKSIZE with ENOSPC) never
++ * reaches what lies beyond: free space, then the reserved tail (8 DAVINCI SHOT slots,
++ * RAM rescue, shim log and disk log ring = the last SWEET_SHOT_TAIL + SWEET_SHOT_AREA
++ * blocks, read by the USB rescue image), which only the kernel writes, with
++ * ufs_write_blocks() over the whole partition. A write past the window is refused
++ * (EPERM) and logged. davinci: window = boot-arg davinciiosbytes (default 64 000 000 000
++ * bytes, in whole 4 KiB blocks), never past the reserved tail, never below the current
++ * HFS volume. Other boards: the whole partition, as before.
++ */
++#define SWEET_IOS_BYTES_DEFAULT 64000000000ULL
++
++static void
++sweet_ufs_window(void)
++{
++	uint64_t want = SWEET_IOS_BYTES_DEFAULT, tail = su.nblocks, vol, blocks;
++	bool given = PE_parse_boot_argn("davinciiosbytes", &want, sizeof(want));
++
++	if (!given && !sweet_davinci()) {
++		su.ios_blocks = su.nblocks;
++		printf("STORAGE: iOS window = whole partition (%llu blocks): not davinci\n", su.nblocks);
++		return;
++	}
++	if (su.nblocks >= (uint64_t)SWEET_SHOT_TAIL + SWEET_SHOT_AREA + 2) {
++		tail = su.nblocks - SWEET_SHOT_TAIL - SWEET_SHOT_AREA;
++	}
++	vol = (sweet_ufs_fs_bytes() + UFS_BLOCK - 1) / UFS_BLOCK;
++	blocks = MIN(want / UFS_BLOCK, tail);
++	if (blocks < vol) {
++		blocks = MIN(vol, su.nblocks);  /* never hide a part of the volume about to be mounted */
++	}
++	su.ios_blocks = blocks;
++	printf("STORAGE: iOS window %llu bytes (%llu blocks of %llu, %s %llu); HFS volume %llu blocks; "
++	    "left free after the window %llu blocks; reserved tail from block %llu (%llu blocks) never exposed\n",
++	    blocks * UFS_BLOCK, blocks, su.nblocks, given ? "davinciiosbytes" : "default", want, vol,
++	    tail > blocks ? tail - blocks : 0, tail, su.nblocks - tail);
++	if (vol > tail) {
++		printf("STORAGE: WARNING: HFS volume (%llu blocks) overlaps the reserved tail (block %llu)\n", vol, tail);
++	}
++}
++
++static void
++sweet_ufs_refused(uint64_t off, uint32_t count)
++{
++	static uint32_t refused;
++	uint32_t n = os_atomic_inc(&refused, relaxed);
++
++	if (n <= 16 || (n % 256) == 0) {
++		printf("STORAGE: refused HFS write of %u bytes at byte %llu: past the iOS window (%llu bytes), "
++		    "reserved tail untouched (#%u)\n", count, off, su.ios_blocks * UFS_BLOCK, n);
++	}
++}
++
++/*
++ * 0194 hot-growfs (boot-arg davincigrowfs=1, default 0): grow the root HFS+ volume
++ * once, online, to the whole iOS window: VNOP_IOCTL(root vnode, HFSIOC_RESIZE_VOLUME)
++ * = exactly what fsctl("/", HFSIOC_RESIZE_VOLUME, &size, 0) from a root tool reaches
++ * (hfs_vnop_ioctl -> hfs_extendfs, hfs-715.120.4: journaled HFS+, size a multiple of
++ * the 512 and 4096 byte sectors, at most the device). In the kernel and not as a
++ * launchd tool because the boot image has no room for one more Mach-O in its overlay
++ * (12 KiB left under 26 652 672 bytes). Idempotent: nothing when the volume already
++ * fills the window. Starts once the root is mounted read-write, at the earliest
++ * davincigrowfsdelay seconds (default 30) after the UFS driver; STORAGE: lines before,
++ * every 2 s while HFS works, after (sizes, free space, error) ; then the disk0 "Size".
++ */
++#define SWEET_HFSIOC_RESIZE_PROGRESS    _IOR('h', 1, u_int32_t)   /* hfs_fsctl.h */
++#define SWEET_HFSIOC_RESIZE_VOLUME      _IOW('h', 2, u_int64_t)
++
++extern struct vnode *rootvnode;
++static int sweet_growfs_chan;
++static volatile int sweet_growfs_busy;
++
++static uint64_t
++sweet_growfs_vol(mount_t mp, vfs_context_t ctx, uint64_t *avail)
++{
++	struct vfs_attr va;
++
++	*avail = 0;
++	VFSATTR_INIT(&va);
++	VFSATTR_WANTED(&va, f_blocks);
++	VFSATTR_WANTED(&va, f_bavail);
++	VFSATTR_WANTED(&va, f_bsize);
++	if (vfs_getattr(mp, &va, ctx) != 0 || !VFSATTR_IS_SUPPORTED(&va, f_blocks) ||
++	    !VFSATTR_IS_SUPPORTED(&va, f_bsize)) {
++		return 0;
++	}
++	if (VFSATTR_IS_SUPPORTED(&va, f_bavail)) {
++		*avail = va.f_bavail * va.f_bsize;
++	}
++	return va.f_blocks * va.f_bsize;
++}
++
++static void
++sweet_growfs_progress(__unused void *arg, __unused wait_result_t wr)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++
++	for (uint32_t s = 2; sweet_growfs_busy; s += 2) {
++		(void)tsleep(&sweet_growfs_chan, PZERO, "growfsp", 2 * hz);
++		if (!sweet_growfs_busy) {
++			break;
++		}
++		uint32_t pct = 0;
++		int e = ENXIO;
++		vnode_t root = vfs_rootvnode();
++		if (root != NULLVP) {
++			e = VNOP_IOCTL(root, SWEET_HFSIOC_RESIZE_PROGRESS, (caddr_t)&pct, 0, ctx);
++			vnode_put(root);
++		}
++		printf("STORAGE: hot-growfs: in progress, %u s (HFS resize progress %u%%, %d)\n", s, pct, e);
++	}
++}
++
++static void
++sweet_growfs_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t delay_s = 30, waited = 0;
++	vfs_context_t ctx = vfs_context_kernel();
++	uint64_t target = su.ios_blocks * UFS_BLOCK, newsize, before, after, freeb, freea, t0, ns = 0;
++	vnode_t root = NULLVP;
++	thread_t th;
++	int error;
++
++	PE_parse_boot_argn("davincigrowfsdelay", &delay_s, sizeof(delay_s));
++	for (;; waited++) {
++		if (rootvnode != NULLVP && waited >= delay_s) {
++			root = vfs_rootvnode();
++			if (root != NULLVP && !vfs_isrdonly(vnode_mount(root))) {
++				break;
++			}
++			if (root != NULLVP) {
++				vnode_put(root);
++				root = NULLVP;
++			}
++		}
++		if (waited >= 600) {
++			printf("STORAGE: hot-growfs: ERROR: root not mounted read-write after %u s: nothing done\n", waited);
++			return;
++		}
++		(void)tsleep(&sweet_growfs_chan, PZERO, "growfs", hz);
++	}
++	before = sweet_growfs_vol(vnode_mount(root), ctx, &freeb);
++	if (before == 0) {
++		printf("STORAGE: hot-growfs: ERROR: no size for the root volume: nothing done\n");
++		goto out;
++	}
++	if (before >= target) {
++		printf("STORAGE: hot-growfs: already grown: volume %llu bytes >= iOS window %llu bytes, free %llu bytes: "
++		    "nothing to do\n", before, target, freeb);
++		goto out;
++	}
++	printf("STORAGE: hot-growfs: growing / from %llu to %llu bytes (+%llu), free before %llu bytes (%u s after the "
++	    "UFS driver)\n", before, target, target - before, freeb, waited);
++	sweet_growfs_busy = 1;
++	if (kernel_thread_start(sweet_growfs_progress, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++	newsize = target;
++	t0 = mach_absolute_time();
++	error = VNOP_IOCTL(root, SWEET_HFSIOC_RESIZE_VOLUME, (caddr_t)&newsize, 0, ctx);
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	sweet_growfs_busy = 0;
++	wakeup(&sweet_growfs_chan);
++	after = sweet_growfs_vol(vnode_mount(root), ctx, &freea);
++	if (error) {
++		printf("STORAGE: hot-growfs: ERROR %d after %llu ms: volume %llu bytes, free %llu bytes\n",
++		    error, ns / NSEC_PER_MSEC, after, freea);
++	} else {
++		printf("STORAGE: hot-growfs: done in %llu ms: volume %llu -> %llu bytes, free %llu -> %llu bytes\n",
++		    ns / NSEC_PER_MSEC, before, after, freeb, freea);
++	}
++	if (after != 0 && after != before) {
++		sweet_disk0_size(after);
++	}
++out:
++	vnode_put(root);
++}
++
++static void
++sweet_growfs_start(void)
++{
++	uint32_t on = 0;
++	thread_t th;
++
++	PE_parse_boot_argn("davincigrowfs", &on, sizeof(on));
++	if (!on || !su.writable) {
++		printf("STORAGE: hot-growfs: off (davincigrowfs=%u, ufsrw=%d): volume left as is\n", on, su.writable);
++		return;
++	}
++	if (kernel_thread_start(sweet_growfs_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++		printf("STORAGE: hot-growfs: armed: the root volume will be grown to %llu bytes once mounted read-write\n",
++		    su.ios_blocks * UFS_BLOCK);
++	}
++}
++
+ /* Root device for rd=ufsroot0 (IOFindBSDRoot). */
+ int sweet_ufs_rootdev(dev_t *dev);
+ 
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index a8fb875..09ba5d6 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -567,6 +567,7 @@ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
+  * capacity - the volume's free space).
+  */
+ extern "C" void sweet_publish_disk0(uint64_t bytes);
++static IOService *sweet_disk0;         /* 0194: kept for sweet_disk0_size() */
+ 
+ extern "C" void
+ sweet_publish_disk0(uint64_t bytes)
+@@ -598,6 +599,8 @@ sweet_publish_disk0(uint64_t bytes)
+ 	media->setProperty("Ejectable", false);
+ 	if (media->attach(IOService::getResourceService())) {
+ 		media->registerService();
++		media->retain();
++		sweet_disk0 = media;
+ 		IOLog("SWEET UFS: disk0 published for MobileGestalt, Size %llu bytes (%llu MiB)\n",
+ 		    bytes, bytes >> 20);
+ 	} else {
+@@ -605,4 +608,23 @@ sweet_publish_disk0(uint64_t bytes)
+ 	}
+ 	media->release();
+ }
++
++/*
++ * 0194: the root HFS+ volume was grown online (hot-growfs, bsd/dev/sweet_ufs.c): the
++ * disk0 "Size" follows the volume in the same boot (MobileGestalt reads it again
++ * in every process that asks; Settings caches it per process).
++ */
++extern "C" void sweet_disk0_size(uint64_t bytes);
++
++extern "C" void
++sweet_disk0_size(uint64_t bytes)
++{
++	if (sweet_disk0 == NULL || bytes == 0) {
++		IOLog("STORAGE: disk0 Size not updated (%s)\n", sweet_disk0 == NULL ? "disk0 not published" : "no size");
++		return;
++	}
++	sweet_disk0->setProperty("Size", (unsigned long long)bytes, 64);
++	IOLog("STORAGE: disk0 Size now %llu bytes (%llu MiB): Settings > iPhone Storage capacity\n",
++	    bytes, bytes >> 20);
++}
+ #endif /* SWEET */

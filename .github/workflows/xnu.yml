@@ -200,3 +200,29 @@ jobs:
           path: out-debug/
           retention-days: 3
           if-no-files-found: ignore
+
+  # davinci 0194 (stockage2): hot-growfs bench on a real Apple HFS + iOS arm64 build of the userland tool.
+  hot-growfs:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bench (journaled HFSX at the start of a larger device, grown online by fsctl HFSIOC_RESIZE_VOLUME)
+        run: bash tools/bench-hot-growfs.sh 2>&1 | tee bench-hot-growfs.log
+
+      - name: Build hot-growfs for iOS arm64 (ad hoc signed)
+        if: always()
+        run: |
+          mkdir -p out-hgf
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall -o out-hgf/hot-growfs phone/tools/hot-growfs.c
+          codesign -f -s - out-hgf/hot-growfs
+          cp bench-hot-growfs.log out-hgf/ || true
+          (cd out-hgf && shasum -a 256 hot-growfs > SHA256SUMS && ls -la)
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hot-growfs
+          path: out-hgf/
+          if-no-files-found: warn
