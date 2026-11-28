@@ -85,8 +85,9 @@ struct Call {
 class Track {
  public:
   // Asked again at each draw for a buffer compared by its bytes: whether its CPU view is still the GPU's (the plugin may
-  // have seen a GPU write to it since it was bound).
-  using Check = bool (*)(const void *object);
+  // have seen a GPU write to it since it was bound) over the bytes [from, to) of the buffer (perf11: a compute dispatch
+  // marks only the bytes its kernel may write; to may be UINT64_MAX, the end of the buffer).
+  using Check = bool (*)(const void *object, uint64_t from, uint64_t to);
   void setCheck(Check check) { check_ = check; }
   // stage: the bridge's numbering, 1 vertex, 2 fragment; anything else marks the state changed.
   void setBuffer(uint32_t stage, uint64_t index, const void *object, const uint8_t *base, uint64_t length,
@@ -141,14 +142,18 @@ class Track {
   void setVisibility(bool counting) { visibility_ = counting; dirty_ = true; }
   void changed() { dirty_ = true; }
 
-  // perf9 (M2V_COVER): a vertex-stage buffer's bytes from its offset, where the CPU's view is the GPU's (the rule above).
-  bool view(uint64_t index, const uint8_t *&p, uint64_t &avail) const {
+  // perf9 (M2V_COVER): a vertex-stage buffer's bytes from its offset, where the CPU's view is the GPU's (the rule above);
+  // perf11: the caller reads at most the bytes [from, to) after the offset, which alone are asked of the check.
+  bool view(uint64_t index, const uint8_t *&p, uint64_t &avail, uint64_t from = 0, uint64_t to = UINT64_MAX) const {
     if (index >= kSlots) return false;
     const Slot &s = slots_[0][index];
     if (!s.set) return false;
     if (s.isBytes) { p = s.bytes.data(); avail = s.bytes.size(); return p != nullptr; }
-    if (!s.cpu || !s.base || counters().contentOff.load(std::memory_order_relaxed) || (check_ && !check_(s.object))) return false;
-    if (s.offset > s.length) return false;
+    if (s.offset > s.length || from > to) return false;
+    const uint64_t lo = s.offset + from < s.offset ? UINT64_MAX : s.offset + from;
+    const uint64_t hi = s.offset + to < s.offset ? UINT64_MAX : s.offset + to;
+    if (!s.cpu || !s.base || counters().contentOff.load(std::memory_order_relaxed) || (check_ && !check_(s.object, lo, hi)))
+      return false;
     p = s.base + s.offset; avail = s.length - s.offset;
     return true;
   }
@@ -240,7 +245,7 @@ class Track {
         append(out, mark, 2); append(out, s.bytes.data(), s.bytes.size());
         continue;
       }
-      if (!s.isBytes && (named || !s.cpu || !s.base || !content || (check_ && !check_(s.object)))) {
+      if (!s.isBytes && (named || !s.cpu || !s.base || !content || (check_ && !check_(s.object, 0, UINT64_MAX)))) {
         identity(out, 0xED, i, s.object, s.offset);
         continue;
       }

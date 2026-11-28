@@ -138,6 +138,9 @@ NmbComputePipeline *nmb_compute_pipeline_new(NmbDevice *, NmbFunction *);
 void nmb_compute_pipeline_release(NmbComputePipeline *);
 uint64_t nmb_compute_pipeline_max_threads(const NmbComputePipeline *);
 uint64_t nmb_compute_pipeline_execution_width(const NmbComputePipeline *);
+/* davinci perf11 (metal2vulkan 0107): where the kernel may write the buffer bound at Metal buffer index `index`:
+   0 nowhere, 1 at most [*start, *start + *len) from the bind offset, 2 from the bind offset to the end, 3 anywhere. */
+uint32_t nmb_compute_pipeline_buffer_write(const NmbComputePipeline *, uint32_t index, int64_t *start, uint64_t *len);
 uint64_t nmb_compute_pipeline_static_threadgroup_memory(const NmbComputePipeline *);
 bool nmb_compute_pipeline_required_threads(const NmbComputePipeline *, uint64_t out[3]);
 

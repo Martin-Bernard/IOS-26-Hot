@@ -1,0 +1,60 @@
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/mod.rs b/crates/metal2vulkan-runtime/src/pipeline/mod.rs
+index 38d684d..2c4977a 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/mod.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/mod.rs
+@@ -879,6 +879,55 @@ impl ComputePipelineState {
+         !self.interface().texture_writing_stages.is_empty()
+     }
+ 
++    /// IOS-26-Hot davinci 0107: where the kernel may write the buffer bound at Metal buffer index
++    /// `index` (a runtime extension, with no Metal counterpart), from the slots of the interface
++    /// above (`BufferSlot::access`, which the binder places the kernel's write barriers by, and the
++    /// slot's proven `window`, relative to the bind offset). `(0, 0, 0)`: nowhere (no statically
++    /// used buffer slot at the index, a read-only one, or a function table read as words);
++    /// `(1, start, len)`: at most the bytes `[start, start + len)` from the bind offset
++    /// (`Window::Bounded`; `start` may be negative); `(2, 0, 0)`: anywhere from the bind offset to
++    /// the end of the buffer (`Window::Whole` of a descriptor-form slot); `(3, 0, 0)`: anywhere in
++    /// the buffer, the answer for any doubt: a `Window::Whole` device-address slot, a slot of
++    /// another class at the index, a tile function, and a kernel that reads the resident root
++    /// table (an address it loads may be any buffer's) or may encode indirect commands.
++    pub fn buffer_write_window(&self, index: u32) -> (u32, i64, u64) {
++        use metal2vulkan::pipeline::{BufferForm, BufferKind, SlotClass, SlotInterface, Window};
++        let interface = self.interface();
++        if self.is_tile() || interface.needs_pointer_translation || interface.reaches_command_buffers
++        {
++            return (3, 0, 0);
++        }
++        let mut answer = (0u32, 0i64, 0u64);
++        for (slot, what) in &interface.slots {
++            if slot.class != SlotClass::Buffer || slot.index != index {
++                continue;
++            }
++            let this = match what {
++                SlotInterface::Buffer(b) if b.kind != BufferKind::Buffer || !b.access.write => {
++                    (0, 0, 0)
++                }
++                SlotInterface::Buffer(b) => match (b.window, b.form) {
++                    (Window::Bounded { start, len }, _) => (1, start, len),
++                    (Window::Whole, BufferForm::Descriptor(_)) => (2, 0, 0),
++                    _ => (3, 0, 0),
++                },
++                _ => (3, 0, 0),
++            };
++            // Two slots at one index (a kernel has one stage, so one slot): the union of two
++            // bounded windows, anywhere for any other pair.
++            answer = match (answer, this) {
++                ((0, ..), t) | (t, (0, ..)) => t,
++                ((1, s0, l0), (1, s1, l1)) => {
++                    let lo = s0.min(s1);
++                    let hi = (s0 as i128 + l0 as i128).max(s1 as i128 + l1 as i128);
++                    (1, lo, u64::try_from(hi - lo as i128).unwrap_or(u64::MAX))
++                }
++                _ => (3, 0, 0),
++            };
++        }
++        answer
++    }
++
+     /// `supportIndirectCommandBuffers` (the descriptor's; false for a state made from a
+     /// function).
+     pub fn support_indirect_command_buffers(&self) -> bool {

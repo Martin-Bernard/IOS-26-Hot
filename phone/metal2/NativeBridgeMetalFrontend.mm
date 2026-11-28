@@ -15,6 +15,7 @@
 #include <set>
 #include "Elide.h"
 #include "Cover.h"
+#include "Ranges.h"
 #include <atomic>
 #include <initializer_list>
 #include <mutex>
@@ -223,7 +224,10 @@ static void waitForResource(id resource);
 - (NSUInteger)resourceSize {return [self allocatedSize];} \
 - (int)setOwnerWithIdentity:(unsigned)identity {(void)identity;return 46; /* KERN_NOT_SUPPORTED */} \
 - (void)waitUntilComplete {waitForResource(self);}
-@interface NBBuffer : NBObject
+@interface NBBuffer : NBObject {
+@public
+ ranges::Written _kWritten;  // perf11: the byte ranges a compute dispatch may write (Ranges.h; under gElideRangeLock)
+}
 @property(nonatomic) NmbBuffer *handle;
 @property(nonatomic) MTLResourceOptions options;
 @property(nonatomic,copy) void (^deallocator)(void *,NSUInteger);
@@ -967,7 +971,32 @@ static void elideMarkBuffer(id b,char why) {
  x.elideGpuWritten=YES;
 }
 static void elideMarkTexture(id t,char why) {if([t isKindOfClass:[NBTexture class]] && ((NBTexture *)t).buffer)elideMarkBuffer(((NBTexture *)t).buffer,why);}
-static bool elideBufferIsCpu(const void *object) {
+// perf11: a compute dispatch marks only the bytes its kernel may write in a buffer it is given (metal2vulkan 0107: the slot's
+// write access, which the runtime places the kernel's write barriers by, and its proven window from the bind offset), not the
+// whole buffer: Core Animation gives a compute kernel its 256 KB shared ring, the one that holds the indices of its plain fills
+// (perf10: every unread fill index was 'c'). A buffer keeps at most 8 disjoint ranges (merged when they meet); a 9th turns into
+// a whole mark. Marks stay for the buffer's life, as whole marks do.
+static std::mutex gElideRangeLock;
+static void elideMarkRange(NBBuffer *x,uint64_t lo,uint64_t hi) {
+ const uint64_t length=[x length];
+ bool whole;
+ {std::lock_guard<std::mutex> g(gElideRangeLock);whole=x->_kWritten.mark(lo,hi,length);}
+ if(whole)elideMarkBuffer(x,'c');
+}
+// Whether a compute dispatch may write any byte of [from, to).
+static bool elideRangeHit(NBBuffer *x,uint64_t from,uint64_t to) {
+ std::lock_guard<std::mutex> g(gElideRangeLock);
+ return x->_kWritten.hit(from,to);
+}
+// The CPU's view of the bytes [from, to) of a buffer is the GPU's: no whole mark, no IOSurface, CPU contents, no compute range.
+static bool elideBufferRangeIsCpu(const void *object,uint64_t from,uint64_t to) {
+ NBBuffer *b=(__bridge NBBuffer *)object;
+ return b && !b.elideGpuWritten && !b.surfaceOwner && [b contents] && !elideRangeHit(b,from,to);
+}
+// The whole buffer (M2V_ELIDE's comparisons: perf8's rule, compute ranges included).
+static bool elideBufferIsCpu(const void *object) {return elideBufferRangeIsCpu(object,0,UINT64_MAX);}
+// At bind time (the tracker's slot flag): no whole mark; the ranges are asked at each read (Elide.h Check).
+static bool elideBufferUnmarked(const void *object) {
  NBBuffer *b=(__bridge NBBuffer *)object;
  return b && !b.elideGpuWritten && !b.surfaceOwner && [b contents];
 }
@@ -1003,6 +1032,10 @@ static void waitForResource(id resource) {
 }
 // perf9 (M2V_COVER): a render encoder may hold one draw back; any call of another kind records it first (NBRenderEncoder).
 - (void)coverFlush {}
+// perf11: a compute encoder (NBComputeEncoder) keeps its buffer bindings and marks, at each pipeline, binding and dispatch, the
+// bytes its kernel may write; any other encoder that saw a stage-0 buffer marks it whole, as before.
+- (void)computeBuffer:(NBBuffer *)b offset:(NSUInteger)o index:(NSUInteger)i {(void)o;(void)i;if(b)elideMarkBuffer(b,'c');}
+- (void)computeOffset:(NSUInteger)o index:(NSUInteger)i {(void)o;(void)i;}
 - (bool)coverQueue:(int)kind stage:(uint32_t)stage index:(NSUInteger)index buffer:(id)buffer offset:(NSUInteger)offset
              bytes:(const void *)bytes length:(NSUInteger)length {
  (void)kind;(void)stage;(void)index;(void)buffer;(void)offset;(void)bytes;(void)length;return false;
@@ -1029,9 +1062,11 @@ static void waitForResource(id resource) {
   if([(NBBuffer *)buffer surfaceOwner]){[_commandBuffer.surfaces addObject:buffer];[_commandBuffer.writtenSurfaces addObject:buffer];}
  }
  if(_elide)_elide->setBuffer(stage,index,(__bridge const void *)buffer,buffer?(const uint8_t *)[(NBBuffer *)buffer contents]:nullptr,buffer?[(NBBuffer *)buffer length]:0,offset,
-  buffer && elideBufferIsCpu((__bridge const void *)buffer));
+  buffer && elideBufferUnmarked((__bridge const void *)buffer));
  // perf9: a compute function may write the buffers it is given; a memory-writing render pipeline those of its stages.
- if(buffer && (stage==0 || _coverWriting))elideMarkBuffer(buffer,stage==0?'c':'w');
+ // perf11: a compute function only the bytes its kernel may write (computeBuffer).
+ if(stage==0)[self computeBuffer:(NBBuffer *)buffer offset:offset index:index];
+ else if(buffer && _coverWriting)elideMarkBuffer(buffer,'w');
  if([self coverQueue:0 stage:stage index:index buffer:buffer offset:offset bytes:nullptr length:0])return;
  [self coverFlush];
  [self check:nmb_encoder_set_buffer(_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"];
@@ -1061,6 +1096,7 @@ static void waitForResource(id resource) {
 }
 - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
  if(_refused)return;
+ if(stage==0)[self computeBuffer:nil offset:0 index:index];  // perf11: the slot holds bytes now
  if(_elide)_elide->setBytes(stage,index,bytes,length);
  if([self coverQueue:2 stage:stage index:index buffer:nil offset:0 bytes:bytes length:length])return;
  [self coverFlush];
@@ -1089,6 +1125,7 @@ static void waitForResource(id resource) {
 - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
 - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
  if(_refused)return;
+ if(stage==0)[self computeOffset:offset index:index];  // perf11
  if(_elide)_elide->setOffset(stage,index,offset);
  if([self coverQueue:1 stage:stage index:index buffer:nil offset:offset bytes:nullptr length:0])return;
  [self coverFlush];
@@ -1098,12 +1135,52 @@ static void waitForResource(id resource) {
 
 @interface NBComputeEncoder : NBEncoder
 @end
-@implementation NBComputeEncoder
+// perf11: what the dispatches' kernels may write in the buffers given to them, counted at each dispatch for the K row: nothing,
+// a bounded window, from the bind offset to the end, the whole buffer (doubt, or a kernel that may write through loaded addresses),
+// no pipeline (whole).
+static std::atomic<uint64_t> gKNone,gKRange,gKTail,gKWhole,gKNoPipe;
+@implementation NBComputeEncoder {
+ NBBuffer *_kBuf[31];        // perf11: the buffer bound at each index (nil: none, or bytes)
+ NSUInteger _kOff[31];
+ NBComputePipeline *_kPipe;
+}
 - (MTLDispatchType)dispatchType {return MTLDispatchTypeSerial;}
+// perf11: marks the bytes the current kernel may write in the buffer at index i (metal2vulkan 0107), the whole buffer in doubt.
+- (void)computeMark:(NSUInteger)i count:(bool)count {
+ NBBuffer *b=_kBuf[i];if(!b)return;
+ if(!_kPipe){if(count)gKNoPipe++;elideMarkBuffer(b,'c');return;}
+ int64_t start=0;uint64_t len=0;
+ const uint32_t kind=nmb_compute_pipeline_buffer_write([_kPipe handle],(uint32_t)i,&start,&len);
+ const uint64_t o=_kOff[i];
+ if(kind==0){if(count)gKNone++;return;}
+ if(kind==1) {
+  if(count)gKRange++;
+  __int128 lo=(__int128)o+start,hi=lo+(__int128)len;
+  if(lo<0)lo=0;
+  if(hi>(__int128)UINT64_MAX)hi=(__int128)UINT64_MAX;
+  if(hi>lo)elideMarkRange(b,(uint64_t)lo,(uint64_t)hi);
+  return;
+ }
+ if(kind==2){if(count)gKTail++;elideMarkRange(b,o,UINT64_MAX);return;}
+ if(count)gKWhole++;
+ elideMarkBuffer(b,'c');
+}
+- (void)computeBuffer:(NBBuffer *)b offset:(NSUInteger)o index:(NSUInteger)i {
+ if(i>=31){if(b)elideMarkBuffer(b,'c');return;}
+ _kBuf[i]=b;_kOff[i]=o;
+ if(b && _kPipe)[self computeMark:i count:false];
+}
+- (void)computeOffset:(NSUInteger)o index:(NSUInteger)i {
+ if(i>=31)return;
+ _kOff[i]=o;
+ if(_kBuf[i] && _kPipe)[self computeMark:i count:false];
+}
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
  if(self.refused)return;
  if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
  [self.commandBuffer.resourceOwners addObject:state];
+ _kPipe=(NBComputePipeline *)state;
+ for(NSUInteger i=0;i<31;i++)if(_kBuf[i])[self computeMark:i count:false];
  [self check:nmb_compute_set_pipeline(self.handle,[(NBComputePipeline *)state handle]) what:"setComputePipelineState"];
 }
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
@@ -1137,6 +1214,8 @@ static void waitForResource(id resource) {
  // perf8 turned the byte comparison off here; perf9 marks the buffers and textures given to compute functions instead, unless
  // heaps or residency sets make others reachable.
  if(gHeapOrResidency.load()){elide::counters().offWhy|=1;elide::counters().contentOff=true;}
+ // perf11: the bytes this dispatch's kernel may write, for the bindings it runs with.
+ for(NSUInteger i=0;i<31;i++)if(_kBuf[i])[self computeMark:i count:true];
  [self check:nmb_compute_dispatch(self.handle,s,g,threads) what:"dispatch"];
 }
 - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
@@ -1214,11 +1293,12 @@ struct CoverCall {int kind=0;uint32_t stage=0;NSUInteger index=0,offset=0;id buf
 // perf10 (telemetry only): why a cover-eligible fill's indices were not read (why 3), counted for the X row; the first buffers
 // in XB lines (length, storage, first mark and when). No decision depends on it.
 static std::atomic<uint64_t> gX3[128],gXok,gXother;
-static void x3Cause(NBBuffer *b,const void *contents,char out[3]) {
+static void x3Cause(NBBuffer *b,const void *contents,uint64_t from,uint64_t to,char out[3]) {
  out[1]=out[2]=0;
  if(!contents)out[0]='p';
  else if(b.surfaceOwner)out[0]='s';
  else if(b.elideGpuWritten){out[0]='m';out[1]=b.elideWhy?b.elideWhy:'?';}
+ else if(elideRangeHit(b,from,to)){out[0]='m';out[1]='k';}  // perf11: in a range a compute kernel may write
  else if(elide::counters().contentOff.load())out[0]='o';
  else out[0]='l';
 }
@@ -1243,8 +1323,9 @@ static void x3Log(NBBuffer *b,const char *cause,uint64_t at,uint64_t n) {
  if(b) {
   const uint8_t *contents=(const uint8_t *)[b contents];const uint64_t length=[b length];
   const uint64_t size=k==MTLIndexTypeUInt16?2:4,low=(uint64_t)(uint32_t)o,at=low-low%size;  // as metal2vulkan reads them
-  why=3;if(!contents || !elideBufferIsCpu((__bridge const void *)b) || elide::counters().contentOff.load() || at>length || length-at<n*size) {
-   x3Cause(b,contents,_x3);if(p->_coverEligible)x3Log(b,_x3,at,n);return false;
+  // perf11: only the index bytes the draw reads are asked of the compute ranges.
+  why=3;if(!contents || !elideBufferRangeIsCpu((__bridge const void *)b,at,at+n*size) || elide::counters().contentOff.load() || at>length || length-at<n*size) {
+   x3Cause(b,contents,at,at+n*size,_x3);if(p->_coverEligible)x3Log(b,_x3,at,n);return false;
   }
   _x3[0]='e';  // an index + base vertex outside 32 bits (the loop's return)
   for(NSUInteger j=0;j<n;j++) {
@@ -1258,8 +1339,12 @@ static void x3Log(NBBuffer *b,const char *cause,uint64_t at,uint64_t n) {
  }
  _x3[0]=0;
  const uint8_t *vb=nullptr,*mb=nullptr;uint64_t va=0,ma=0;
- why=4;if(!_elide->view(p->_coverBuffer,vb,va))return false;
- why=5;if(!_elide->view(2,mb,ma) || ma<64)return false;
+ // perf11: the vertex bytes cover::box reads (40 from each index's stride), and the mvp's 64, are those asked of the ranges.
+ uint32_t lowest=idx[0],highest=idx[0];
+ for(NSUInteger j=1;j<n;j++){if(idx[j]<lowest)lowest=idx[j];if(idx[j]>highest)highest=idx[j];}
+ const uint64_t stride=p->_coverStride;
+ why=4;if(!_elide->view(p->_coverBuffer,vb,va,(uint64_t)lowest*stride,(uint64_t)highest*stride+40))return false;
+ why=5;if(!_elide->view(2,mb,ma,0,64) || ma<64)return false;
  float mvp[16];memcpy(mvp,mb,64);
  const double *vp=_elide->viewport();const double whole[6]={0,0,(double)_rtWidth,(double)_rtHeight,0,1};
  if(!vp && _rtWidth && _rtHeight)vp=whole;  // Metal's default viewport: the whole render target
@@ -3226,6 +3311,9 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
    std::string x3s;
    for(int ch='a';ch<='z';ch++){const uint64_t v=gX3[ch].load();if(v){char t[32];snprintf(t,sizeof t," %c%llu",ch,(unsigned long long)v);x3s+=t;}}
    row("X ok%llu other%llu x3%s",(unsigned long long)gXok.load(),(unsigned long long)gXother.load(),x3s.empty()?" -":x3s.c_str());
+   // perf11: at each dispatch, per buffer given: the kernel writes none of it, a bounded window, from the offset on, all of it, no pipeline.
+   row("K none%llu range%llu tail%llu whole%llu nopipe%llu",(unsigned long long)gKNone.load(),(unsigned long long)gKRange.load(),
+    (unsigned long long)gKTail.load(),(unsigned long long)gKWhole.load(),(unsigned long long)gKNoPipe.load());
   }
   uint64_t order[3]={};
   if(nmb_raster_order_stats(order))row("O order fetchonly%llu ordered%llu plain%llu",(unsigned long long)order[2],(unsigned long long)order[0],

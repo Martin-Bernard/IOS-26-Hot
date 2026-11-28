@@ -1317,6 +1317,27 @@ pub extern "C" fn nmb_compute_pipeline_execution_width(pipeline: *const NmbCompu
     guard(0, || Ok(get(pipeline)?.0.thread_execution_width() as u64))
 }
 
+/// davinci perf11 (metal2vulkan 0107): where the pipeline's kernel may write the buffer bound at Metal buffer index
+/// `index` (`ComputePipelineState::buffer_write_window`): 0 nowhere, 1 at most `[*start, *start + *len)` from the bind
+/// offset, 2 from the bind offset to the end of the buffer, 3 anywhere in it (also the answer for no pipeline).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_compute_pipeline_buffer_write(pipeline: *const NmbComputePipeline, index: u32, start: *mut i64,
+                                                    len: *mut u64) -> u32 {
+    guard(3, || {
+        let (kind, s, l) = get(pipeline)?.0.buffer_write_window(index);
+        // SAFETY: null or a live out-pointer of the caller (the header's contract).
+        unsafe {
+            if let Some(p) = start.as_mut() {
+                *p = s;
+            }
+            if let Some(p) = len.as_mut() {
+                *p = l;
+            }
+        }
+        Ok(kind)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_compute_pipeline_static_threadgroup_memory(pipeline: *const NmbComputePipeline) -> u64 {
     guard(0, || Ok(get(pipeline)?.0.static_threadgroup_memory_length() as u64))

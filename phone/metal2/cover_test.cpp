@@ -156,9 +156,60 @@ int main() {
     const uint32_t past[6] = {0, 1, 2, 2, 1, 9};
     units++; unitsOk += !cover::box(past, 6, bytes, sizeof v, 48, mvp, vp, r);  // an index past the bytes
   }
+  // perf11: stacks of opaque fills of one pipeline drawn through the encoder's hold (each readable fill held until the next
+  // draw, left out when that draw covers it, recorded otherwise; the last one recorded at the end), against all of them drawn.
+  // Stack 0 is the 25 ms pass's: 9 fills, each the whole target. The others mix whole-target fills and random rectangles.
+  int stacks = 0, stacksSame = 0, stackDropped = 0, firstDropped = -1;
+  for (int s = 0; s < 400; s++) {
+    const int n = s == 0 ? 9 : 2 + pick(10);
+    const float mvp[16] = {2.0f / W, 0, 0, 0, 0, -2.0f / H, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1};
+    const double vp[6] = {0, 0, W, H, 0, 1};
+    std::vector<float> verts(n * 4 * 12, 0.0f);
+    std::vector<uint32_t> idx(n * 6);
+    for (int k = 0; k < n; k++) {
+      double x0 = 0, y0 = 0, x1 = W, y1 = H;
+      if (s != 0 && pick(2) == 0) {
+        auto c = [&](int e) { return pick(2) ? (double)pick(e + 1) : unit() * e; };
+        x0 = c(W); x1 = c(W); y0 = c(H); y1 = c(H);
+        if (x0 > x1) std::swap(x0, x1);
+        if (y0 > y1) std::swap(y0, y1);
+      }
+      const double cx[4] = {x0, x1, x0, x1}, cy[4] = {y0, y0, y1, y1};
+      for (int c = 0; c < 4; c++) {
+        float *v = &verts[12 * (4 * k + c)];
+        v[0] = (float)cx[c]; v[1] = (float)cy[c]; v[2] = 0.5f; v[3] = 1;
+      }
+      const uint32_t q[6] = {0, 1, 3, 0, 3, 2};
+      for (int i = 0; i < 6; i++) idx[6 * k + i] = 4 * k + q[i];
+    }
+    const uint8_t *bytes = (const uint8_t *)verts.data();
+    auto color = [](int k) { return 0xff000000u | ((uint32_t)(k + 1) * 0x2f3a71u & 0xffffffu); };
+    Image all, held;
+    for (int k = 0; k < n; k++) draw(all, verts.data(), &idx[6 * k], mvp, vp, color(k));
+    int h = -1, dropped = 0;
+    cover::Box hb;
+    for (int k = 0; k < n; k++) {
+      cover::Box bk;
+      const bool ok = cover::box(&idx[6 * k], 6, bytes, verts.size() * 4, 48, mvp, vp, bk);
+      if (h >= 0) {
+        if (ok && cover::covers(bk, hb)) dropped++;
+        else draw(held, verts.data(), &idx[6 * h], mvp, vp, color(h));
+      }
+      if (ok) { h = k; hb = bk; }
+      else { h = -1; draw(held, verts.data(), &idx[6 * k], mvp, vp, color(k)); }
+    }
+    if (h >= 0) draw(held, verts.data(), &idx[6 * h], mvp, vp, color(h));
+    stacks++;
+    stacksSame += held.px == all.px;
+    stackDropped += dropped;
+    if (s == 0) firstDropped = dropped;
+  }
+  printf("cover stacks: %d stacks, identical %d, fills left out %d; the 9 whole-target fills: %d left out\n", stacks, stacksSame,
+         stackDropped, firstDropped);
   printf("cover: %d pairs B hides A (rule), identical %d, mismatch %d; naive box rule %d, mismatch %d; refused %d; units %d/%d\n",
          covered, identical, mismatch, naiveCovered, naiveMismatch, refusedB, unitsOk, units);
-  const bool ok = covered > 100 && mismatch == 0 && naiveMismatch > 0 && unitsOk == units;
+  const bool ok = covered > 100 && mismatch == 0 && naiveMismatch > 0 && unitsOk == units && stacksSame == stacks &&
+                  firstDropped == 8 && stackDropped > 400;
   printf(ok ? "COVER_TEST_OK\n" : "COVER_TEST_FAILED\n");
   return ok ? 0 : 1;
 }

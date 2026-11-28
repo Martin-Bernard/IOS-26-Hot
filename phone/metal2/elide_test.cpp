@@ -3,6 +3,7 @@
 // and compares the pixels byte for byte. Also proves the test can fail: a naive elider that ignores the blend state
 // changes pixels. Build: c++ -std=c++17 -O1 -o elide_test elide_test.cpp && ./elide_test  (prints ELIDE_TEST_OK)
 #include "Elide.h"
+#include "Ranges.h"
 #include <cstdio>
 #include <cmath>
 
@@ -167,7 +168,7 @@ int main() {
     CHECK(t.draw(c, (const uint8_t *)kQuad, 12));      // same buffer, same offset: left out
     // the check asked at the draw (a GPU write seen after the bind)
     static bool written = false;
-    t.setCheck([](const void *) { return !written; });
+    t.setCheck([](const void *, uint64_t, uint64_t) { return !written; });
     t.setBuffer(1, 1, v, (const uint8_t *)v, sizeof v, 0);
     CHECK(!t.draw(c, (const uint8_t *)kQuad, 12));
     written = true; t.setOffset(1, 1, 4 * sizeof(Vertex));
@@ -190,6 +191,66 @@ int main() {
     t.setBuffer(1, 1, v, (const uint8_t *)v, sizeof v, 4 * sizeof(Vertex));
     elide::Call far = c; far.baseVertex = 1;            // reaches past the buffer: drawn
     CHECK(!t.draw(far, (const uint8_t *)kQuad, 12)); CHECK(!t.draw(far, (const uint8_t *)kQuad, 12));
+  }
+  {
+    // perf11: view() asks the check only for the bytes [offset + from, offset + to) the caller reads (a compute dispatch
+    // marks only the bytes its kernel may write); the compare path asks for the whole buffer.
+    static uint64_t wlo = 0, whi = 0;
+    static int asked = 0;
+    elide::Track u;
+    u.setCheck([](const void *, uint64_t from, uint64_t to) { asked++; return !(from < whi && wlo < to); });
+    static uint8_t buf[256] = {};
+    u.setBuffer(1, 3, buf, buf, sizeof buf, 64);
+    const uint8_t *p = nullptr; uint64_t n = 0;
+    wlo = 0; whi = 64;
+    CHECK(u.view(3, p, n, 0, 40) && p == buf + 64 && n == 192);  // written before the offset: readable
+    CHECK(u.view(3, p, n));                                      // and the whole rest too
+    wlo = 100; whi = 120;
+    CHECK(u.view(3, p, n, 0, 36));                               // [64,100): clear
+    CHECK(!u.view(3, p, n, 0, 37));                              // [64,101) meets [100,120)
+    CHECK(!u.view(3, p, n, 40, 80));                             // [104,144) inside it
+    CHECK(u.view(3, p, n, 56, 96));                              // [120,160): after it
+    CHECK(!u.view(3, p, n));                                     // the whole rest meets it
+    CHECK(!u.view(3, p, n, 0, UINT64_MAX));
+    CHECK(asked == 8);
+    wlo = whi = 0;
+  }
+  {
+    // perf11: Ranges.h against a byte map. Soundness: any byte a mark reached is reported (hit), or the buffer turned whole;
+    // merging never reports a byte no mark reached across a gap (two apart ranges stay apart).
+    uint32_t seed = 12345;
+    auto rnd = [&](uint32_t m) { seed = seed * 1103515245u + 12345u; return (seed >> 8) % m; };
+    int wholes = 0, trials = 0, exact = 0;
+    for (int trial = 0; trial < 4000; trial++) {
+      const uint64_t length = 1 + rnd(512);
+      ranges::Written w;
+      bool map[512] = {}, whole = false;
+      const int marks = 1 + (int)rnd(12);
+      for (int k = 0; k < marks && !whole; k++) {
+        const uint64_t a = rnd(600), b = a + rnd(80);
+        whole = w.mark(a, b, length);
+        for (uint64_t x = a; x < b && x < length; x++) map[x] = true;
+      }
+      if (whole) { wholes++; continue; }
+      trials++;
+      bool same = true;
+      for (uint64_t x = 0; x < length; x++) {
+        if (map[x] && !w.hit(x, x + 1)) { CHECK(!"marked byte not reported"); same = false; }
+        if (!map[x] && w.hit(x, x + 1)) same = false;  // allowed only where two marks touched (b == a): never here
+      }
+      for (int q = 0; q < 8; q++) {  // spans
+        const uint64_t a = rnd(600), b = a + rnd(100);
+        bool any = false;
+        for (uint64_t x = a; x < b && x < length; x++) any |= map[x];
+        if (any) CHECK(w.hit(a, b));
+        if (!any && w.hit(a, b)) same = false;
+      }
+      CHECK(w.n <= ranges::Written::kMax);
+      exact += same;
+    }
+    CHECK(trials > 1000 && wholes > 0);
+    CHECK(exact == trials);  // the union is exact: touching ranges merge, apart ones stay apart
+    printf("ranges: %d trials exact %d, %d turned whole\n", trials, exact, wholes);
   }
   printf("pixels %dx%d: all draws vs left-out repeats identical=%d, left out %llu of %zu; naive elider left out %llu, identical=%d\n", W, H,
          !memcmp(all, elided, sizeof all), (unsigned long long)n, sc.pipeOf.size(), (unsigned long long)m, !memcmp(all, naive, sizeof all));
