@@ -1915,7 +1915,7 @@ static void scheduled(void *context);
  NBRenderEncoder *renderEncoder=[NBRenderEncoder new];
  if(passPixels>=2000000 && inventoryOn())renderEncoder->_inventory=true;
  if(passPixels>=2000000)renderEncoder->_full=true;
- if(elide::enabled() || cover::enabled()){renderEncoder->_elide.reset(new elide::Track());renderEncoder->_elide->setCheck(elideBufferIsCpu);}
+ if(elide::enabled() || cover::enabled()){renderEncoder->_elide.reset(new elide::Track());renderEncoder->_elide->setCheck(elideBufferRangeIsCpu);}
  renderEncoder->_coverEntry=-1;
  if(pass.width && pass.height){renderEncoder->_rtWidth=(uint32_t)pass.width;renderEncoder->_rtHeight=(uint32_t)pass.height;}
  else if(id<MTLTexture> t0=d.colorAttachments[0].texture) {
