@@ -139,10 +139,11 @@ static int wlan_power(void)
 	/*
 	 * davinci-miui.dts qcom,icnss@18800000: vdd-cx-mx = pm6150 L9 (ldoa9, 624..760 mV, qcom,vdd-cx-mx-config
 	 * 640000 uV), vdd-1.8-xo = pm6150l L1 (ldoc1), vdd-1.3-rfa = pm6150l L2 (ldoc2), vdd-3.3-ch0 = pm6150l L10
-	 * (ldoc10, 3200..3312 mV); voltages = icnss defaults (1800 / 1304 / 3312 mV) inside those ranges.
+	 * (ldoc10, 3200..3311 mV in the DT: 3304 mV, the 8 mV step just under the DT max, not icnss's 3312);
+	 * 1800 / 1304 mV = icnss defaults, inside their ranges.
 	 */
 	static const struct { const char *res; uint32_t mv; } ldo[] = {
-		{ "ldoa9", 640 }, { "ldoc1", 1800 }, { "ldoc2", 1304 }, { "ldoc10", 3312 },
+		{ "ldoa9", 640 }, { "ldoc1", 1800 }, { "ldoc2", 1304 }, { "ldoc10", 3304 },
 	};
 #else
 	static const struct { const char *res; uint32_t mv; } ldo[] = {
