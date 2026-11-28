@@ -35,8 +35,12 @@
  *   - PROXIMITY: near/far decided from the raw ADC with the registry thresholds of sm6150_tcs3701.json
  *     (.prox.fac_cal near 700 / far 680, hysteresis), the driver's flag is logged next to it (capteurs3: one event
  *     "NEAR" with ADC 0 = nothing in front). conf: prox_near=, prox_far=. Raw fields of the first events logged.
- *   - LIGHT / PROXIMITY HID: a service terminated by the event system is logged with its property and published
- *     again 10 s later (at most twice), to tell a one-off from a rule of the event system.
+ *   - PROXIMITY HID OFF by default: publishing 0xff00/8 made backboardd abort in capteurs3 (59.8 s, right after the
+ *     service was ENUMERATED: "-[NSNull applyUIMode:]: unrecognized selector": the BKHIDUISensor factory returns no
+ *     wrapper for this service, bs_map: puts NSNull, -_lock_applyUIMode:toWrappers: sends to it), which also killed
+ *     the light service. iOS only arms proximity during calls (no SIM here): values are logged, hid_prox=1 publishes.
+ *   - LIGHT HID published only once the ADSP has sent a first lux event (no data = no service = no risk).
+ *   - ACCEL / GYRO HID: published again 10 s after a termination (backboardd restart), at most 3 times.
  */
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
@@ -141,6 +145,7 @@ static double orient_last_post;
 
 /* proximity thresholds (registry sm6150_tcs3701.json .prox.fac_cal) */
 static double prox_near_thr = 700, prox_far_thr = 680;
+static int hid_prox = 0;                 /* 0xff00/8 crashes backboardd (capteurs3): off unless hid_prox=1 */
 
 static double
 uptime_s(void)
@@ -379,7 +384,7 @@ on_suid_event(const uint8_t *d, size_t n)
 		sens[s].nsuid = nsuid;
 		sns_attr_req(s);
 		sns_enable(s, s == S_ACCEL || s == S_GYRO);
-		hid_publish(s);
+		if (s != S_LIGHT) hid_publish(s);              /* light: at its first event (on_sensor_event) */
 		return;
 	}
 	slog(1, "SUID event for unexpected data type '%s' (%u)", dt, nsuid);
@@ -513,6 +518,7 @@ on_sensor_event(int s, uint32_t msg_id, const uint8_t *d, size_t n)
 		return;
 	}
 	z->events++;
+	if (s == S_LIGHT && z->events == 1) hid_publish(S_LIGHT);
 	if (z->events == 1 || (s >= S_LIGHT)) {
 		if (s == S_PROX) {
 			slog(z->events <= 20 ? 2 : 0, "prox: event #%u (msg %u) %s (adc %d%s, driver flag %s, near >= %.0f far <= %.0f)%s%s", z->events, msg_id,
@@ -827,6 +833,11 @@ hid_publish_inner(int s)
 		slog(2, "hid %s: not published (hid_off=%s in %s): values logged only", s_short[s], hid_off, CONF_PATH);
 		return;
 	}
+	if (s == S_PROX && !hid_prox) {
+		slog(2, "hid prox: not published (0xff00/8 made backboardd abort in capteurs3: -[NSNull applyUIMode:]); values logged only, "
+		    "hid_prox=1 in %s publishes it", CONF_PATH);
+		return;
+	}
 	id<SensVirtualService> v = [[c_virt alloc] init];
 	if (!v) {
 		slog(2, "hid %s: HIDVirtualEventService init returned nil (entitlement com.apple.private.hid.client.event-dispatch?)", s_short[s]);
@@ -845,11 +856,11 @@ hid_publish_inner(int s)
 	    (unsigned long long)v.serviceID);
 }
 
-/* a service terminated by the event system: published again 10 s later, at most twice (capteurs4 diagnosis) */
+/* accel/gyro service terminated by the event system (backboardd restarted): published again 10 s later, at most 3 times */
 static void
 hid_terminated_later(int s)
 {
-	if (sens[s].hid_republished >= 2) {
+	if (s > S_GYRO || sens[s].hid_republished >= 3) {
 		slog(2, "hid %s: terminated %u time(s): not published again", s_short[s], sens[s].hid_terminated);
 		return;
 	}
@@ -1072,11 +1083,12 @@ conf_load(void)
 		sscanf(l, "orient_swap=%d", &orient_swap);
 		sscanf(l, "prox_near=%lf", &prox_near_thr);
 		sscanf(l, "prox_far=%lf", &prox_far_thr);
+		sscanf(l, "hid_prox=%d", &hid_prox);
 	}
 	fclose(f);
 	slog(2, "conf %s: open '%s' at %.0f s, gravity (%.2f,%.2f,%.2f) g from %.0f s for %.0f s, HID off for '%s', orient %d swap %d, "
-	    "prox near >= %.0f far <= %.0f", CONF_PATH, open_app, open_at, fake_g[0], fake_g[1], fake_g[2], fake_at, fake_for, hid_off,
-	    orient_on, orient_swap, prox_near_thr, prox_far_thr);
+	    "prox near >= %.0f far <= %.0f, hid_prox %d", CONF_PATH, open_app, open_at, fake_g[0], fake_g[1], fake_g[2], fake_at, fake_for, hid_off,
+	    orient_on, orient_swap, prox_near_thr, prox_far_thr, hid_prox);
 }
 
 static void
