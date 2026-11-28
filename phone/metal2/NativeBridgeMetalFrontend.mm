@@ -806,6 +806,7 @@ static std::string quartzCoreCallers();
 @interface NBRenderPipeline : NBObject
 @property(nonatomic) NmbRenderPipeline *handle;
 @property(nonatomic,copy) NSString *inventoryName;   // its fragment function's name (perf5 pass inventory)
+@property(nonatomic,copy) NSString *inventoryBlend;  // perf7: "{<writeMask hex>o|b<src>.<dst>,...}" per colour attachment (PASS lines)
 @end
 @implementation NBRenderPipeline
 - (void)dealloc {nmb_render_pipeline_release(_handle);}
@@ -1082,6 +1083,7 @@ static void waitForResource(id resource) {
  uint64_t _inventoryHash;
  std::string _inventoryText,_inventoryItem;
  NSString *_inventoryFragment;
+ NSString *_inventoryBlend;
  char _inventoryScissor[48];
 }
 @end
@@ -1096,7 +1098,7 @@ static void waitForResource(id resource) {
  for(const char *c=name;*c;c++)_inventoryHash=(_inventoryHash^(uint8_t)*c)*1099511628211ull;
  _inventoryHash=(_inventoryHash^';')*1099511628211ull;
  char item[200];
- snprintf(item,sizeof item,"%s%s%lux%lu%s",name,indexed?"/i":"",(unsigned long)n,(unsigned long)i,_inventoryScissor);
+ snprintf(item,sizeof item,"%s%s%s%lux%lu%s",name,_inventoryBlend?_inventoryBlend.UTF8String:"",indexed?"/i":"",(unsigned long)n,(unsigned long)i,_inventoryScissor);
  if(_inventoryItem==item){_inventoryRun++;return;}
  [self inventoryFlushRun];
  _inventoryItem=item;_inventoryRun=1;
@@ -1119,8 +1121,8 @@ static void waitForResource(id resource) {
    first=e.count++==0;e.draws=_inventoryDraws;distinct=gInventory.size();
   }
   if(first && distinct<=1024) {
-   // At most 8 lines of 480 characters a signature.
-   for(size_t at=0,part=0;at<_inventoryText.size() && part<8;at+=480,part++) {
+   // At most 12 lines of 480 characters a signature (perf7: the blend tags lengthen the items).
+   for(size_t at=0,part=0;at<_inventoryText.size() && part<12;at+=480,part++) {
     char line[560];
     snprintf(line,sizeof line,"PASS %016llx d%u p%zu %s",(unsigned long long)_inventoryHash,_inventoryDraws,part,_inventoryText.substr(at,480).c_str());
     sm2_logs(line);
@@ -1133,7 +1135,7 @@ static void waitForResource(id resource) {
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
  if(self.refused)return;
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
- if(_inventory || (_full && skipCycle().on))_inventoryFragment=[(NBRenderPipeline *)state inventoryName];
+ if(_inventory || (_full && skipCycle().on)){_inventoryFragment=[(NBRenderPipeline *)state inventoryName];_inventoryBlend=[(NBRenderPipeline *)state inventoryBlend];}
  [self.commandBuffer.resourceOwners addObject:state];
  [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
 }
@@ -2473,7 +2475,21 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
  NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,&b->raw,&creation);delete b;gTimePipeline.add(pipelineBegan);
  if(logJournal)journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),NBCost::now().since(costBegan));
  if(!handle)return failWith<id<MTLRenderPipelineState>>(error,@"render pipeline",nil);
- NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.inventoryName=d.fragmentFunction?d.fragmentFunction.name:@"-";gPipelines++;if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
+ NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.inventoryName=d.fragmentFunction?d.fragmentFunction.name:@"-";
+ if(inventoryOn()) {
+  // perf7: what each draw does to the pass's colours, for the PASS lines: write mask (hex) and opaque (o) or blended (b src.dst factors).
+  std::string tag="{";
+  for(unsigned i=0;i<8;i++) {
+   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];if(a.pixelFormat==MTLPixelFormatInvalid)continue;
+   char one[48];
+   if(a.blendingEnabled)snprintf(one,sizeof one,"%s%u:%lxb%lu.%lu",tag.size()>1?",":"",i,(unsigned long)a.writeMask,(unsigned long)a.sourceRGBBlendFactor,(unsigned long)a.destinationRGBBlendFactor);
+   else snprintf(one,sizeof one,"%s%u:%lxo",tag.size()>1?",":"",i,(unsigned long)a.writeMask);
+   tag+=one;
+  }
+  tag+="}";
+  state.inventoryBlend=[NSString stringWithUTF8String:tag.c_str()];
+ }
+ gPipelines++;if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
 }
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {
  if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}
