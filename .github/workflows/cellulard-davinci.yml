@@ -1,0 +1,81 @@
+name: cellulard-davinci
+
+# davinci tel1: cellulard (CoreTelephony XPC + QMI DMS/UIM/NAS/WDS/VOICE over wland davinci's /var/run/hot-qrtr.sock)
+# and qmicli for the Xiaomi Mi 9T "davinci" (SM7150). Same sources as upstream phone/cellular + CELL: console lines.
+on:
+  workflow_dispatch:
+  push:
+    branches: [davinci-tel]
+    paths:
+      - "phone/cellular/**"
+      - "phone/wifi/hot_qrtr.h"
+      - ".github/workflows/cellulard-davinci.yml"
+
+concurrency:
+  group: cellulard-davinci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        run: |
+          DEV_DIR=$(xcode-select -p 2>/dev/null || true)
+          if [ -z "$DEV_DIR" ] || [ ! -d "$DEV_DIR" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=/Applications/Xcode.app
+            sudo xcode-select -s "$XC"
+            DEV_DIR="$XC/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          chmod +x work/userland/bin/ios-cc
+
+      - name: Build cellulard + qmicli (phone/cellular/build.sh)
+        run: |
+          sh phone/cellular/build.sh 2>&1 | tee /tmp/build.log
+          file phone/cellular/out/cellulard phone/cellular/out/qmicli
+          codesign -d --entitlements - phone/cellular/out/cellulard 2>&1 | tee /tmp/ents.txt
+          grep -q 'com.apple.coretelephony' /tmp/ents.txt || codesign -dv phone/cellular/out/cellulard 2>&1 | grep -q 'Identifier=com.apple.coretelephony'
+          codesign -v phone/cellular/out/cellulard
+          otool -L phone/cellular/out/cellulard
+          strings phone/cellular/out/cellulard | grep -F 'cellulard davinci (Xiaomi Mi 9T, SM7150) tel1'
+          strings phone/cellular/out/cellulard | grep -F 'CELL: %s'
+          strings phone/cellular/out/cellulard | grep -F 'SIM absent (card state'
+          strings phone/cellular/out/cellulard | grep -F 'NET radio %s, reg %s%s'
+          strings phone/cellular/out/cellulard | grep -F '/var/run/hot-qrtr.sock'
+          strings phone/cellular/out/cellulard | grep -F 'com.apple.commcenter.coretelephony.xpc'
+          shasum -a 256 phone/cellular/out/cellulard phone/cellular/out/qmicli | tee phone/cellular/out/SHA256SUMS
+
+      - name: Host test of mask_ip (carrier addresses never logged in full)
+        run: |
+          sed -n '/^static const char \*mask_ip/,/^}/p' phone/cellular/cellulard.m > /tmp/mask.c
+          cat > /tmp/mask-test.c <<'EOF'
+          #include <stdio.h>
+          #include <string.h>
+          #include "/tmp/mask.c"
+          int main(void) {
+            char o[24]; int ok = 1;
+            ok &= !strcmp(mask_ip("10.123.45.67", o, sizeof o), "10.x.x.x");
+            ok &= !strcmp(mask_ip("2a01:e0a:1:2::3", o, sizeof o), "2a01:...");
+            ok &= !strcmp(mask_ip("", o, sizeof o), "-");
+            ok &= !strcmp(mask_ip("garbage", o, sizeof o), "***");
+            puts(ok ? "MASK_TEST_OK" : "MASK_TEST_FAIL"); return !ok;
+          }
+          EOF
+          clang -Wall -o /tmp/mask-test /tmp/mask-test.c && /tmp/mask-test | tee /tmp/mask.log
+          grep -q '^MASK_TEST_OK$' /tmp/mask.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cellulard-davinci
+          path: |
+            phone/cellular/out/cellulard
+            phone/cellular/out/qmicli
+            phone/cellular/out/SHA256SUMS
+          if-no-files-found: error

@@ -11,6 +11,13 @@
  *
  * PRIVACY: Never requests, stores, logs, or returns IMEI, IMEISV, IMSI, ICCID,
  * or subscriber phone numbers (MSISDN).
+ *
+ * davinci (Xiaomi Mi 9T, SM7150) tel1: same daemon on wland davinci's /var/run/hot-qrtr.sock (the MPSS is
+ * started by wland; DMS 0x02, UIM 0x0b, NAS 0x03, WDS 0x01, VOICE 0x09, WDA 0x1a all published by the
+ * SM7150 modem, wland log of 28/11). Every log line is also written to /dev/console as "CELL: ..."
+ * (kernel journal, disk journal, netlog; non-blocking, 800 lines per boot then only SIM/NET/summary
+ * lines), plus "CELL: SIM ...", "CELL: NET ..." on change and "CELL: +N s ..." every 60 s. Carrier IP
+ * addresses are masked in the log (first byte / first group only).
  */
 #import <Foundation/Foundation.h>
 #import <CoreTelephony/CTTelephonyNetworkInfo.h>
@@ -36,6 +43,8 @@
 #include <unistd.h>
 
 #include "qmi_cellular.h"
+
+int proc_name(int pid, void *buffer, uint32_t buffersize); /* libsystem_kernel (libproc), not in the iOS SDK headers */
 
 #define CELLULARD_LOG		"/var/local/cellulard.log"
 #define CELLULARD_STAMP		"/var/local/cellulard.boot"
@@ -418,6 +427,42 @@ static const void *sym_xpc_error_conn_invalid;
 static uint32_t (*fn_notify_post)(const char *);
 static const char *(*fn_Block_signature)(void *);
 
+static int g_cons_fd = -2;
+static unsigned g_cons_lines;
+static bool g_cons_force;
+#define CELL_CONS_MAX 800u
+
+static void cons_line(const char *msg)
+{
+	if (g_cons_fd == -2)
+		g_cons_fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+	if (g_cons_fd < 0)
+		return;
+	if (g_cons_lines >= CELL_CONS_MAX && !g_cons_force)
+		return;
+	g_cons_lines++;
+	char line[600];
+	int n = snprintf(line, sizeof(line), "CELL: %s\n", msg);
+	if (n > 0)
+		(void)write(g_cons_fd, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
+}
+
+/* Carrier-assigned addresses: keep the first IPv4 byte / IPv6 group only ("10.x.x.x", "2a01:...") */
+static const char *mask_ip(const char *ip, char *out, size_t cap)
+{
+	if (!ip || !ip[0]) {
+		snprintf(out, cap, "-");
+		return out;
+	}
+	size_t k = strcspn(ip, ".:");
+	if (k >= 8 || !ip[k]) {
+		snprintf(out, cap, "***");
+		return out;
+	}
+	snprintf(out, cap, "%.*s%s", (int)k, ip, ip[k] == '.' ? ".x.x.x" : ":...");
+	return out;
+}
+
 static void clog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void clog(const char *fmt, ...)
 {
@@ -436,7 +481,11 @@ static void clog(const char *fmt, ...)
 	fprintf(out, "%02d:%02d:%02d.%03ld [cellulard] %s\n",
 		tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000000, msg);
 	fflush(out);
+	cons_line(msg);
 }
+
+/* Lines that must reach the console even after CELL_CONS_MAX (SIM, NET, periodic summary) */
+#define clog_force(...) do { g_cons_force = true; clog(__VA_ARGS__); g_cons_force = false; } while (0)
 
 static void resolve_runtime_symbols(void)
 {
@@ -2129,7 +2178,9 @@ static void invoke_ct_reply_block(id replyBlock, BOOL setterOnly,
 				os_unfair_lock_unlock(&g_clients_lock);
 			}
 		};
-		clog("accepted CoreTelephony XPC client pid %d", pid);
+		char pname[64] = "?";
+		(void)proc_name(pid, pname, sizeof(pname));
+		clog("accepted CoreTelephony XPC client pid %d (%s)", pid, pname);
 		[newConnection resume];
 		return YES;
 	} @catch (id exc) {
@@ -3116,6 +3167,39 @@ static void start_ctrl_socket(void)
 	clog("listening on %s (0600)", HOT_CELLULARD_CTRL_SOCK);
 }
 
+
+/* ---- davinci tel1: one-line SIM / network / summary console lines (no IMSI/ICCID/IMEI/MSISDN ever) ---- */
+static void log_sim_line(const struct cellular_state *st)
+{
+	if (!st->qrtr_connected) {
+		clog_force("SIM unknown (no modem link yet)");
+		return;
+	}
+	if (!st->sim_present) {
+		clog_force("SIM absent (card state '%s', slot %d) -> no carrier; calls and mobile data need a SIM",
+			   st->sim_state[0] ? st->sim_state : "?", st->sim_slot);
+		return;
+	}
+	if (!strcmp(st->app_state, "pin1_req") || !strcmp(st->sim_state, "pin_locked"))
+		clog_force("SIM present (slot %d, %s), PIN requested (%d tries left)", st->sim_slot,
+			   st->app_type, st->pin1_retries);
+	else if (!strcmp(st->app_state, "puk1_req") || !strcmp(st->sim_state, "puk_locked"))
+		clog_force("SIM present (slot %d, %s), PUK requested (%d tries left)", st->sim_slot,
+			   st->app_type, st->puk1_retries);
+	else
+		clog_force("SIM present (slot %d, %s, app '%s', card '%s')", st->sim_slot, st->app_type,
+			   st->app_state, st->sim_state);
+}
+
+static void log_net_line(const struct cellular_state *st)
+{
+	clog_force("NET radio %s, reg %s%s, rat %s, operator '%s' (%s-%s), bars %d/4, rssi %d dBm, rsrp %d dBm, ps %d, reject %u",
+		   st->radio_mode, st->reg_state, st->roaming ? " (roaming)" : "", st->rat,
+		   st->operator_name, st->mcc[0] ? st->mcc : "-", st->mnc[0] ? st->mnc : "-",
+		   st->bars_0_to_4, st->has_rssi ? st->rssi_dbm : 0, st->has_rsrp ? st->rsrp_dbm : 0,
+		   st->ps_attached ? 1 : 0, st->last_reject_cause);
+}
+
 static void commit_and_publish(const struct cellular_state *next, bool force_broadcast)
 {
 	os_unfair_lock_lock(&g_state_lock);
@@ -3167,6 +3251,12 @@ static void commit_and_publish(const struct cellular_state *next, bool force_bro
 		     next->active_calls, next->last_call_state,
 		     next->ps_attached ? 1 : 0,
 		     next->data_connected ? 1 : 0);
+		if (sim_changed)
+			log_sim_line(next);
+		if (op_or_mcc_changed || strcmp(prev_reg, next->reg_state) != 0 ||
+		    strcmp(prev_rat, next->rat) != 0 || prev_bars != next->bars_0_to_4 ||
+		    prev_dms != next->dms_mode_raw)
+			log_net_line(next);
 		if (sim_changed || op_or_mcc_changed)
 			refresh_callkit_configuration(next);
 		publish_system_status(next);
@@ -3323,16 +3413,51 @@ static void try_connect_and_sync(void)
 		if (g_last_wds_try_ms == 0 || (now_ms - g_last_wds_try_ms) >= 15000ull) {
 			g_last_wds_try_ms = now_ms;
 			int wrc = qmi_wds_test_session(&g_qmi, &cur, g_configured_apn, true);
+			char m_ip[24], m_gw[24], m_dns[24];
 			clog("WDS auto-session bring-up (cfg_apn='%s') -> rc=%d apn='%s' ip='%s' gw='%s' dns='%s' mtu=%u end=%u/%u",
-			     g_configured_apn, wrc, cur.data_apn, cur.data_ip,
-			     cur.data_gateway, cur.data_dns1, cur.data_mtu,
-			     cur.wds_end_reason_type, cur.wds_end_reason);
+			     g_configured_apn, wrc, cur.data_apn, mask_ip(cur.data_ip, m_ip, sizeof(m_ip)),
+			     mask_ip(cur.data_gateway, m_gw, sizeof(m_gw)), mask_ip(cur.data_dns1, m_dns, sizeof(m_dns)),
+			     cur.data_mtu, cur.wds_end_reason_type, cur.wds_end_reason);
 		}
 	}
 
 	commit_and_publish(&cur, just_connected);
 	if (just_connected && fn_notify_post)
 		fn_notify_post("kCTDaemonReadyLocalNotification");
+
+	/* davinci tel1: which core services the modem published, once (and again if it changes) */
+	{
+		static uint32_t logged_mask = 0xffffffffu;
+		uint32_t m = core_srv_mask(&g_qmi);
+		if (m != logged_mask) {
+			logged_mask = m;
+			clog_force("QMI services: DMS %d UIM %d NAS %d WDS %d VOICE %d WDA %d (mask 0x%x, %u servers seen on the mux)",
+				   qmi_has_service(&g_qmi, QMI_SVC_DMS), qmi_has_service(&g_qmi, QMI_SVC_UIM),
+				   qmi_has_service(&g_qmi, QMI_SVC_NAS), qmi_has_service(&g_qmi, QMI_SVC_WDS),
+				   qmi_has_service(&g_qmi, QMI_SVC_VOICE), qmi_has_service(&g_qmi, QMI_SVC_WDA),
+				   m, cur.servers_count);
+		}
+	}
+	/* davinci tel1: one summary line every 60 s */
+	{
+		static uint64_t t0, last;
+		uint64_t now = cell_mono_ms();
+		if (!t0)
+			t0 = now;
+		if (now - last >= 60000ull && now - t0 >= 55000ull) {
+			last = now;
+			unsigned long nx;
+			os_unfair_lock_lock(&g_clients_lock);
+			nx = (unsigned long)g_xpc_clients.count;
+			os_unfair_lock_unlock(&g_clients_lock);
+			clog_force("+%llu s: qrtr %d, radio %s, sim %s/%s, reg %s, rat %s, operator '%s', bars %d/4, rsrp %d dBm, voice %d, calls %u, ps %d, data %d, CoreTelephony clients %lu",
+				   (unsigned long long)((now - t0) / 1000ull), cur.qrtr_connected ? 1 : 0, cur.radio_mode,
+				   cur.sim_present ? "present" : "absent", cur.app_state, cur.reg_state, cur.rat,
+				   cur.operator_name, cur.bars_0_to_4, cur.has_rsrp ? cur.rsrp_dbm : 0,
+				   cur.voice_svc_ready ? 1 : 0, cur.active_calls, cur.ps_attached ? 1 : 0,
+				   cur.data_connected ? 1 : 0, nx);
+		}
+	}
 }
 
 static void trigger_qmi_radio_power(bool online)
@@ -3399,7 +3524,7 @@ int main(int argc, char **argv)
 			}
 			g_logf = fopen(CELLULARD_LOG, "a");
 		}
-		clog("cellulard starting (pid %d)", (int)getpid());
+		clog_force("cellulard davinci (Xiaomi Mi 9T, SM7150) tel1 starting (pid %d), modem via %s", (int)getpid(), HOT_QRTR_SOCK);
 		(void)dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_NOW);
 		(void)[CTTelephonyNetworkInfo class];
 
