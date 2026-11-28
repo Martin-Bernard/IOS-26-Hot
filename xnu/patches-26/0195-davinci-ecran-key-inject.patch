@@ -1,0 +1,154 @@
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+index 20c26aa..47333b4 100644
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -22,6 +22,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
+ void sweet_keys_init(void);
++int sweet_keys_inject(int key, int down);
+ 
+ #define KEYS_CORE_PA     0x0c440000u
+ #define KEYS_OBS_PA      0x0e600000u
+@@ -41,6 +42,14 @@ static uint16_t keys_pon_apid = KEYS_NO_APID, keys_gpio_apid = KEYS_NO_APID;
+ static uint32_t keys_version, keys_last_status;
+ static bool keys_started;
+ static int keys_sleep_chan;
++/*
++ * davinci (0195): presses injected by the gestes scenario ("touche marche|vol+|vol-", sweet_touch.c). Bit k = key k
++ * held. keys_thread ORs it into what it reads from the PMIC, so an injected press takes the very path of a finger on
++ * the button: same 20 ms poll, same edge detection, same "SWEET KEYS: key=" line (tagged "(scenario)"), same
++ * sweet_hid_key() -> SweetHIDButtons -> backboardd. Never touches the PMIC.
++ */
++static volatile uint32_t keys_injected;
++static volatile bool keys_running;
+ 
+ static uint32_t
+ keys_rd(vm_offset_t base, uint32_t off)
+@@ -110,6 +119,7 @@ static void
+ keys_thread(void *arg, wait_result_t result)
+ {
+ 	int state[3] = {0, 0, 0};
++	bool injheld[3] = {false, false, false};
+ 	unsigned errors = 0;
+ 	(void)arg;
+ 	(void)result;
+@@ -128,14 +138,20 @@ keys_thread(void *arg, wait_result_t result)
+ 		} else {
+ 			errors = 0;
+ 		}
++		uint32_t inj = __atomic_load_n(&keys_injected, __ATOMIC_ACQUIRE);
+ 		for (int k = 0; k < 3; ++k) {
+-			if ((k == 1 ? gok : pok) && now[k] != state[k]) {
+-				state[k] = now[k];
+-				printf("SWEET KEYS: key=%d (%s) down=%d pon=%#x %s=%#x\n",
++			/* 0195: an injected press counts as the button held; its release is seen even if the PMIC is unreadable. */
++			bool ok = k == 1 ? gok : pok;
++			bool ik = ((inj >> k) & 1u) != 0;
++			int v = (ok && now[k]) || ik;
++			if ((ok || ik || injheld[k]) && v != state[k]) {
++				state[k] = v;
++				printf("SWEET KEYS: key=%d (%s) down=%d pon=%#x %s=%#x%s\n",
+ 				    k, k == 0 ? "power" : (k == 1 ? "volume-up" : "volume-down"),
+-				    state[k], pon, keys_gpio_name, gpio);
++				    state[k], pon, keys_gpio_name, gpio, (ik || injheld[k]) ? " (scenario)" : "");
+ 				sweet_hid_key(k, state[k]);
+ 			}
++			injheld[k] = ik;
+ 		}
+ 		keys_wait();
+ 	}
+@@ -214,9 +230,31 @@ sweet_keys_init(void)
+ 	}
+ 	kern_return_t kr = kernel_thread_start(keys_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
++		keys_running = true;
+ 		thread_deallocate(thread);
+ 	} else {
+ 		printf("SWEET KEYS: kernel_thread_start failed %d\n", kr);
+ 	}
+ }
++/*
++ * 0195: hold (down=1) or release (down=0) key k (0 power, 1 volume up, 2 volume down) for keys_thread. The caller keeps
++ * it held >= 40 ms (two polls) so the press is seen. 0 = taken; -1 = no such key; -2 = no keys thread (sweetkeys=0,
++ * no /sweet-ufs, unsupported arbiter): nothing reaches iOS, and the gestes line says so.
++ */
++int
++sweet_keys_inject(int key, int down)
++{
++	if (key < 0 || key > 2) {
++		return -1;
++	}
++	if (!keys_running) {
++		return -2;
++	}
++	if (down) {
++		(void)__atomic_fetch_or(&keys_injected, 1u << key, __ATOMIC_RELEASE);
++	} else {
++		(void)__atomic_fetch_and(&keys_injected, ~(1u << key), __ATOMIC_RELEASE);
++	}
++	return 0;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 202b9f3..7e3a9d9 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -822,6 +822,8 @@ out:
+  *   capture <label>                      screenshot now into the 0183 slots (davinciscreens=1), reason = label
+  *                                        (davinciscreensecs=0 keeps the 8 slots for the scenario and DAVINCI END)
+  *   fps                                  log the current "SWEET FB: 5s: ..." line
++ *   touche <marche|vol+|vol-> [<ms>]     (0195) a side-button press, held <ms> (default 150, <= 10000), through the
++ *                                        keys thread exactly like the PMIC button (sweet_keys.c, sweetkeys=1)
+  * Coordinates are panel pixels, 1080x2340, as seen on the screen (x 0..1079, y 0..2339). With the GPU present the
+  * touch service maps panel pixels through the GPU's fit (sweet_display_fit_*): injected as they are. On the CPU
+  * crop mapping, the same y correction as the GT9886 (davincitouchyoff) is added so the touch lands on that pixel.
+@@ -839,6 +841,7 @@ out:
+ extern int davinci_proc_running(const char *name);              /* bsd/dev/sweet_files.c (0180) */
+ extern int davinci_shot_now(const char *why);                   /* bsd/dev/sweet_ufs.c (0184) */
+ extern void davinci_fb_line(char *buf, size_t len);              /* iokit/Kernel/arm/SweetFramebuffer.cpp (0184) */
++extern int sweet_keys_inject(int key, int down);                  /* bsd/dev/sweet_keys.c (0195) */
+ extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;  /* bsd/dev/sweet_gpu.c */
+ 
+ static char gest_script[GEST_MAX + 1];
+@@ -1025,6 +1028,40 @@ gest_step(unsigned n, const char *s, const char *end)
+ 		    (unsigned long long)(gest_ms() - t));
+ 		return true;
+ 	}
++	if (gest_word(&a, end, "touche")) {
++		/* 0195: key numbers of sweet_keys.c / sweet_hid_key(): 0 power (side button), 1 volume up, 2 volume down */
++		static const char *const keyname[] = { "marche", "vol+", "vol-" };
++		static const uint64_t mx_key[] = { 10000 };
++		uint64_t hold = 150;
++		int key = -1;
++		while (a < end && (*a == ' ' || *a == '\t')) {
++			a++;
++		}
++		for (int k = 0; k < 3 && key < 0; k++) {
++			if (gest_word(&a, end, keyname[k])) {
++				key = k;
++			}
++		}
++		if (key < 0) {
++			return false;
++		}
++		while (a < end && (*a == ' ' || *a == '\t')) {
++			a++;
++		}
++		if (a < end && (!gest_args(a, end, &hold, 1, mx_key) || hold < 40)) {
++			return false;
++		}
++		int err = sweet_keys_inject(key, 1);
++		if (err == 0) {
++			gest_until(mach_absolute_time() + gest_abs(hold));
++			(void)sweet_keys_inject(key, 0);
++			gest_until(mach_absolute_time() + gest_abs(60));     /* 3 polls: the release is seen before the next step */
++		}
++		printf("GESTE %u -> key %s %s (%d), held %llu ms\n", n, keyname[key],
++		    err == 0 ? "pressed through the keys thread" : "NOT PRESSED: no keys thread (sweetkeys=1?)", err,
++		    (unsigned long long)hold);
++		return true;
++	}
+ 	if (gest_word(&a, end, "fps")) {
+ 		char line[224];
+ 		while (a < end && (*a == ' ' || *a == '\t')) {
