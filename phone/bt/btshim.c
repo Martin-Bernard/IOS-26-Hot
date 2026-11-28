@@ -38,6 +38,13 @@
  *     getManufacturer fourcc for Murata, 0x6d757261), firmware BCM4378B1_..._PCIE_Hei_OS_MUR_...bin} (sync and
  *     async variants interposed). bluetoothd then goes on to its power init, opens its HCI transport (H4 POSIX,
  *     com.apple.uart.bluetooth -> btd) and sends its HCI init.
+ *   - btshim 6, seeing why bluetoothd ends: bt5 showed bluetoothd dying silently (no exception, no CRASH line)
+ *     13-27 ms after its 21st HCI command, every 10 s; its os_log never reaches the console. libbtshim 6 interposes
+ *     _os_log_impl / _os_log_error_impl / _os_log_fault_impl (format + decoded arguments + calling address in
+ *     bluetoothd, 400 lines per process for the first 3 launches counted in /private/var/run/btshim-runs, then 40)
+ *     and _exit / exit / abort_with_payload (code or reason, caller and 4 frames, static bluetoothd addresses).
+ *     The cause found by reading bluetoothd (Write_Default_Erroneous_Data_Reporting refused for a missing
+ *     Supported_Commands bit) is fixed in btd 6.
  * Every step is one "BT: shim[pid name]: ..." line on stderr; launchd points it at /dev/null, which kernel 0048 copies
  * to the console as "|bluetoothd| BT: shim..." / "|BlueTool| BT: shim..." when both names are in boot-arg sweetnull.
  */
@@ -55,6 +62,9 @@
 #include <termios.h>
 #include <unistd.h>
 #include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <os/log.h>
+#include <pthread.h>
 #include <dispatch/dispatch.h>
 #include <CoreFoundation/CoreFoundation.h>
 
@@ -450,6 +460,152 @@ static int parse_addr(const char *t, uint8_t *o)
 	return nz != 0;
 }
 
+/* ---- btshim 6: what bluetoothd logs, and how it ends ---- */
+extern void abort_with_payload(uint32_t reason_namespace, uint64_t reason_code, void *payload, uint32_t payload_size,
+			       const char *reason_string, uint64_t reason_flags) __attribute__((noreturn));
+#define BTSHIM_RUNS "/private/var/run/btshim-runs"
+static int g_runs = 99;
+static volatile int g_n_oslog;
+
+static unsigned long long st_addr(const void *a)
+{
+	unsigned long long v = (unsigned long long)(uintptr_t)a & 0x0000000FFFFFFFFFULL;
+	unsigned long long s = (unsigned long long)_dyld_get_image_vmaddr_slide(0);
+	unsigned long long u = v - s;
+	return (u >= 0x100000000ULL && u < 0x101000000ULL) ? u : v | 0x8000000000000000ULL;
+}
+
+static void frames(char *o, size_t ol, const void *fp0)
+{
+	size_t l = 0;
+	o[0] = 0;
+	pthread_t t = pthread_self();
+	uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(t), bot = top - pthread_get_stacksize_np(t);
+	uintptr_t fp = (uintptr_t)fp0;
+	for (int k = 0; k < 5 && l + 24 < ol; k++) {
+		if (fp < bot || fp + 16 > top || (fp & 15))
+			break;
+		const void *lr = ((const void *const *)fp)[1];
+		int w = snprintf(o + l, ol - l, " %llx", st_addr(lr));
+		if (w <= 0)
+			break;
+		l += (size_t)w;
+		fp = ((const uintptr_t *)fp)[0];
+	}
+}
+
+static void oslog_line(const char *lvl, const char *fmt, const uint8_t *buf, uint32_t size, const void *ra)
+{
+	int n = __sync_add_and_fetch(&g_n_oslog, 1);
+	if (n > (g_runs <= 3 ? 400 : 40))
+		return;
+	char a[160];
+	size_t al = 0;
+	a[0] = 0;
+	if (buf && size >= 2) {
+		unsigned cnt = buf[1];
+		uint32_t o = 2;
+		for (unsigned k = 0; k < cnt && k < 8 && o + 2 <= size && al + 72 < sizeof(a); k++) {
+			uint8_t d = buf[o], sz = buf[o + 1];
+			o += 2;
+			if (o + sz > size)
+				break;
+			unsigned t = d >> 4;
+			int w = 0;
+			if ((t == 0 || t == 1 || t == 6) && sz >= 1 && sz <= 8) {
+				uint64_t v = 0;
+				memcpy(&v, buf + o, sz);
+				long long sv = sz == 1 ? (long long)(int8_t)v : sz == 2 ? (long long)(int16_t)v : sz == 4 ? (long long)(int32_t)v : (long long)v;
+				w = snprintf(a + al, sizeof(a) - al, " %lld", sv);
+			} else if (t == 2 && sz == 8) {
+				const char *str;
+				memcpy(&str, buf + o, 8);
+				w = snprintf(a + al, sizeof(a) - al, " \"%.60s\"", str ? str : "(null)");
+			} else {
+				w = snprintf(a + al, sizeof(a) - al, " <t%u:%u>", t, sz);
+			}
+			if (w > 0)
+				al += (size_t)w;
+			if (al >= sizeof(a))
+				al = sizeof(a) - 1;
+			o += sz;
+		}
+	}
+	say("log %s @%llx: %.140s |%s", lvl, st_addr(ra), fmt ? fmt : "(null)", a);
+}
+
+static void my_os_log_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, uint8_t *buf, uint32_t size)
+{
+	oslog_line(type == OS_LOG_TYPE_ERROR ? "E" : type == OS_LOG_TYPE_FAULT ? "F" : type == OS_LOG_TYPE_INFO ? "i" :
+		   type == OS_LOG_TYPE_DEBUG ? "d" : "-", format, buf, size, __builtin_return_address(0));
+	_os_log_impl(dso, log, type, format, buf, size);
+}
+DYLD_INTERPOSE(my_os_log_impl, _os_log_impl)
+
+static void my_os_log_error_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, uint8_t *buf,
+				 uint32_t size)
+{
+	oslog_line("E", format, buf, size, __builtin_return_address(0));
+	_os_log_error_impl(dso, log, type, format, buf, size);
+}
+DYLD_INTERPOSE(my_os_log_error_impl, _os_log_error_impl)
+
+static void my_os_log_fault_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, uint8_t *buf,
+				 uint32_t size)
+{
+	oslog_line("F", format, buf, size, __builtin_return_address(0));
+	_os_log_fault_impl(dso, log, type, format, buf, size);
+}
+DYLD_INTERPOSE(my_os_log_fault_impl, _os_log_fault_impl)
+
+static void my__exit(int code)
+{
+	char f[96];
+	frames(f, sizeof(f), __builtin_frame_address(0));
+	say("_exit(%d) called from %llx ; frames%s", code, st_addr(__builtin_return_address(0)), f);
+	_exit(code);
+}
+DYLD_INTERPOSE(my__exit, _exit)
+
+static void my_exit(int code)
+{
+	char f[96];
+	frames(f, sizeof(f), __builtin_frame_address(0));
+	say("exit(%d) called from %llx ; frames%s", code, st_addr(__builtin_return_address(0)), f);
+	exit(code);
+}
+DYLD_INTERPOSE(my_exit, exit)
+
+static void my_abort_with_payload(uint32_t ns, uint64_t code, void *payload, uint32_t psize, const char *why,
+				  uint64_t flags)
+{
+	char f[96];
+	frames(f, sizeof(f), __builtin_frame_address(0));
+	say("abort_with_payload(ns %u, code 0x%llx, \"%.120s\") called from %llx ; frames%s", ns, (unsigned long long)code,
+	    why ? why : "", st_addr(__builtin_return_address(0)), f);
+	abort_with_payload(ns, code, payload, psize, why, flags);
+}
+DYLD_INTERPOSE(my_abort_with_payload, abort_with_payload)
+
+static void count_runs(void)
+{
+	int fd = open(BTSHIM_RUNS, O_RDWR | O_CREAT, 0644);
+	if (fd < 0)
+		return;
+	char b[16];
+	ssize_t n = read(fd, b, sizeof(b) - 1);
+	int v = 0;
+	if (n > 0) {
+		b[n] = 0;
+		v = atoi(b);
+	}
+	g_runs = v + 1;
+	int l = snprintf(b, sizeof(b), "%d\n", g_runs);
+	if (lseek(fd, 0, SEEK_SET) == 0 && l > 0)
+		(void)write(fd, b, (size_t)l);
+	close(fd);
+}
+
 __attribute__((constructor)) static void btshim_init(void)
 {
 	char addr[24];
@@ -484,7 +640,8 @@ __attribute__((constructor)) static void btshim_init(void)
 	}
 	if (!getenv("BT_HCI_TRANSPORT"))
 		setenv("BT_HCI_TRANSPORT", BTSHIM_TRANSPORT, 1);
-	say("btshim 5 loaded: address %s from %s, served as IORegistry local-mac-address%s ; BT_HCI_TRANSPORT=%s ; "
-	    "BlueTool boot answered here (result 0)", addr,
-	    from, envw, getenv("BT_HCI_TRANSPORT"));
+	if (strcmp(getprogname(), "bluetoothd") == 0)
+		count_runs();
+	say("btshim 6 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit traced",
+	    addr, from, envw, getenv("BT_HCI_TRANSPORT"), g_runs);
 }

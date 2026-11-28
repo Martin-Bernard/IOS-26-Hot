@@ -1437,6 +1437,13 @@ static u8 g_pkt[4200];
 static u16 g_seen_op[96];          /* per-opcode log budget */
 static u8 g_seen_n[96];
 static u32 g_n_cmd, g_n_fake, g_n_fwd, g_n_evt, g_n_aclin, g_n_aclout, g_n_drop, g_n_rew;
+/* btd 6: Supported_Commands octet 18 as the chip gave it (-1 = not seen yet). bluetoothd 26.5.2's HCI init chain
+ * (table 0x100ad4618) ends with Write_Default_Erroneous_Data_Reporting (0x0C5B, step 0x100250810) sent through
+ * OI_HCI_SendCommand (0x1000187d8), which refuses at once (0x274) a command whose bit is clear (descriptor 0x7c:
+ * octet 18 mask 0x08); the step then fails the whole chain -> "HCI initialization failed" -> fatal restart: the
+ * WCN3990 leaves that bit clear, hence bluetoothd dying 13-27 ms after Set_Ctrl_To_Host_Flow_Control, every 10 s.
+ * The relay sets the bit in the Read_Local_Supported_Commands answer and answers 0x0C5B itself. */
+static int g_sc18 = -1;
 static u32 g_n_inq, g_n_inqres, g_n_lescan, g_n_leadv, g_n_conn;
 static u8 g_scan_on;
 
@@ -1663,6 +1670,23 @@ static void chip_packet(u8 *p, unsigned n)
 				}
 			u8 *st = code == 0x0e ? (n >= 7 ? &p[6] : 0) : &p[3];
 			int rew = 0;
+			if (code == 0x0e && op == 0x1002 && n >= 7 + 19 && p[6] == 0x00) {
+				int first = g_sc18 < 0;
+				g_sc18 = p[7 + 18];
+				if (!(p[7 + 18] & 0x08)) {
+					p[7 + 18] |= 0x08;
+					if (first) {
+						lbegin();
+						ls("Supported_Commands : octet 18 = ");
+						lx((u32)g_sc18, 2);
+						ls(" (puce) -> ");
+						lx(p[7 + 18], 2);
+						ls(" vers bluetoothd : Write_Default_Erroneous_Data_Reporting 0x0C5B annoncee, simulee ici");
+						ls(" (sans ce bit, bluetoothd 26.5.2 rate sa derniere commande d init et redemarre)");
+						lend();
+					}
+				}
+			}
 			if (st && *st == 0x01 && status_only_new(op)) {
 				*st = 0x00;
 				rew = 1;
@@ -1753,6 +1777,13 @@ static void host_packet(int i, u8 *p, unsigned n)
 		}
 		ls(vendor ? ") -> SIMULE ici (CC statut 0, rien envoye a la puce)" : ") -> puce");
 		lend();
+	}
+	if (op == 0x0c5b && g_sc18 >= 0 && !(g_sc18 & 0x08)) {
+		u8 cc[7] = { 0x04, 0x0e, 0x04, 0x01, 0x5b, 0x0c, 0x00 };
+		g_n_fake++;
+		say("HCI : 0x0c5b Write_Default_Erroneous_Data_Reporting -> SIMULE ici (CC statut 0, la puce ne la connait pas)");
+		cli_send(i, cc, 7);
+		return;
 	}
 	if (vendor) {
 		u8 cc[7] = { 0x04, 0x0e, 0x04, 0x01, (u8)op, (u8)(op >> 8), 0x00 };
@@ -2157,7 +2188,7 @@ int main(int argc, char **argv)
 	if (baud_code((u32)obaud) < 0 || !hciflow)
 		obaud = 115200;
 	lbegin();
-	ls("btd davinci 5 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 5 : demarrage BlueTool repondu) : davincibt=");
+	ls("btd davinci 6 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 6 : 0x0C5B annoncee et simulee) : davincibt=");
 	ld(en);
 	ls(", debit de travail ");
 	ld(obaud);
