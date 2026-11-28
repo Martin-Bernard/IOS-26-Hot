@@ -457,7 +457,9 @@ int autojoin_kc_main(int argc, char **argv)
 		st = SecItemCopyMatching(q, &res);
 		CFRelease(q);
 		CFRelease(acct);
-		int pl = st == 0 ? cf_bytes(res, pw, 64) : -1;
+		int pl = st == 0 ? cf_bytes(res, pw, 65) : -1;
+		while (pl > 0 && pw[pl - 1] == 0)
+			pl--;				/* a C string's NUL kept with it */
 		if (st == 0 && pl >= 8 && pl <= 64 && !memchr(pw, 0, (size_t)pl)) {
 			hex_of(hex, pw, (unsigned)pl);
 			printf("P %s 0 %s\n", argv[a], hex);
@@ -599,7 +601,7 @@ static void kc_start(void)
 	if (e) {
 		close(p[0]);
 		kc_pid = -1;
-		LOG("keychain reader: spawn %s: %s", path, strerror(e));
+		SAY("DIAG: keychain reader not started: spawn %s: %s", path, strerror(e));
 		return;
 	}
 	(void)fcntl(p[0], F_SETFL, O_NONBLOCK);
@@ -856,16 +858,19 @@ static void auto_poll(uint64_t now)
 			return;				/* a join (wifid's) runs: see how it ends */
 		if (bridge_wifid_join || radio_joined()) {
 			a_state = A_DONE;
+			wipe_passwords();
 			SAY("AUTO: - not needed: %s", bridge_wifid_join ? "wifid joined" : "already joined");
 			return;
 		}
 		if (wland_conf_active()) {
 			a_state = A_DONE;
+			wipe_passwords();
 			SAY("AUTO: - not needed: wland has wlan.conf or its remembered network (v9 path)");
 			return;
 		}
 		if (bridge_left) {
 			a_state = A_DONE;
+			wipe_passwords();
 			SAY("AUTO: - not done: wifid asked to leave");
 			return;
 		}
