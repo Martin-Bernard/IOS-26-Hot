@@ -68,6 +68,8 @@ jobs:
           strings $L | grep -F 'btshim 10 loaded'
           strings $L | grep -F 'btshim 10 loaded in Settings'
           strings $L | grep -xF 'NRPairedDeviceRegistry'
+          strings $L | grep -F '+[NRPairedDeviceRegistry sharedInstance] -> nil here'
+          grep -qx '_class_getClassMethod' phone/bt/out/libbtshim.imports || { echo 'missing import _class_getClassMethod'; exit 1; }
           strings $L | grep -xF '/System/Library/PrivateFrameworks/NanoRegistry.framework/NanoRegistry'
           grep -qx '_method_setImplementation' phone/bt/out/libbtshim.imports || { echo 'missing import _method_setImplementation'; exit 1; }
           strings $L | grep -F 'os_log budget per format (6 / 300 lines, 4000 in all)'

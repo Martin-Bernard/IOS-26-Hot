@@ -57,8 +57,10 @@
  *     waits for nanoregistryd in -[NRRegistryClient syncGrabRegistryWithReadBlock:] (dispatch_semaphore_wait FOREVER),
  *     and nanoregistryd is not in our launchd.plist (tools/sweet-root-tweaks.py SKIP_LABELS): the main thread never
  *     came back, so the pane never appeared and its CBCentralManager (main queue) never handled bluetoothd's
- *     ReadyForTCC: no TCC Done, session "Unknown". In Preferences libbtshim 10 only: isPaired -> NO and
- *     getPairedDevices -> empty (no Apple Watch can be paired here), os_log is left alone, and the IOKit part above
+ *     ReadyForTCC: no TCC Done, session "Unknown". -[NRPairedDeviceRegistry initWithBoost:disconnected:] already calls
+ *     syncGrabRegistryWithReadBlock:, so +sharedInstance itself never returns. In Preferences libbtshim 10 only:
+ *     +[NRPairedDeviceRegistry sharedInstance] -> nil (so [nil isPaired] = NO), isPaired -> NO and getPairedDevices ->
+ *     empty (no Apple Watch can be paired here), os_log is left alone, and the IOKit part above
  *     serves the absent "bluetooth" service so MobileBluetooth's BTSessionAttachWithQueue (IONameMatch marconi-bt /
  *     bluetooth, else error 9) attaches BluetoothManager (device scanning, classic devices in "Other Devices").
  * Every step is one "BT: shim[pid name]: ..." line on stderr; launchd points it at /dev/null, which kernel 0048 copies
@@ -686,7 +688,15 @@ static void count_runs(void)
 }
 
 /* ---- btshim 10: Settings (Preferences) -- NanoRegistry answered here (nanoregistryd absent) ---- */
-static volatile int g_n_ispaired, g_n_getpaired, g_nr_done;
+static volatile int g_n_ispaired, g_n_getpaired, g_n_shared, g_nr_done;
+
+/* +sharedInstance -> nil: its -init (initWithBoost:disconnected:) waits for nanoregistryd in syncGrabRegistryWithReadBlock: */
+static id my_nr_sharedInstance(id self, SEL cmd)
+{
+	if (__sync_add_and_fetch(&g_n_shared, 1) <= 6)
+		say("+[NRPairedDeviceRegistry sharedInstance] -> nil here (its init waits for the absent nanoregistryd forever)");
+	return (id)0;
+}
 
 static bool my_nr_isPaired(id self, SEL cmd)
 {
@@ -709,15 +719,18 @@ static int nr_patch(const char *how)
 	Class c = objc_getClass("NRPairedDeviceRegistry");
 	if (!c)
 		return 0;
+	Method m0 = class_getClassMethod(c, sel_registerName("sharedInstance"));
 	Method m1 = class_getInstanceMethod(c, sel_registerName("isPaired"));
 	Method m2 = class_getInstanceMethod(c, sel_registerName("getPairedDevices"));
+	if (m0)
+		method_setImplementation(m0, (IMP)my_nr_sharedInstance);
 	if (m1)
 		method_setImplementation(m1, (IMP)my_nr_isPaired);
 	if (m2)
 		method_setImplementation(m2, (IMP)my_nr_getPairedDevices);
 	g_nr_done = 1;
-	say("NanoRegistry answered here (%s): isPaired %s, getPairedDevices %s", how, m1 ? "replaced" : "ABSENT",
-	    m2 ? "replaced" : "ABSENT");
+	say("NanoRegistry answered here (%s): +sharedInstance %s, isPaired %s, getPairedDevices %s", how,
+	    m0 ? "replaced" : "ABSENT", m1 ? "replaced" : "ABSENT", m2 ? "replaced" : "ABSENT");
 	return 1;
 }
 
