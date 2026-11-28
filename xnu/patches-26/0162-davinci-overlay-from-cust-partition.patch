@@ -1,0 +1,304 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index d4fd921..5bb5266 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -996,4 +996,101 @@ sweet_ufs_rootdev(dev_t *dev)
+ 	*dev = su.bdev;
+ 	return 0;
+ }
++
++/*
++ * davinci (patch 0162): read-only access to another GPT partition of the root LUN, for the
++ * second overlay that bsd_init applies with davincipartov=1 (see sweet_apply_part_overlay in
++ * vfs_syscalls.c). READ(10) only, through the same slot and bounce buffer as the root device,
++ * under sweet_ufs_lock; the root partition (su.first_block, su.nblocks) is left untouched.
++ * Reads len bytes at byte offset off of partition name into dst; *part_bytes = partition size.
++ */
++int sweet_ufs_read_part(const char *name, uint64_t off, uint8_t *dst, uint64_t len, uint64_t *part_bytes);
++
++int
++sweet_ufs_read_part(const char *name, uint64_t off, uint8_t *dst, uint64_t len, uint64_t *part_bytes)
++{
++	static char pov_name[37];
++	static uint64_t pov_first, pov_blocks;
++	const uint8_t *bb = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	int err = 0;
++
++	if (!su.ready || name == NULL || strlen(name) > 36 || (dst == NULL && len != 0)) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	if (pov_blocks == 0 || strcmp(pov_name, name) != 0) {
++		uint64_t entry_lba = 0;
++		uint32_t nent = 0, esz = 0;
++		pov_blocks = 0;
++		err = ufs_read_blocks(1, 1);
++		if (err == 0 && memcmp(bb, "EFI PART", 8) != 0) {
++			err = ENXIO;
++		}
++		if (err == 0) {
++			memcpy(&entry_lba, bb + 72, 8);
++			memcpy(&nent, bb + 80, 4);
++			memcpy(&esz, bb + 84, 4);
++			if (esz != 128 || nent == 0 || nent > BOUNCE_SIZE / 128) {
++				err = ENXIO;
++			}
++		}
++		if (err == 0) {
++			err = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
++		}
++		for (uint32_t i = 0; err == 0 && i < nent; i++) {
++			const uint8_t *e = bb + i * esz;
++			char pn[37];
++			unsigned c;
++			for (c = 0; c < 36; c++) {
++				uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++				if (ch == 0 || ch > 0x7f) {
++					break;
++				}
++				pn[c] = (char)ch;
++			}
++			pn[c] = 0;
++			if (strcmp(pn, name) != 0) {
++				continue;
++			}
++			uint64_t first, last;
++			memcpy(&first, e + 32, 8);
++			memcpy(&last, e + 40, 8);
++			if (last >= first) {
++				pov_first = first;
++				pov_blocks = last - first + 1;
++				strlcpy(pov_name, name, sizeof(pov_name));
++			}
++			break;
++		}
++		if (err == 0 && pov_blocks == 0) {
++			err = ENOENT;
++		}
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	if (err != 0) {
++		printf("SWEET UFS: partition \"%s\" not readable (%d)\n", name, err);
++		return err;
++	}
++	uint64_t part = pov_blocks * UFS_BLOCK;
++	if (part_bytes != NULL) {
++		*part_bytes = part;
++	}
++	if (off > part || len > part - off) {
++		return EINVAL;
++	}
++	for (uint64_t done = 0; done < len && err == 0;) {
++		uint64_t pos = off + done;
++		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
++		uint32_t want = (uint32_t)MIN(len - done, (uint64_t)(BOUNCE_SIZE - skip));
++		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++		lck_mtx_lock(&sweet_ufs_lock);
++		err = ufs_read_blocks(pov_first + pos / UFS_BLOCK, blocks);
++		if (err == 0) {
++			memcpy(dst + done, bb + skip, want);
++		}
++		lck_mtx_unlock(&sweet_ufs_lock);
++		done += want;
++	}
++	return err;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 9544a3e..0c6e04e 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1151,6 +1151,13 @@
+ 		}
+ 		(void)sweet_ensure_dir_mode("/private/var/local", 0777);
+ 		sweet_apply_overlay();
++		{
++			extern void sweet_apply_part_overlay(void);
++			uint32_t pov = 0;
++			if (PE_parse_boot_argn("davincipartov", &pov, sizeof(pov)) && pov != 0) {
++				sweet_apply_part_overlay();
++			}
++		}
+ 		sweet_files_start();
+ 		int e1 = sweet_ensure_dir_mode("/private/var/local", 0777);
+ 		int e2 = sweet_ensure_dir_mode("/private/var/local/m2v-cache", 0777);
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 9768ebe..b90791b 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -15923,4 +15923,175 @@ sweet_apply_overlay(void)
+ 	printf("SWEET OVERLAY: applied %016llx (%u files, %u dirs, %u symlinks, %u unlinked, %u errs)\n",
+ 	    (unsigned long long)h, files, dirs, links, removed, errs);
+ }
++
++/*
++ * davinci (patch 0162): second overlay kept in the GPT partition "cust" (Android's, unused by
++ * iOS), applied right after /chosen/sweet-overlay when bsd_init sees davincipartov=1: the ABL
++ * of the Mi 9T does not start a boot image whose payload carries HotMetal2 + Turnip (65 MB image
++ * stays on the Mi logo, 26 MB ones start). Block 0 of the partition: "SWEETPOV", u32 version 1,
++ * u32 0, u64 tar bytes, u64 FNV-1a 64 of the tar; the USTAR tar from byte 4096. Read-only
++ * (sweet_ufs_read_part), applied only when its hash differs from its own stamp and only if the
++ * tar read back has the hash of the header; regular files, directories and symlinks as above.
++ */
++#define SWEET_POV_PART          "cust"
++#define SWEET_POV_STAMP         "/private/var/local/.overlay-stamp-part"
++#define SWEET_POV_MAX           (256ULL << 20)
++void sweet_apply_part_overlay(void);
++void
++sweet_apply_part_overlay(void)
++{
++	extern int sweet_ufs_read_part(const char *name, uint64_t off, uint8_t *dst, uint64_t len, uint64_t *part_bytes);
++	static uint8_t pov_hdr[4096];
++	static char pov_rel[300], pov_path[320], pov_link[128];
++	uint64_t part = 0, tsize = 0, thash = 0;
++	uint32_t ver = 0;
++
++	int err = sweet_ufs_read_part(SWEET_POV_PART, 0, pov_hdr, sizeof(pov_hdr), &part);
++	if (err != 0) {
++		printf("SWEET POV: header of %s not read (%d)\n", SWEET_POV_PART, err);
++		return;
++	}
++	memcpy(&ver, pov_hdr + 8, 4);
++	memcpy(&tsize, pov_hdr + 16, 8);
++	memcpy(&thash, pov_hdr + 24, 8);
++	if (memcmp(pov_hdr, "SWEETPOV", 8) != 0 || ver != 1 || tsize < 1024 || (tsize & 511) != 0 ||
++	    tsize > SWEET_POV_MAX || part < sizeof(pov_hdr) || tsize > part - sizeof(pov_hdr)) {
++		printf("SWEET POV: no overlay in %s (version %u, %llu bytes, partition %llu bytes)\n",
++		    SWEET_POV_PART, ver, (unsigned long long)tsize, (unsigned long long)part);
++		return;
++	}
++	char want[20], have[20];
++	snprintf(want, sizeof(want), "%016llx\n", (unsigned long long)thash);
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t svp = NULLVP;
++	if (vnode_open(SWEET_POV_STAMP, FREAD, 0, 0, &svp, ctx) == 0) {
++		int resid = 0;
++		bzero(have, sizeof(have));
++		int rerr = vn_rdwr(UIO_READ, svp, (caddr_t)have, 17, 0, UIO_SYSSPACE, 0,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		(void)vnode_close(svp, FREAD, ctx);
++		if (rerr == 0 && resid == 0 && memcmp(have, want, 17) == 0) {
++			printf("SWEET POV: %s stamp %016llx up to date\n", SWEET_POV_PART, (unsigned long long)thash);
++			return;
++		}
++	}
++	uint8_t *bytes = kalloc_data((vm_size_t)tsize, Z_WAITOK);
++	if (bytes == NULL) {
++		printf("SWEET POV: no memory for %llu bytes\n", (unsigned long long)tsize);
++		return;
++	}
++	err = sweet_ufs_read_part(SWEET_POV_PART, sizeof(pov_hdr), bytes, tsize, &part);
++	uint64_t h = 14695981039346656037ULL;
++	for (uint64_t i = 0; err == 0 && i < tsize; i++) {
++		h = (h ^ bytes[i]) * 1099511628211ULL;
++	}
++	if (err != 0 || h != thash) {
++		printf("SWEET POV: %s read %d, hash %016llx (header %016llx): not applied\n", SWEET_POV_PART, err,
++		    (unsigned long long)h, (unsigned long long)thash);
++		kfree_data(bytes, (vm_size_t)tsize);
++		return;
++	}
++
++	unsigned files = 0, dirs = 0, links = 0, errs = 0;
++	uint64_t pos = 0;
++	while (pos + 512 <= tsize) {
++		const uint8_t *hdr = bytes + pos;
++		bool all_zero = true;
++		for (unsigned i = 0; i < 512; i++) {
++			if (hdr[i] != 0) {
++				all_zero = false;
++				break;
++			}
++		}
++		if (all_zero) {
++			break;
++		}
++		uint64_t fsize = sweet_ov_octal(hdr + 124, 12);
++		int mode = (int)sweet_ov_octal(hdr + 100, 8);
++		uid_t uid = (uid_t)sweet_ov_octal(hdr + 108, 8);
++		gid_t gid = (gid_t)sweet_ov_octal(hdr + 116, 8);
++		char typeflag = (char)hdr[156];
++
++		size_t plen = 0, nlen = 0;
++		while (plen < 155 && hdr[345 + plen] != 0) {
++			plen++;
++		}
++		while (nlen < 100 && hdr[nlen] != 0) {
++			nlen++;
++		}
++		if (plen > 0) {
++			snprintf(pov_rel, sizeof(pov_rel), "%.*s/%.*s", (int)plen, (const char *)(hdr + 345),
++			    (int)nlen, (const char *)hdr);
++		} else {
++			snprintf(pov_rel, sizeof(pov_rel), "%.*s", (int)nlen, (const char *)hdr);
++		}
++
++		pos += 512;
++		uint64_t data_pos = pos;
++		uint64_t padded = (fsize + 511ULL) & ~511ULL;
++		if (data_pos + padded > tsize) {
++			errs++;
++			break;
++		}
++		pos += padded;
++
++		if (typeflag == 'x' || typeflag == 'g') {
++			continue;
++		}
++		char *rp = pov_rel;
++		while (rp[0] == '.' && rp[1] == '/') {
++			rp += 2;
++		}
++		while (*rp == '/') {
++			rp++;
++		}
++		size_t rlen = strlen(rp);
++		while (rlen > 0 && rp[rlen - 1] == '/') {
++			rp[--rlen] = 0;
++		}
++		if (rlen == 0 || strcmp(rp, ".") == 0) {
++			continue;
++		}
++
++		snprintf(pov_path, sizeof(pov_path), "/%s", rp);
++		sweet_ov_mkdirs_parent(pov_path);
++		if (typeflag == '5') {
++			vnode_t dvp = NULLVP;
++			if (vnode_lookup(pov_path, 0, &dvp, ctx) == 0) {
++				vnode_put(dvp);
++			} else {
++				(void)sweet_vfs_mkdir(pov_path, mode ? mode : 0755);
++			}
++			sweet_ov_setattr(pov_path, mode ? mode : 0755, uid, gid);
++			dirs++;
++		} else if (typeflag == '2') {
++			size_t llen = 0;
++			while (llen < 100 && hdr[157 + llen] != 0) {
++				llen++;
++			}
++			snprintf(pov_link, sizeof(pov_link), "%.*s", (int)llen, (const char *)(hdr + 157));
++			(void)sweet_vfs_unlink(pov_path);
++			if (sweet_vfs_symlink(pov_link, pov_path) == 0) {
++				links++;
++			} else {
++				errs++;
++			}
++		} else if (typeflag == '0' || typeflag == 0) {
++			int werr = sweet_ov_write_file(pov_path, bytes + data_pos, fsize, mode ? mode : 0644, uid, gid);
++			if (werr == 0) {
++				files++;
++			} else {
++				printf("SWEET POV: write %s failed (%d)\n", pov_path, werr);
++				errs++;
++			}
++		}
++	}
++
++	if (errs == 0) {
++		(void)sweet_ov_write_file(SWEET_POV_STAMP, (const uint8_t *)want, 17, 0644, 0, 0);
++	}
++	printf("SWEET POV: applied %016llx from %s (%llu bytes, %u files, %u dirs, %u symlinks, %u errs)\n",
++	    (unsigned long long)thash, SWEET_POV_PART, (unsigned long long)tsize, files, dirs, links, errs);
++	kfree_data(bytes, (vm_size_t)tsize);
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
