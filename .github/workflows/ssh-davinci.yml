@@ -5,6 +5,10 @@ name: ssh-davinci
 # USB networking itself (CDC-NCM, 192.168.7.2, TCP 2223 file server) is in the kernel (xnu.yml).
 on:
   workflow_dispatch:
+  push:
+    branches: [davinci-usb]
+    paths:
+      - ".github/workflows/ssh-davinci.yml"
 
 concurrency:
   group: ssh-davinci-${{ github.ref }}
