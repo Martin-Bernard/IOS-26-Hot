@@ -1,0 +1,916 @@
+diff --git a/bsd/dev/sweet_files.c b/bsd/dev/sweet_files.c
+index 3122888..8417322 100644
+--- a/bsd/dev/sweet_files.c
++++ b/bsd/dev/sweet_files.c
+@@ -58,6 +58,23 @@ sf_sleep_ms(int ms)
+ 	(void)tsleep(&sf_chan, PZERO, "sweetfiles", MAX(1, ms * hz / 1000));
+ }
+ 
++/* davinci (0180): one request at a time between tcp 2223 and netlog (sf_buf and sf_handle's line are shared). */
++static uint32_t sf_busy;
++
++static void
++sf_lock(void)
++{
++	while (__atomic_exchange_n(&sf_busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
++		sf_sleep_ms(5);
++	}
++}
++
++static void
++sf_unlock(void)
++{
++	__atomic_store_n(&sf_busy, 0u, __ATOMIC_RELEASE);
++}
++
+ static unsigned long long
+ sf_dec(const char *p)
+ {
+@@ -362,15 +379,11 @@ sf_cmd(socket_t so, const char *cmd)
+ }
+ 
+ static void
+-sf_handle(socket_t so)
++sf_dispatch(socket_t so, char *line)
+ {
+-	static char line[1100];
+ 	char a[512], b[512];
+ 	unsigned long long n = 0;
+-	int err = sf_line(so, line, sizeof(line));
+-	if (err) {
+-		return;
+-	}
++	int err = 0;
+ 	a[0] = b[0] = 0;
+ 	if (!strcmp(line, "DIAG")) {
+ 		sf_diag(so);
+@@ -453,6 +466,15 @@ sf_handle(socket_t so)
+ 	sf_reply(so, err, 0, false);
+ }
+ 
++static void
++sf_handle(socket_t so)
++{
++	static char line[1100];
++	if (sf_line(so, line, sizeof(line)) == 0) {
++		sf_dispatch(so, line);
++	}
++}
++
+ static void
+ sf_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+@@ -484,7 +506,9 @@ sf_thread(void *arg __unused, wait_result_t wr __unused)
+ 			sf_sleep_ms(100);
+ 			continue;
+ 		}
++		sf_lock();
+ 		sf_handle(c);
++		sf_unlock();
+ 		sock_close(c);
+ 	}
+ }
+@@ -501,4 +525,482 @@ sweet_files_start(void)
+ 		thread_deallocate(thread);
+ 	}
+ }
++
++/*
++ * davinci (Mi 9T, 0180): netlog = this server and the console log over Wi-Fi (en0), for the PC on the home network
++ * (outils/mi9t-log.py, mi9t-cmd.py). Boot-arg davincinetlog=1 (off by default). Waits until en0 has an IPv4
++ * address, then listens on that address only (rebinds if it changes), TCP davincinetlogport (5140). A connection
++ * starts with "AUTH <token>\n" (boot-arg davincinetlogtok, a word starting with a letter; no boot-arg = any
++ * token) -> "OK davinci-netlog 1\n" or "ERR 13\n", then one request:
++ *   LOG [pos]\n   -> "OK <pos>\n", the console log from pos (default: the oldest byte the 4 MiB ring keeps, so the
++ *                    whole boot), then live, until the PC closes
++ *   PS\n          -> "OK <n>\n" + "pid ppid name" lines
++ *   LS <dir>\n    -> "OK <n>\n" + "<d|f|l|?> <size> <name>" lines
++ *   INFO\n        -> "OK <n>\n" + uptime, address, log size, watchdog, boot-args
++ *   FASTBOOT\n    -> "OK\n", sync, log flushed, PMIC reason bootloader + reset (SweetPlatformExpert.cpp);
++ *                    "CMD fastboot" does the same
++ *   otherwise the requests of tcp 2223 above (GET, READ, PUT, MKDIR, LINK, RM, CHMOD, DIAG, KLOG, CMD ...).
++ * Timeouts, so an unattended loop never waits for ever: no PC within davincinetlogto (600) s after the address
++ * came, or no address davincinetlogipto (900) s after boot -> back to fastboot (0 = never).
++ * The status band shows "NETLOG <ip>:<port>" (davinci_netlog_band, SweetFramebuffer.cpp).
++ */
++#include <net/kpi_interface.h>
++#include <sys/proc_internal.h>
++#include <sys/dirent.h>
++#include <sys/vnode_if.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern void davinci_reset_to_fastboot(const char *why);        /* SweetPlatformExpert.cpp (0180) */
++extern const char *davinci_wdt_summary(void);                   /* SweetPlatformExpert.cpp (0180) */
++extern void sweet_log_flush_now(void);                          /* sweet_ufs.c */
++void davinci_netlog_start(void);
++void davinci_netlog_band(char *buf, size_t len);
++int davinci_proc_running(const char *name);
++
++#define NL_MAX_CONN     6
++#define NL_LINE         1100
++#define NL_TEXT_CAP     (256u * 1024u)
++
++static uint32_t nl_port = 5140, nl_to = 600, nl_ipto = 900;
++static char nl_tok[64];
++static volatile uint32_t nl_state;      /* 0 off, 1 waiting for en0's IPv4, 2 listening */
++static volatile uint32_t nl_ip;         /* network order */
++static volatile uint32_t nl_auth, nl_live;
++static uint32_t nl_ip_at;               /* uptime (s) when the first address came */
++
++static uint32_t
++nl_uptime_s(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return (uint32_t)(ns / NSEC_PER_SEC);
++}
++
++static uint32_t
++nl_en0_ipv4(void)
++{
++	ifnet_t ifp = NULL;
++	ifaddr_t *addrs = NULL;
++	uint32_t ip = 0;
++	if (ifnet_find_by_name("en0", &ifp) != 0 || ifp == NULL) {
++		return 0;
++	}
++	if (ifnet_get_address_list_family(ifp, &addrs, AF_INET) == 0 && addrs != NULL) {
++		for (int i = 0; addrs[i] != NULL && ip == 0; i++) {
++			struct sockaddr_in sin;
++			bzero(&sin, sizeof(sin));
++			if (ifaddr_address(addrs[i], (struct sockaddr *)&sin, sizeof(sin)) == 0 &&
++			    sin.sin_family == AF_INET) {
++				ip = sin.sin_addr.s_addr;
++			}
++		}
++		ifnet_free_address_list(addrs);
++	}
++	ifnet_release(ifp);
++	return ip;
++}
++
++struct nl_procs {
++	const char *want;
++	int found;
++	char *out;
++	uint32_t cap, n;
++};
++
++static int
++nl_proc_one(proc_t p, void *arg)
++{
++	struct nl_procs *ps = (struct nl_procs *)arg;
++	char name[64];
++	proc_name(proc_pid(p), name, sizeof(name));
++	if (ps->want != NULL) {
++		if (strcmp(name, ps->want) == 0) {
++			ps->found = proc_pid(p);
++		}
++	} else if (ps->n + 96 < ps->cap) {
++		int w = snprintf(ps->out + ps->n, ps->cap - ps->n, "%d %d %s\n", proc_pid(p), proc_ppid(p), name);
++		if (w > 0) {
++			ps->n += (uint32_t)w;
++		}
++	}
++	return PROC_RETURNED;
++}
++
++/* pid of a process by name, 0 if none (the watchdog's "iOS is up" test, SweetPlatformExpert.cpp). */
++int
++davinci_proc_running(const char *name)
++{
++	if (initproc == NULL) {
++		return 0;
++	}
++	struct nl_procs ps = { .want = name };
++	proc_iterate(PROC_ALLPROCLIST, nl_proc_one, &ps, NULL, NULL);
++	return ps.found;
++}
++
++static void
++nl_send_text(socket_t so, const char *text, uint32_t n)
++{
++	sf_reply(so, 0, (uint64_t)n, true);
++	if (n > 0) {
++		(void)sf_send(so, text, n);
++	}
++}
++
++static void
++nl_ps(socket_t so)
++{
++	struct nl_procs ps = { .want = NULL, .cap = NL_TEXT_CAP };
++	ps.out = kalloc_data(ps.cap, Z_WAITOK);
++	if (ps.out == NULL) {
++		sf_reply(so, ENOMEM, 0, false);
++		return;
++	}
++	proc_iterate(PROC_ALLPROCLIST, nl_proc_one, &ps, NULL, NULL);
++	nl_send_text(so, ps.out, ps.n);
++	kfree_data(ps.out, ps.cap);
++}
++
++static void
++nl_ls(socket_t so, const char *path)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t dvp = NULLVP;
++	int err = vnode_open(path, FREAD, 0, 0, &dvp, ctx);
++	if (err == 0 && vnode_vtype(dvp) != VDIR) {
++		vnode_close(dvp, FREAD, ctx);
++		err = ENOTDIR;
++	}
++	if (err) {
++		sf_reply(so, err, 0, false);
++		return;
++	}
++	const uint32_t dcap = 8192, cap = NL_TEXT_CAP;
++	char *dbuf = kalloc_data(dcap, Z_WAITOK), *out = kalloc_data(cap, Z_WAITOK), *full = kalloc_data(NL_LINE, Z_WAITOK);
++	uint32_t n = 0;
++	int eof = 0;
++	off_t off = 0;
++	if (dbuf == NULL || out == NULL || full == NULL) {
++		err = ENOMEM;
++	}
++	while (err == 0 && !eof && n + 600 < cap) {
++		uio_t uio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
++		if (uio == NULL) {
++			err = ENOMEM;
++			break;
++		}
++		(void)uio_addiov(uio, CAST_USER_ADDR_T(dbuf), dcap);
++		int numdirent = 0;
++		err = VNOP_READDIR(dvp, uio, 0, &eof, &numdirent, ctx);
++		user_ssize_t got = (user_ssize_t)dcap - uio_resid(uio);
++		off = uio_offset(uio);
++		uio_free(uio);
++		if (err || got <= 0) {
++			break;
++		}
++		for (user_ssize_t at = 0; at + 8 <= got && n + 600 < cap;) {
++			struct dirent *de = (struct dirent *)(void *)(dbuf + at);
++			if (de->d_reclen == 0) {
++				break;
++			}
++			at += de->d_reclen;
++			char name[MAXNAMLEN + 1];
++			size_t nlen = MIN((size_t)de->d_namlen, sizeof(name) - 1);
++			memcpy(name, de->d_name, nlen);
++			name[nlen] = 0;
++			if (de->d_ino == 0 || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
++				continue;
++			}
++			char t = de->d_type == DT_DIR ? 'd' : de->d_type == DT_REG ? 'f' : de->d_type == DT_LNK ? 'l' : '?';
++			long long size = -1;
++			snprintf(full, NL_LINE, "%s%s%s", path, path[strlen(path) - 1] == '/' ? "" : "/", name);
++			vnode_t vp = NULLVP;
++			if (t != 'd' && vnode_lookup(full, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) == 0) {
++				off_t sz = 0;
++				if (vnode_size(vp, &sz, ctx) == 0) {
++					size = (long long)sz;
++				}
++				vnode_put(vp);
++			}
++			int w = snprintf(out + n, cap - n, "%c %lld %s\n", t, size, name);
++			if (w <= 0 || (uint32_t)w >= cap - n) {
++				break;
++			}
++			n += (uint32_t)w;
++		}
++	}
++	vnode_close(dvp, FREAD, ctx);
++	if (err) {
++		sf_reply(so, err, 0, false);
++	} else {
++		nl_send_text(so, out, n);
++	}
++	if (dbuf != NULL) {
++		kfree_data(dbuf, dcap);
++	}
++	if (out != NULL) {
++		kfree_data(out, cap);
++	}
++	if (full != NULL) {
++		kfree_data(full, NL_LINE);
++	}
++	printf("SWEET FILES: netlog LS %s -> %d (%u bytes)\n", path, err, n);
++}
++
++static void
++nl_log(socket_t so, const char *arg)
++{
++	const uint32_t cap = 16384;
++	uint64_t pos = (*arg == ' ') ? (uint64_t)sf_dec(arg) : 0, total = sweet_log_position();
++	char *buf = kalloc_data(cap, Z_WAITOK);
++	if (buf == NULL) {
++		sf_reply(so, ENOMEM, 0, false);
++		return;
++	}
++	if (pos > total) {
++		pos = total;
++	}
++	(void)sweet_log_copy(&pos, buf, 0);     /* only moves pos to the oldest byte the ring still has */
++	char hdr[48];
++	int hlen = snprintf(hdr, sizeof(hdr), "OK %llu\n", (unsigned long long)pos);
++	if (sf_send(so, hdr, (size_t)hlen) == 0) {
++		for (uint32_t idle = 0;;) {
++			uint32_t got = sweet_log_copy(&pos, buf, cap);
++			if (got > 0) {
++				if (sf_send(so, buf, got) != 0) {
++					break;
++				}
++				idle = 0;
++				continue;
++			}
++			sf_sleep_ms(100);
++			if (++idle >= 50) {
++				idle = 0;
++				if (!sock_isconnected(so)) {
++					break;
++				}
++			}
++		}
++	}
++	kfree_data(buf, cap);
++}
++
++static void
++nl_info(socket_t so)
++{
++	char *out = kalloc_data(4096, Z_WAITOK);
++	if (out == NULL) {
++		sf_reply(so, ENOMEM, 0, false);
++		return;
++	}
++	uint32_t ip = nl_ip;
++	const uint8_t *b = (const uint8_t *)&ip;
++	int w = snprintf(out, 4096,
++	    "uptime %u s\nnetlog %u.%u.%u.%u:%u en0, %u PC connections, %u open\nlog %llu bytes since boot\n"
++	    "watchdog %s\nboot-args %s\n",
++	    nl_uptime_s(), b[0], b[1], b[2], b[3], nl_port, nl_auth, nl_live,
++	    (unsigned long long)sweet_log_position(), davinci_wdt_summary(), PE_boot_args());
++	nl_send_text(so, out, w > 0 ? MIN((uint32_t)w, 4095u) : 0u);
++	kfree_data(out, 4096);
++}
++
++static void
++nl_fastboot(socket_t so, const char *why)
++{
++	printf("NETLOG: %s: back to fastboot\n", why);
++	if (so != NULL) {
++		sf_reply(so, 0, 0, false);
++		(void)sock_shutdown(so, SHUT_WR);
++		sf_sleep_ms(300);
++	}
++	int32_t rv = 0;
++	(void)sync(kernproc, NULL, &rv);
++	sweet_log_flush_now();
++	davinci_reset_to_fastboot(why);
++}
++
++static void
++nl_conn_thread(void *arg, wait_result_t wr __unused)
++{
++	socket_t so = (socket_t)arg;
++	char *line = kalloc_data(NL_LINE, Z_WAITOK);
++	struct timeval tv = { .tv_sec = 60, .tv_usec = 0 };
++	(void)sock_setsockopt(so, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++	(void)sock_setsockopt(so, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++	if (line == NULL || sf_line(so, line, NL_LINE) != 0) {
++		goto out;
++	}
++	if (strncmp(line, "AUTH", 4) != 0 ||
++	    (nl_tok[0] != 0 && (line[4] != ' ' || strcmp(line + 5, nl_tok) != 0))) {
++		sf_reply(so, EACCES, 0, false);
++		printf("NETLOG: a connection refused (token)\n");
++		goto out;
++	}
++	if (__atomic_add_fetch(&nl_auth, 1u, __ATOMIC_RELAXED) == 1u) {
++		printf("NETLOG: first PC connection, %u s after boot\n", nl_uptime_s());
++	}
++	(void)sf_send(so, "OK davinci-netlog 1\n", 20);
++	if (sf_line(so, line, NL_LINE) != 0) {
++		goto out;
++	}
++	if (strncmp(line, "LOG", 3) == 0 && (line[3] == 0 || line[3] == ' ')) {
++		nl_log(so, line + 3);
++	} else if (strcmp(line, "PS") == 0) {
++		nl_ps(so);
++	} else if (strncmp(line, "LS ", 3) == 0) {
++		nl_ls(so, line + 3);
++	} else if (strcmp(line, "INFO") == 0) {
++		nl_info(so);
++	} else if (strcmp(line, "FASTBOOT") == 0 || strcmp(line, "CMD fastboot") == 0) {
++		nl_fastboot(so, "netlog FASTBOOT");
++	} else {
++		sf_lock();
++		if (sf_buf == NULL) {
++			sf_buf = kalloc_data(SF_BUF, Z_WAITOK);
++		}
++		if (sf_buf != NULL) {
++			sf_dispatch(so, line);
++		} else {
++			sf_reply(so, ENOMEM, 0, false);
++		}
++		sf_unlock();
++	}
++out:
++	if (line != NULL) {
++		kfree_data(line, NL_LINE);
++	}
++	sock_close(so);
++	__atomic_sub_fetch(&nl_live, 1u, __ATOMIC_RELAXED);
++}
++
++static socket_t
++nl_listen(uint32_t ip)
++{
++	socket_t ls = NULL;
++	struct sockaddr_in me;
++	int one = 1;
++	if (sock_socket(PF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, NULL, &ls) != 0) {
++		return NULL;
++	}
++	(void)sock_setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++	bzero(&me, sizeof(me));
++	me.sin_len = sizeof(me);
++	me.sin_family = AF_INET;
++	me.sin_port = htons((uint16_t)nl_port);
++	me.sin_addr.s_addr = ip;
++	if (sock_bind(ls, (struct sockaddr *)&me) != 0 || sock_listen(ls, 4) != 0) {
++		sock_close(ls);
++		return NULL;
++	}
++	return ls;
++}
++
++static void
++nl_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	while (initproc == NULL) {      /* BSD and the network stack are up once launchd's proc exists */
++		delay(1000 * 1000);
++	}
++	nl_state = 1;
++	printf("NETLOG: waiting for an IPv4 address on en0 (tcp %u, token %s, timeouts: no PC %u s, no address %u s)\n",
++	    nl_port, nl_tok[0] ? "set" : "none", nl_to, nl_ipto);
++	socket_t ls = NULL;
++	uint32_t bound = 0, checked = 0;
++	for (bool first = true;; first = false) {
++		uint32_t now = nl_uptime_s();
++		if (first || now - checked >= 5) {
++			checked = now;
++			uint32_t ip = nl_en0_ipv4();
++			if (ip != 0 && ip != bound) {
++				if (ls != NULL) {
++					sock_close(ls);
++				}
++				ls = nl_listen(ip);
++				bound = ls != NULL ? ip : 0;
++				if (ls != NULL) {
++					const uint8_t *b = (const uint8_t *)&ip;
++					nl_ip = ip;
++					nl_state = 2;
++					if (nl_ip_at == 0) {
++						nl_ip_at = now;
++					}
++					printf("NETLOG %u.%u.%u.%u:%u (en0): listening, %u s after boot\n",
++					    b[0], b[1], b[2], b[3], nl_port, now);
++				}
++			}
++			if (nl_ip_at == 0 && nl_ipto != 0 && now > nl_ipto) {
++				nl_fastboot(NULL, "netlog: no IPv4 address on en0 (davincinetlogipto)");
++			}
++			if (nl_ip_at != 0 && nl_auth == 0 && nl_to != 0 && now - nl_ip_at > nl_to) {
++				nl_fastboot(NULL, "netlog: no PC connected (davincinetlogto)");
++			}
++		}
++		if (ls == NULL) {
++			sf_sleep_ms(1000);
++			continue;
++		}
++		socket_t c = NULL;
++		if (sock_accept(ls, NULL, 0, MSG_DONTWAIT, NULL, NULL, &c) != 0 || c == NULL) {
++			sf_sleep_ms(200);
++			continue;
++		}
++		if (__atomic_add_fetch(&nl_live, 1u, __ATOMIC_RELAXED) > NL_MAX_CONN) {
++			sock_close(c);
++			__atomic_sub_fetch(&nl_live, 1u, __ATOMIC_RELAXED);
++			continue;
++		}
++		thread_t th;
++		if (kernel_thread_start(nl_conn_thread, (void *)c, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		} else {
++			sock_close(c);
++			__atomic_sub_fetch(&nl_live, 1u, __ATOMIC_RELAXED);
++		}
++	}
++}
++
++/* "NETLOG 192.168.1.42:5140 PC ok | WDT ok", "NETLOG waits en0 IPv4", "WDT boot" or "" (status band, 0158). */
++void
++davinci_netlog_band(char *buf, size_t len)
++{
++	const char *w = davinci_wdt_summary();
++	const char *sep = w[0] != 0 ? " | " : "";
++	uint32_t ip = nl_ip;
++	const uint8_t *b = (const uint8_t *)&ip;
++	if (len == 0) {
++		return;
++	}
++	if (nl_state == 2) {
++		snprintf(buf, len, "NETLOG %u.%u.%u.%u:%u %s%s%s", b[0], b[1], b[2], b[3], nl_port,
++		    nl_auth ? "PC ok" : "no PC yet", sep, w);
++	} else if (nl_state == 1) {
++		snprintf(buf, len, "NETLOG waits en0 IPv4%s%s", sep, w);
++	} else {
++		snprintf(buf, len, "%s", w);
++	}
++}
++
++void
++davinci_netlog_start(void)
++{
++	uint32_t on = 0;
++	PE_parse_boot_argn("davincinetlog", &on, sizeof(on));
++	if (on == 0) {
++		return;
++	}
++	PE_parse_boot_argn("davincinetlogport", &nl_port, sizeof(nl_port));
++	PE_parse_boot_argn("davincinetlogto", &nl_to, sizeof(nl_to));
++	PE_parse_boot_argn("davincinetlogipto", &nl_ipto, sizeof(nl_ipto));
++	if (!PE_parse_boot_argn("davincinetlogtok", nl_tok, sizeof(nl_tok))) {
++		nl_tok[0] = 0;
++	}
++	if (nl_port == 0 || nl_port > 65535) {
++		nl_port = 5140;
++	}
++	thread_t th;
++	if (kernel_thread_start(nl_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index d12046b..2221552 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -930,13 +930,15 @@ AppleCLCD::stateColor(void)
+ 	return SWEET_ARGB_WHITE;
+ }
+ 
++extern "C" void davinci_netlog_band(char *buf, size_t len);	/* bsd/dev/sweet_files.c (0180): "NETLOG <ip>:<port> ..." */
++
+ void
+ AppleCLCD::drawBand(void)
+ {
+ 	char tail[1024];
+ 	const char *line[SWEET_BAND_SMALL_LINES] = { NULL, NULL };
+ 	uint32_t llen[SWEET_BAND_SMALL_LINES] = { 0, 0 };
+-	char stats[96];
++	char stats[128];
+ 
+ 	/* The console's last lines, from its log ring (the console itself no longer draws). */
+ 	uint64_t pos = sweet_log_position();
+@@ -1003,8 +1005,15 @@ AppleCLCD::drawBand(void)
+ 			c0 = SWEET_ARGB_WIFI;
+ 		}
+ 	}
+-	snprintf(stats, sizeof(stats), "GPU %llu / CPU %llu frames ; CPU: %s", fGpuPresents,
+-	    fCpuPresents, sweet_fb_last_fallback);
++	char netlog[72];
++	davinci_netlog_band(netlog, sizeof(netlog));
++	if (netlog[0] != 0) {
++		/* 0180: the PC finds the phone by this line (davincinetlog=1 / davinciwdt=1) */
++		snprintf(stats, sizeof(stats), "%s | GPU %llu / CPU %llu", netlog, fGpuPresents, fCpuPresents);
++	} else {
++		snprintf(stats, sizeof(stats), "GPU %llu / CPU %llu frames ; CPU: %s", fGpuPresents,
++		    fCpuPresents, sweet_fb_last_fallback);
++	}
+ 	uint32_t color = stateColor();
+ 
+ 	IOLockLock(fLock);
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 72e76d7..fa3ebbd 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -149,6 +149,308 @@ SweetPlatformExpert::setGMTTimeOfDay(long secs)
+ 	}
+ }
+ 
++/*
++ * davinci (Mi 9T, 0180): back to fastboot with no hand on the phone (the night runs unattended).
++ *  - davinci_reset_to_fastboot(): PMIC PON reason "bootloader" (PM6150 SOFT_RB_SPARE, as the davinci shim and
++ *    Linux), PS_HOLD as a hard reset (the reason survives it), IMEM restart reason, then PSCI SYSTEM_RESET
++ *    (PS_HOLD low if that returns). Used by the netlog server's FASTBOOT and its timeouts (sweet_files.c).
++ *  - davinciwdt=1: the same reason set at once, the APSS watchdog (qcom,wdt@17c10000) armed here with a
++ *    davinciwdtbite (120) s bite and pet every 10 s by a kernel thread; if no SpringBoard runs davinciwdtboot
++ *    (600) s after boot (0 = no limit), petting stops and the bite resets the phone into fastboot (proven on
++ *    davinci with the GPU shims: ~55 s for a 30 s bite). A panic waits 10 s (the screen keeps what it shows)
++ *    then resets into fastboot (PE_halt_restart), with a 30 s bite behind it if the panic path hangs; a
++ *    reboot or shutdown asked by iOS goes to fastboot too.
++ */
++#include <kern/clock.h>
++
++extern "C" int davinci_proc_running(const char *name);	/* bsd/dev/sweet_files.c (0180) */
++extern "C" void davinci_netlog_start(void);		/* bsd/dev/sweet_files.c (0180) */
++extern "C" void sweet_log_flush_now(void);		/* bsd/dev/sweet_ufs.c */
++
++#define DV_SPMI_CORE            0x0c440000UL
++#define DV_SPMI_CFG             0x0c40a000UL
++#define DV_SPMI_OBS             0x0e600000UL
++#define DV_SPMI_CHNLS           0x0c600000UL
++#define DV_PON_SOFT_RB_SPARE    0x88fu          /* PM6150 (SID 0) PON@0x800, reason in [7:1] */
++#define DV_PON_REASON_BOOT      0x02u
++#define DV_PON_PS_HOLD_CTL      0x85au
++#define DV_PON_PS_HOLD_CTL2     0x85bu
++#define DV_PON_RESET_EN         0x80u
++#define DV_PON_HARD_RESET       0x07u
++#define DV_IMEM_PAGE            0x146aa000UL    /* qcom,msm-imem@146aa000 restart_reason@65c */
++#define DV_IMEM_RESTART         0x65cu
++#define DV_RESTART_BOOTLOADER   0x77665500u
++#define DV_PSHOLD               0x0c264000UL
++#define DV_WDT                  0x17c10000UL
++#define DV_WDT_HZ               32765u
++#define DV_WDT_RST              (0x04 / 4)
++#define DV_WDT_EN               (0x08 / 4)
++#define DV_WDT_BARK             (0x10 / 4)
++#define DV_WDT_BITE             (0x14 / 4)
++
++static vm_offset_t dv_core, dv_cfg, dv_obs, dv_pon_ch, dv_imem, dv_pshold;
++static volatile uint32_t *dv_wdt;
++static uint32_t dv_pon_apid = 0xffffu, dv_pon_owner = 7u;
++static uint32_t dv_wdt_bite_s = 120, dv_wdt_boot_s = 600;
++static volatile uint32_t dv_wdt_mode;   /* 0 off, 1 boot watch, 2 SpringBoard seen, 3 no more pets */
++static uint64_t dv_abs_10s;
++
++static uint32_t
++dv_rd(vm_offset_t base, unsigned off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++dv_wr(vm_offset_t base, unsigned off, uint32_t v)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++/* Thread context (ml_io_map may block): maps once, finds the PON peripheral's APID. */
++static int
++dv_map(void)
++{
++	if (dv_core == 0) {
++		dv_core = ml_io_map(DV_SPMI_CORE, 0x2000);
++		dv_cfg = ml_io_map(DV_SPMI_CFG, 0x1000);
++		dv_obs = ml_io_map(DV_SPMI_OBS, 0x10000);
++		dv_imem = ml_io_map(DV_IMEM_PAGE, 0x1000);
++		dv_pshold = ml_io_map(DV_PSHOLD, 0x1000);
++		dv_wdt = (volatile uint32_t *)ml_io_map(DV_WDT, 0x1000);
++	}
++	if (dv_core == 0 || dv_cfg == 0 || dv_obs == 0) {
++		return -1;
++	}
++	if (dv_pon_apid == 0xffffu) {
++		uint32_t ver = dv_rd(dv_core, 0), n = dv_rd(dv_core, 4) & 0x7ffu;
++		if (ver < 0x50000000u || ver >= 0x70000000u || n == 0 || n > 512) {
++			return -2;
++		}
++		for (uint32_t i = 0; i < n; i++) {
++			uint32_t map = dv_rd(dv_core, 0x900u + 4u * i);
++			if (map == 0 || ((map >> 8) & 0xfffu) != 0x008u) {     /* SID 0, peripheral 0x08: PON */
++				continue;
++			}
++			uint32_t own = dv_rd(dv_cfg, 0x700u + 4u * i) & 7u;
++			if (dv_pon_apid == 0xffffu || own == 0) {
++				dv_pon_apid = i;
++				dv_pon_owner = own;
++			}
++		}
++		if (dv_pon_apid == 0xffffu) {
++			return -3;
++		}
++		dv_pon_ch = ml_io_map(DV_SPMI_CHNLS + 0x10000UL * dv_pon_apid, 0x1000);
++	}
++	return dv_pon_ch != 0 ? 0 : -4;
++}
++
++static int
++dv_poll(vm_offset_t ch)
++{
++	for (unsigned i = 0; i < 1000; i++) {
++		uint32_t st = dv_rd(ch, 0x08);
++		if (st & 1u) {
++			return (st & 0x0eu) ? -5 : 0;
++		}
++		IODelay(1);
++	}
++	return -6;
++}
++
++/* PMIC arbiter v5, PON peripheral only; the caller holds the SPMI bus (sweet_spmi.c). */
++static int
++dv_pon_read(unsigned addr, uint8_t *out)
++{
++	vm_offset_t ch = dv_obs + 0x80u * dv_pon_apid;
++	dv_wr(ch, 0x00, (1u << 27) | ((addr & 0xffu) << 4));   /* EXT_READL, 1 byte */
++	int rc = dv_poll(ch);
++	if (rc == 0) {
++		*out = (uint8_t)dv_rd(ch, 0x18);
++	}
++	return rc;
++}
++
++static int
++dv_pon_write(unsigned addr, uint8_t val)
++{
++	if (dv_pon_owner != 0) {
++		return -7;
++	}
++	dv_wr(dv_pon_ch, 0x10, val);
++	dv_wr(dv_pon_ch, 0x00, (addr & 0xffu) << 4);           /* EXT_WRITEL, 1 byte */
++	return dv_poll(dv_pon_ch);
++}
++
++/* Next reset (PSCI, PS_HOLD, watchdog bite, long press) lands in fastboot. */
++static int
++dv_set_reason(void)
++{
++	int rc = dv_map();
++	if (rc != 0) {
++		IOLog("DAVINCI FASTBOOT: PMIC not mapped (%d)\n", rc);
++		return rc;
++	}
++	uint8_t spare = 0xff, after = 0xff, ctl = 0xff, ctl2 = 0xff;
++	bool intrs = sweet_spmi_bus_acquire();
++	rc = dv_pon_read(DV_PON_SOFT_RB_SPARE, &spare);
++	if (rc == 0) {
++		rc = dv_pon_write(DV_PON_SOFT_RB_SPARE, (uint8_t)((spare & 1u) | (DV_PON_REASON_BOOT << 1)));
++	}
++	int hrc = dv_pon_read(DV_PON_PS_HOLD_CTL, &ctl);
++	if (hrc == 0) {
++		hrc = dv_pon_read(DV_PON_PS_HOLD_CTL2, &ctl2);
++	}
++	if (hrc == 0) {
++		hrc = dv_pon_write(DV_PON_PS_HOLD_CTL2, (uint8_t)(ctl2 & ~DV_PON_RESET_EN));
++		IODelay(1000);
++		hrc |= dv_pon_write(DV_PON_PS_HOLD_CTL, (uint8_t)((ctl & ~0x0fu) | DV_PON_HARD_RESET));
++		hrc |= dv_pon_write(DV_PON_PS_HOLD_CTL2, (uint8_t)(ctl2 | DV_PON_RESET_EN));
++	}
++	(void)dv_pon_read(DV_PON_SOFT_RB_SPARE, &after);
++	sweet_spmi_bus_release(intrs);
++	if (dv_imem != 0) {
++		dv_wr(dv_imem, DV_IMEM_RESTART, DV_RESTART_BOOTLOADER);
++	}
++	IOLog("DAVINCI FASTBOOT: PMIC reason bootloader rc %d (spare %02x -> %02x, APID %u), PS_HOLD hard reset rc %d\n",
++	    rc, spare, after, dv_pon_apid, hrc);
++	return rc;
++}
++
++static void __attribute__((noreturn))
++dv_psci_reset(void)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	__asm__ volatile ("mov x0, %0\n\tsmc #0" : : "r"(0x84000009ULL) /* PSCI SYSTEM_RESET */
++	    : "x0", "x1", "x2", "x3", "memory");
++	if (dv_pshold != 0) {
++		*(volatile uint32_t *)dv_pshold = 0;
++	}
++	for (;;) {
++		__asm__ volatile ("wfe");
++	}
++}
++
++extern "C" void
++davinci_reset_to_fastboot(const char *why)
++{
++	IOLog("DAVINCI FASTBOOT: %s: reason bootloader, then reset\n", why != NULL ? why : "asked");
++	(void)dv_set_reason();
++	IOSleep(300);
++	dv_psci_reset();
++}
++
++static void
++dv_wdt_arm(uint32_t bite_s)
++{
++	dv_wdt[DV_WDT_EN] = 0;
++	dv_wdt[DV_WDT_BARK] = (bite_s - 2) * DV_WDT_HZ;        /* bark: nobody listens */
++	dv_wdt[DV_WDT_BITE] = bite_s * DV_WDT_HZ;
++	dv_wdt[DV_WDT_RST] = 1;
++	dv_wdt[DV_WDT_EN] = 1;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/* "WDT boot 42s", "WDT ok", "WDT STOP" or "" (davinciwdt=0): the netlog status band line. */
++extern "C" const char *
++davinci_wdt_summary(void)
++{
++	switch (dv_wdt_mode) {
++	case 1: return "WDT boot";
++	case 2: return "WDT ok";
++	case 3: return "WDT STOP";
++	default: return "";
++	}
++}
++
++static int
++dv_halt_restart(unsigned int type)
++{
++	if (type == kPEPanicBegin) {
++		if (dv_wdt != NULL) {
++			dv_wdt_arm(30);         /* if the panic path itself hangs */
++		}
++		return 0;
++	}
++	if (type == kPEPanicDiagnosticsDone || type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts) {
++		if (dv_wdt != NULL) {
++			dv_wdt_arm(30);
++		}
++		uint64_t end = mach_absolute_time() + dv_abs_10s;      /* the screen keeps the panic 10 s */
++		while (mach_absolute_time() < end) {
++			__asm__ volatile ("yield");
++		}
++	} else if (type != kPERestartCPU && type != kPEHaltCPU) {
++		return 0;
++	}
++	if (dv_imem != 0) {
++		*(volatile uint32_t *)(dv_imem + DV_IMEM_RESTART) = DV_RESTART_BOOTLOADER;
++	}
++	dv_psci_reset();                /* the PMIC reason was set at boot (davinciwdt=1) */
++}
++
++static uint32_t
++dv_uptime_s(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return (uint32_t)(ns / NSEC_PER_SEC);
++}
++
++static void
++dv_wdt_thread(void *arg __unused)
++{
++	for (;;) {
++		uint32_t up = dv_uptime_s();
++		if (dv_wdt_mode == 1 && davinci_proc_running("SpringBoard")) {
++			dv_wdt_mode = 2;
++			IOLog("DAVINCI WDT: SpringBoard runs %u s after boot: petting for good\n", up);
++		} else if (dv_wdt_mode == 1 && dv_wdt_boot_s != 0 && up > dv_wdt_boot_s) {
++			dv_wdt_mode = 3;
++			IOLog("DAVINCI WDT: no SpringBoard %u s after boot (davinciwdtboot=%u): no more pets, "
++			    "the watchdog resets into fastboot within %u s\n", up, dv_wdt_boot_s, dv_wdt_bite_s);
++			sweet_log_flush_now();
++		}
++		if (dv_wdt_mode != 3) {
++			dv_wdt[DV_WDT_RST] = 1;
++		}
++		IOSleep(10000);
++	}
++}
++
++static void
++davinci_wdt_start(void)
++{
++	uint32_t on = 0;
++	PE_parse_boot_argn("davinciwdt", &on, sizeof(on));
++	if (on == 0) {
++		return;
++	}
++	PE_parse_boot_argn("davinciwdtbite", &dv_wdt_bite_s, sizeof(dv_wdt_bite_s));
++	PE_parse_boot_argn("davinciwdtboot", &dv_wdt_boot_s, sizeof(dv_wdt_boot_s));
++	if (dv_wdt_bite_s < 30 || dv_wdt_bite_s > 600) {
++		dv_wdt_bite_s = 120;
++	}
++	nanoseconds_to_absolutetime(10ULL * NSEC_PER_SEC, &dv_abs_10s);
++	int rc = dv_set_reason();
++	if (dv_wdt == NULL) {
++		IOLog("DAVINCI WDT: watchdog not mapped\n");
++		return;
++	}
++	uint32_t en0 = dv_wdt[DV_WDT_EN];
++	dv_wdt_arm(dv_wdt_bite_s);
++	dv_wdt_mode = 1;
++	PE_halt_restart = dv_halt_restart;
++	IOCreateThread(dv_wdt_thread, NULL);
++	IOLog("DAVINCI WDT: armed, bite %u s (en was %x), PMIC reason rc %d; pet every 10 s; no SpringBoard after %u s "
++	    "= fastboot; panic = 10 s then fastboot (davinciwdt=1)\n", dv_wdt_bite_s, en0, rc, dv_wdt_boot_s);
++}
++
+ extern "C" void sweet_log_mirror_start(void);
+ extern "C" void sweet_poke_start(void);
+ 
+@@ -167,6 +469,8 @@ SweetPlatformExpert::start(IOService *provider)
+ 	}
+ 	if (has_ufs) {
+ 		flame_wdt_start();
++		davinci_wdt_start();            /* davinciwdt=1 (0180) */
++		davinci_netlog_start();         /* davincinetlog=1 (0180): bsd/dev/sweet_files.c */
+ 	}
+ 	sweet_poke_start();             /* register scripts: bsd/dev/sweet_poke.c */
+ 	uint32_t rtc = 0;
