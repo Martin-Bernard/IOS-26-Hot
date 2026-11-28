@@ -109,6 +109,7 @@ jobs:
           strings -a "$B/HotMetal2" | grep -c "M2V_RENDER_AREA" || { echo "render area switch missing"; exit 1; }
           strings -a "$B/HotMetal2" | grep -c "M2V_ELIDE" || { echo "elision switch missing"; exit 1; }
           strings -a "$B/HotMetal2" | grep -c "E elide%d elided%llu" || { echo "elision telemetry missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "X ok%llu other%llu x3%s" || { echo "perf10 index-read telemetry missing"; exit 1; }
           if cmp -s rel/Extensions/HotMetal2.bundle/_CodeSignature/CodeResources "$B/_CodeSignature/CodeResources"; then echo "CodeResources: same as the release"; else echo "CodeResources: changed"; fi
           ls -la "$B" "$B/_CodeSignature"
           (cd dist && shasum -a 256 HotMetal2.bundle/HotMetal2 HotMetal2.bundle/Info.plist HotMetal2.bundle/libvulkan_freedreno.dylib HotMetal2.bundle/_CodeSignature/CodeResources | tee SHA256SUMS)

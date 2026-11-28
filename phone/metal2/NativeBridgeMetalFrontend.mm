@@ -232,6 +232,8 @@ static void waitForResource(id resource);
 @property(nonatomic,strong) id<MTLHeap> parentHeap;   // the heap that made the buffer, nil otherwise
 @property(nonatomic) int responsibleProcess;
 @property(atomic) BOOL elideGpuWritten;  // perf8: a GPU write to it was encoded (blit, used for writing, a buffer-backed target)
+@property(atomic) char elideWhy;         // perf10: what marked it first (elideMarkBuffer), for the X row and the XB lines
+@property(atomic) uint32_t elideWhyMs;   // perf10: when (ms of uptime)
 @end
 @interface NBTexture : NBObject
 @property(nonatomic) NmbTexture *handle;
@@ -955,8 +957,16 @@ static void notified(void *context,uint64_t value) {
 - (void)refuse:(NSString *)what;
 @end
 // perf8 (M2V_ELIDE): the GPU writes the plugin sees, after which a buffer's CPU contents are not compared as the GPU's view.
-static void elideMarkBuffer(id b) {if([b isKindOfClass:[NBBuffer class]])((NBBuffer *)b).elideGpuWritten=YES;}
-static void elideMarkTexture(id t) {if([t isKindOfClass:[NBTexture class]] && ((NBTexture *)t).buffer)((NBTexture *)t).buffer.elideGpuWritten=YES;}
+// perf10: the first mark's cause, telemetry only (X row, x3<cause> in the G lines, XB lines): b blit buffer copy, f fill, t texture
+// to buffer, x blit into a buffer-backed texture, g its mipmaps, c given to a compute dispatch, w bound while a memory-writing render
+// pipeline is set, a bound before one was set, u useResource for writing, r buffer-backed render target, v visibility buffer.
+static void elideMarkBuffer(id b,char why) {
+ if(![b isKindOfClass:[NBBuffer class]])return;
+ NBBuffer *x=(NBBuffer *)b;
+ if(!x.elideGpuWritten){x.elideWhy=why;x.elideWhyMs=(uint32_t)(nowUs()/1000);}
+ x.elideGpuWritten=YES;
+}
+static void elideMarkTexture(id t,char why) {if([t isKindOfClass:[NBTexture class]] && ((NBTexture *)t).buffer)elideMarkBuffer(((NBTexture *)t).buffer,why);}
 static bool elideBufferIsCpu(const void *object) {
  NBBuffer *b=(__bridge NBBuffer *)object;
  return b && !b.elideGpuWritten && !b.surfaceOwner && [b contents];
@@ -1021,7 +1031,7 @@ static void waitForResource(id resource) {
  if(_elide)_elide->setBuffer(stage,index,(__bridge const void *)buffer,buffer?(const uint8_t *)[(NBBuffer *)buffer contents]:nullptr,buffer?[(NBBuffer *)buffer length]:0,offset,
   buffer && elideBufferIsCpu((__bridge const void *)buffer));
  // perf9: a compute function may write the buffers it is given; a memory-writing render pipeline those of its stages.
- if(buffer && (stage==0 || _coverWriting))elideMarkBuffer(buffer);
+ if(buffer && (stage==0 || _coverWriting))elideMarkBuffer(buffer,stage==0?'c':'w');
  if([self coverQueue:0 stage:stage index:index buffer:buffer offset:offset bytes:nullptr length:0])return;
  [self coverFlush];
  [self check:nmb_encoder_set_buffer(_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"];
@@ -1037,7 +1047,7 @@ static void waitForResource(id resource) {
   if(!u || (u&MTLTextureUsageShaderWrite))[_commandBuffer.writtenSurfaces addObject:t];
  }
  if(_elide)_elide->setTexture(stage,index,(__bridge const void *)texture);
- if(texture && (stage==0 || _coverWriting))elideMarkTexture(texture);  // perf9: as for buffers
+ if(texture && (stage==0 || _coverWriting))elideMarkTexture(texture,stage==0?'c':'w');  // perf9: as for buffers
  [self coverFlush];
  [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
 }
@@ -1067,7 +1077,7 @@ static void waitForResource(id resource) {
 }
 - (void)retainUsedResource:(id)r usage:(MTLResourceUsage)u {
  if(!r)return;
- if(u&MTLResourceUsageWrite){elideMarkBuffer(r);elideMarkTexture(r);}
+ if(u&MTLResourceUsageWrite){elideMarkBuffer(r,'u');elideMarkTexture(r,'u');}
  [_commandBuffer.resourceOwners addObject:r];
  if(([r isKindOfClass:[NBTexture class]] && [(NBTexture *)r surface]) ||
     ([r isKindOfClass:[NBBuffer class]] && [(NBBuffer *)r surfaceOwner])) {
@@ -1161,6 +1171,7 @@ struct CoverCall {int kind=0;uint32_t stage=0;NSUInteger index=0,offset=0;id buf
  NBBuffer *_coverIndexBuffer;
  std::vector<CoverCall> _coverQueued;
  std::vector<std::pair<std::string,char>> _geom;  // G lines of this pass: geometry, and h held / c left out / r recorded / d drawn
+ char _x3[3];                       // perf10: why the indices were not read (why 3): p no CPU view, s IOSurface, m<mark>, o off, l range
  uint32_t _rtWidth,_rtHeight;       // the render target, for Metal's default viewport
  bool _inventory;                  // a pass of >= 2 Mpx while the inventory is on (perf5)
  bool _full;                       // a pass of >= 2 Mpx (perf6 skip cycle)
@@ -1200,28 +1211,52 @@ struct CoverCall {int kind=0;uint32_t stage=0;NSUInteger index=0,offset=0;id buf
  _coverIndexBuffer=nil;
  [self coverReplay];
 }
+// perf10 (telemetry only): why a cover-eligible fill's indices were not read (why 3), counted for the X row; the first buffers
+// in XB lines (length, storage, first mark and when). No decision depends on it.
+static std::atomic<uint64_t> gX3[128],gXok,gXother;
+static void x3Cause(NBBuffer *b,const void *contents,char out[3]) {
+ out[1]=out[2]=0;
+ if(!contents)out[0]='p';
+ else if(b.surfaceOwner)out[0]='s';
+ else if(b.elideGpuWritten){out[0]='m';out[1]=b.elideWhy?b.elideWhy:'?';}
+ else if(elide::counters().contentOff.load())out[0]='o';
+ else out[0]='l';
+}
+static void x3Log(NBBuffer *b,const char *cause,uint64_t at,uint64_t n) {
+ static std::mutex lock;static std::set<const void *> seen;
+ {std::lock_guard<std::mutex> g(lock);if(seen.size()>=24 || !seen.insert((__bridge const void *)b).second)return;}
+ char line[220];snprintf(line,sizeof line,"XB %p len%llu opt%llx x3%s at%llu n%llu markms%u nowms%llu",(__bridge void *)b,
+  (unsigned long long)[b length],(unsigned long long)b.options,cause,(unsigned long long)at,(unsigned long long)n,(unsigned)b.elideWhyMs,
+  (unsigned long long)(nowUs()/1000));
+ sm2_logs(line);
+}
 // The pixel box of a draw of a VfxXh pipeline (Cover.h), where the CPU reads its indices, vertices and mvp as the GPU will;
 // why: 0 known, else the first missing condition (1 no tracker, 2 not one instance of a triangle list of <= 64 indices,
 // 3 indices, 4 vertices, 5 mvp, 6 viewport, 7 cull or fill mode, 8 positions: an index past the bytes, w != 1...).
 - (bool)coverBox:(cover::Box &)box type:(MTLPrimitiveType)t count:(NSUInteger)n start:(NSUInteger)s instances:(NSUInteger)i
      indexBuffer:(NBBuffer *)b offset:(NSUInteger)o indexType:(MTLIndexType)k baseVertex:(NSInteger)v why:(int &)why {
  NBRenderPipeline *p=_coverPipeline;
+ _x3[0]=_x3[1]=_x3[2]=0;
  why=1;if(!p || !_elide)return false;
  why=2;if(t!=MTLPrimitiveTypeTriangle || i!=1 || n==0 || n>64 || n%3)return false;
  uint32_t idx[64];
  if(b) {
   const uint8_t *contents=(const uint8_t *)[b contents];const uint64_t length=[b length];
   const uint64_t size=k==MTLIndexTypeUInt16?2:4,low=(uint64_t)(uint32_t)o,at=low-low%size;  // as metal2vulkan reads them
-  why=3;if(!contents || !elideBufferIsCpu((__bridge const void *)b) || elide::counters().contentOff.load() || at>length || length-at<n*size)return false;
+  why=3;if(!contents || !elideBufferIsCpu((__bridge const void *)b) || elide::counters().contentOff.load() || at>length || length-at<n*size) {
+   x3Cause(b,contents,_x3);if(p->_coverEligible)x3Log(b,_x3,at,n);return false;
+  }
+  _x3[0]='e';  // an index + base vertex outside 32 bits (the loop's return)
   for(NSUInteger j=0;j<n;j++) {
    uint32_t x;if(size==2){uint16_t h;memcpy(&h,contents+at+2*j,2);x=h;}else memcpy(&x,contents+at+4*j,4);
    const int64_t e=(int64_t)x+v;if(e<0 || e>(int64_t)UINT32_MAX)return false;
    idx[j]=(uint32_t)e;
   }
  } else {
-  why=3;if(s+n>UINT32_MAX)return false;
+  why=3;if(s+n>UINT32_MAX){_x3[0]='n';return false;}
   for(NSUInteger j=0;j<n;j++)idx[j]=(uint32_t)(s+j);
  }
+ _x3[0]=0;
  const uint8_t *vb=nullptr,*mb=nullptr;uint64_t va=0,ma=0;
  why=4;if(!_elide->view(p->_coverBuffer,vb,va))return false;
  why=5;if(!_elide->view(2,mb,ma) || ma<64)return false;
@@ -1243,14 +1278,17 @@ struct CoverCall {int kind=0;uint32_t stage=0;NSUInteger index=0,offset=0;id buf
  cover::Box box;int why=0;
  const bool boxed=[self coverBox:box type:t count:n start:s instances:i indexBuffer:b offset:o indexType:k baseVertex:v why:why];
  const bool active=p->_coverEligible && cover::enabled() && !coverOffInSlot();
- if(p->_coverEligible)cover::counters().fills++;
+ if(p->_coverEligible) {
+  cover::counters().fills++;
+  if(boxed)gXok++;else if(why==3)gX3[(unsigned char)(_x3[0]=='m'?_x3[1]:_x3[0])&127]++;else gXother++;
+ }
  int entry=-1;
  if(_inventory && _geom.size()<64) {
   char text[200];
   const char *name=_inventoryFragment?_inventoryFragment.UTF8String:"?";
   if(boxed)snprintf(text,sizeof text,"%s%s %.2f,%.2f,%.2f,%.2f%s z%.3g c%.3f,%.3f,%.3f,%.3f%s",name,_inventoryBlend?_inventoryBlend.UTF8String:"",
    box.x0,box.y0,box.x1,box.y1,box.rect?"R":"",box.zmax,box.color[0],box.color[1],box.color[2],box.color[3],box.oneColor?"":"*");
-  else snprintf(text,sizeof text,"%s%s x%d n%lu",name,_inventoryBlend?_inventoryBlend.UTF8String:"",why,(unsigned long)n);
+  else snprintf(text,sizeof text,"%s%s x%d%s n%lu",name,_inventoryBlend?_inventoryBlend.UTF8String:"",why,why==3?_x3:"",(unsigned long)n);
   _geom.emplace_back(text,'d');entry=(int)_geom.size()-1;
  }
  if(_coverOn) {
@@ -1334,7 +1372,7 @@ struct CoverCall {int kind=0;uint32_t stage=0;NSUInteger index=0,offset=0;id buf
   // perf8 turned the byte comparison off here; perf9 marks what its stages are given (bound now or later in this encoder).
   if(gHeapOrResidency.load()){elide::counters().offWhy|=2;elide::counters().contentOff=true;}
   _coverWriting=true;
-  if(_elide)_elide->forEachObject([](const void *o){id x=(__bridge id)o;elideMarkBuffer(x);elideMarkTexture(x);});
+  if(_elide)_elide->forEachObject([](const void *o){id x=(__bridge id)o;elideMarkBuffer(x,'a');elideMarkTexture(x,'a');});
  }
  if(_elide){NBRenderPipeline *p=(NBRenderPipeline *)state;_elide->setPipeline((__bridge const void *)p,p->_elideHasLayouts?p->_elideLayouts:nullptr,p->_elideIdempotent);}
  [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
@@ -1554,13 +1592,13 @@ struct CoverCall {int kind=0;uint32_t stage=0;NSUInteger index=0,offset=0;id buf
 - (void)copyFromBuffer:(id<MTLBuffer>)s sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)d destinationOffset:(NSUInteger)dO size:(NSUInteger)n {
  if(![self buffers:NB_OBJECTS(s,d) count:2])return;
  if([(NBBuffer *)d surfaceOwner])[self.commandBuffer.writtenSurfaces addObject:d];
- elideMarkBuffer(d);
+ elideMarkBuffer(d,'b');
  [self check:nmb_blit_copy_buffer(self.handle,[(NBBuffer *)s handle],so,[(NBBuffer *)d handle],dO,n) what:"copyFromBuffer:toBuffer:"];
 }
 - (void)fillBuffer:(id<MTLBuffer>)b range:(NSRange)r value:(uint8_t)v {
  if(![self buffers:NB_OBJECTS(b) count:1])return;
  if([(NBBuffer *)b surfaceOwner])[self.commandBuffer.writtenSurfaces addObject:b];
- elideMarkBuffer(b);
+ elideMarkBuffer(b,'f');
  [self check:nmb_blit_fill_buffer(self.handle,[(NBBuffer *)b handle],r.location,r.location+r.length,v) what:"fillBuffer"];
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
@@ -1568,7 +1606,7 @@ struct CoverCall {int kind=0;uint32_t stage=0;NSUInteger index=0,offset=0;id buf
  if(![self textures:NB_OBJECTS(s,d) count:2])return;
  if([(NBTexture *)d surface])[self.commandBuffer.writtenSurfaces addObject:d];
  const uint64_t a[3]={so.x,so.y,so.z},size[3]={z.width,z.height,z.depth},b[3]={dO.x,dO.y,dO.z};
- elideMarkTexture(d);
+ elideMarkTexture(d,'x');
  [self check:nmb_blit_copy_texture(self.handle,[(NBTexture *)s handle],ss,sl,a,size,[(NBTexture *)d handle],ds,dl,b) what:"copyFromTexture:toTexture:"];
 }
 - (void)copyFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d {
@@ -1588,7 +1626,7 @@ struct CoverCall {int kind=0;uint32_t stage=0;NSUInteger index=0,offset=0;id buf
  if(![self buffers:NB_OBJECTS(s) count:1] || ![self textures:NB_OBJECTS(d) count:1])return;
  if([(NBTexture *)d surface])[self.commandBuffer.writtenSurfaces addObject:d];
  const uint64_t size[3]={z.width,z.height,z.depth},b[3]={dO.x,dO.y,dO.z};
- elideMarkTexture(d);
+ elideMarkTexture(d,'x');
  [self check:nmb_blit_buffer_to_texture(self.handle,[(NBBuffer *)s handle],o,row,image,size,[(NBTexture *)d handle],slice,level,b) what:"copyFromBuffer:toTexture:"];
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
@@ -1596,7 +1634,7 @@ struct CoverCall {int kind=0;uint32_t stage=0;NSUInteger index=0,offset=0;id buf
  if(![self textures:NB_OBJECTS(s) count:1] || ![self buffers:NB_OBJECTS(d) count:1])return;
  if([(NBBuffer *)d surfaceOwner])[self.commandBuffer.writtenSurfaces addObject:d];
  const uint64_t a[3]={so.x,so.y,so.z},size[3]={z.width,z.height,z.depth};
- elideMarkBuffer(d);
+ elideMarkBuffer(d,'t');
  [self check:nmb_blit_texture_to_buffer(self.handle,[(NBTexture *)s handle],slice,level,a,size,[(NBBuffer *)d handle],o,row,image) what:"copyFromTexture:toBuffer:"];
 }
 - (void)copyFromTexture:(id<MTLTexture>)s sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)z
@@ -1658,7 +1696,7 @@ struct CoverCall {int kind=0;uint32_t stage=0;NSUInteger index=0,offset=0;id buf
 - (void)generateMipmapsForTexture:(id<MTLTexture>)t {
  if(![self textures:NB_OBJECTS(t) count:1])return;
  if([(NBTexture *)t surface])[self.commandBuffer.writtenSurfaces addObject:t];
- elideMarkTexture(t);
+ elideMarkTexture(t,'g');
  [self check:nmb_blit_generate_mipmaps(self.handle,[(NBTexture *)t handle]) what:"generateMipmapsForTexture"];
 }
 - (void)synchronizeResource:(id<MTLResource>)r {(void)r;}
@@ -1778,15 +1816,15 @@ static void scheduled(void *context);
  }
  if(!attachment(d.depthAttachment,pass.depth) || !attachment(d.stencilAttachment,pass.stencil))return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign depth/stencil attachment"];
  // perf8 (M2V_ELIDE): a pass writes its attachments, and the buffers behind buffer-backed ones.
- for(unsigned i=0;i<8;i++){elideMarkTexture(d.colorAttachments[i].texture);elideMarkTexture(d.colorAttachments[i].resolveTexture);}
- elideMarkTexture(d.depthAttachment.texture);elideMarkTexture(d.stencilAttachment.texture);
- elideMarkTexture(d.depthAttachment.resolveTexture);elideMarkTexture(d.stencilAttachment.resolveTexture);
+ for(unsigned i=0;i<8;i++){elideMarkTexture(d.colorAttachments[i].texture,'r');elideMarkTexture(d.colorAttachments[i].resolveTexture,'r');}
+ elideMarkTexture(d.depthAttachment.texture,'r');elideMarkTexture(d.stencilAttachment.texture,'r');
+ elideMarkTexture(d.depthAttachment.resolveTexture,'r');elideMarkTexture(d.stencilAttachment.resolveTexture,'r');
  pass.depth.clear[0]=d.depthAttachment.clearDepth;pass.stencil.clear[0]=d.stencilAttachment.clearStencil;
  pass.width=d.renderTargetWidth;pass.height=d.renderTargetHeight;pass.array_length=d.renderTargetArrayLength;pass.samples=d.defaultRasterSampleCount;
  if(d.visibilityResultBuffer) {
   if(![(id)d.visibilityResultBuffer isKindOfClass:[NBBuffer class]])return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign visibility result buffer"];
   [_resourceOwners addObject:d.visibilityResultBuffer];
-  elideMarkBuffer(d.visibilityResultBuffer);  // perf9: the GPU writes it
+  elideMarkBuffer(d.visibilityResultBuffer,'v');  // perf9: the GPU writes it
   pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
  }
  NBRenderEncoder *renderEncoder=[NBRenderEncoder new];
@@ -3183,6 +3221,11 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
    row("C cover%d fills%llu held%llu covered%llu recorded%llu offwhy%u heaps%d",cover::enabled()?1:0,(unsigned long long)c.fills.load(),
     (unsigned long long)c.held.load(),(unsigned long long)c.covered.load(),(unsigned long long)c.recorded.load(),e.offWhy.load(),
     gHeapOrResidency.load()?1:0);
+   // perf10: the cover-eligible fills (opaque A2Xhfs) whose box was read (ok), not read for their indices (x3, by cause: p no CPU view,
+   // s IOSurface, o comparison off, l range, e index overflow, n non-indexed overflow, else the first mark: b f t x g c w a u r v), other.
+   std::string x3s;
+   for(int ch='a';ch<='z';ch++){const uint64_t v=gX3[ch].load();if(v){char t[32];snprintf(t,sizeof t," %c%llu",ch,(unsigned long long)v);x3s+=t;}}
+   row("X ok%llu other%llu x3%s",(unsigned long long)gXok.load(),(unsigned long long)gXother.load(),x3s.empty()?" -":x3s.c_str());
   }
   uint64_t order[3]={};
   if(nmb_raster_order_stats(order))row("O order fetchonly%llu ordered%llu plain%llu",(unsigned long long)order[2],(unsigned long long)order[0],
