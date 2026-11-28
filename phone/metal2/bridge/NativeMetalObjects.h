@@ -280,6 +280,10 @@ bool nmb_render_set_pipeline(NmbEncoder *, NmbRenderPipeline *);
 bool nmb_render_set_depth_stencil(NmbEncoder *, NmbDepthStencil *);
 bool nmb_render_set_viewport(NmbEncoder *, const double viewport[6]);
 bool nmb_render_set_scissor(NmbEncoder *, const uint64_t rect[4]);
+// IOS-26-Hot davinci 0108 (perf12): the next draw, the encoder's first, overwrites color attachment `index` whole (index | 1<<31: undo).
+uint32_t nmb_render_sweet_overwrites(NmbEncoder *, uint32_t index);
+// 0108: 8 counters (marked, kept DONT_CARE, undone, drew nothing, stand-in/planes, other shape, not loaded+stored, refused).
+bool nmb_sweet_overwrite_counters(uint64_t out[8]);
 bool nmb_render_set_raster(NmbEncoder *, uint64_t cull_mode, uint64_t winding, uint64_t fill_mode);
 bool nmb_render_set_stencil_reference(NmbEncoder *, uint32_t front, uint32_t back);
 bool nmb_render_set_blend_color(NmbEncoder *, const float color[4]);

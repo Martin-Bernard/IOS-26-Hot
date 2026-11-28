@@ -16,6 +16,7 @@
 #include <set>
 #include "Elide.h"
 #include "Cover.h"
+#include "NoLoad.h"
 #include "Ranges.h"
 #include <atomic>
 #include <initializer_list>
@@ -137,6 +138,13 @@ static bool coverOffInSlot() {
  const SkipCycle &c=skipCycle();if(!c.on)return false;
  const size_t slot=skipSlotOf(skipEpochNow());
  return slot && c.tokens[slot-1]=="!cover";
+}
+// perf12: the token "!noload" likewise lets every pass load its colour 0 during its slot (M2V_NOLOAD off): frames with and
+// without the skipped loads in one run.
+static bool noloadOffInSlot() {
+ const SkipCycle &c=skipCycle();if(!c.on)return false;
+ const size_t slot=skipSlotOf(skipEpochNow());
+ return slot && c.tokens[slot-1]=="!noload";
 }
 // perf9: heaps or residency sets make buffers reachable without naming them; then a compute dispatch (or a memory-writing
 // render pipeline) turns the byte comparison off for the process, as perf8 did at any dispatch.
@@ -838,6 +846,7 @@ static std::string quartzCoreCallers();
  bool _elideHasLayouts,_elideIdempotent;      // a vertex descriptor; metal2vulkan's redraw_changes() is 0
  bool _elideWritesMemory;                      // a stage writes memory (redraw_changes() bit 2)
  bool _coverDecode,_coverEligible;             // perf9: Core Animation's VfxXh layout; the fill A2Xhfs may be left out (Cover.h)
+ bool _p12Fill;                                // perf12: a cover-eligible fill writing all 4 channels of colour 0 (M2V_NOLOAD)
  uint32_t _coverBuffer,_coverStride;           // its vertex-descriptor buffer index and stride
 }
 @property(nonatomic) NmbRenderPipeline *handle;
@@ -1261,9 +1270,45 @@ struct CoverCall {int kind=0;uint32_t stage=0;NSUInteger index=0,offset=0;id buf
  NSString *_inventoryFragment;
  NSString *_inventoryBlend;
  char _inventoryScissor[48];
+ // perf12 (M2V_NOLOAD, NoLoad.h): colour attachment 0 may skip its load (2D, 1 sample, plain format, Load + Store, the whole
+ // render target); a draw recorded yet; a scissor short of the whole target; the first draw marked; the last box decoded.
+ bool _p12Att0,_p12Drawn,_p12Scissor,_p12Marked,_p12Boxed;
+ uint32_t _p12W,_p12H;
+ cover::Box _p12Box;
 }
 @end
 @implementation NBRenderEncoder
+// perf12 (M2V_NOLOAD): called just before each draw is recorded with the bridge (held, or straight), with its pixel box where
+// decoded. The encoder's first recorded draw, when it is a fill that writes every channel of every pixel of colour attachment
+// 0 (NoLoad.h), marks that attachment's load overwritten: metal2vulkan 0108 then gives the pass a Vulkan DONT_CARE instead of
+// LOAD, where the pass's shape lets nothing else read the texels. Every later draw: nothing.
+- (void)p12Before:(NBRenderPipeline *)p boxed:(bool)boxed box:(const cover::Box &)box {
+ if(_p12Drawn)return;
+ _p12Drawn=true;
+ if(!_p12Att0 || !noload::enabled())return;
+ noload::Counters &n=noload::counters();
+ if(noloadOffInSlot()){n.off++;return;}
+ n.first++;
+ int why=0;
+ if(!p || !p->_p12Fill)why=1;
+ else if(!boxed)why=2;
+ else if(_p12Scissor)why=3;
+ else {
+  const double *vp=_elide?_elide->viewport():nullptr;const double whole[6]={0,0,(double)_rtWidth,(double)_rtHeight,0,1};
+  if(!vp)vp=whole;
+  if(!noload::viewportHolds(vp,_p12W,_p12H))why=4;
+  else if(!noload::fills(box,_p12W,_p12H))why=5;
+ }
+ if(why){n.unfit[why&7]++;return;}
+ n.fit++;
+ const uint32_t r=nmb_render_sweet_overwrites(self.handle,0);
+ if(r==0){_p12Marked=true;n.marked++;}else n.refused[r&15]++;
+}
+// A marked first draw the bridge refused: the mark is taken back (the pass loads).
+- (void)p12After:(bool)ok {
+ if(_p12Marked && !ok){nmb_render_sweet_overwrites(self.handle,0x80000000u);noload::counters().undone++;}
+ _p12Marked=false;
+}
 - (bool)coverQueue:(int)kind stage:(uint32_t)stage index:(NSUInteger)index buffer:(id)buffer offset:(NSUInteger)offset
              bytes:(const void *)bytes length:(NSUInteger)length {
  if(!_coverOn || stage!=1 || !_coverPipeline || index!=_coverPipeline->_coverBuffer)return false;
@@ -1285,9 +1330,12 @@ struct CoverCall {int kind=0;uint32_t stage=0;NSUInteger index=0,offset=0;id buf
  if(!_coverOn)return;
  _coverOn=false;cover::counters().recorded++;
  if(_coverEntry>=0 && _coverEntry<(int)_geom.size())_geom[_coverEntry].second='r';
- if(_coverIndexed)[self check:nmb_render_draw_indexed(self.handle,_coverType,(uint32_t)_coverCount,_coverIndexType,[_coverIndexBuffer handle],_coverIndexOffset,
+ [self p12Before:_coverPipeline boxed:true box:_coverBox];
+ bool ok;
+ if(_coverIndexed)ok=[self check:nmb_render_draw_indexed(self.handle,_coverType,(uint32_t)_coverCount,_coverIndexType,[_coverIndexBuffer handle],_coverIndexOffset,
   (uint32_t)_coverInstances,(int32_t)_coverBaseVertex,(uint32_t)_coverBaseInstance) what:"drawIndexedPrimitives"];
- else [self check:nmb_render_draw(self.handle,_coverType,(uint32_t)_coverStart,(uint32_t)_coverCount,(uint32_t)_coverInstances,(uint32_t)_coverBaseInstance) what:"drawPrimitives"];
+ else ok=[self check:nmb_render_draw(self.handle,_coverType,(uint32_t)_coverStart,(uint32_t)_coverCount,(uint32_t)_coverInstances,(uint32_t)_coverBaseInstance) what:"drawPrimitives"];
+ [self p12After:ok];
  _coverIndexBuffer=nil;
  [self coverReplay];
 }
@@ -1360,7 +1408,7 @@ static void x3Log(NBBuffer *b,const char *cause,uint64_t at,uint64_t n) {
 - (bool)coverDraw:(MTLPrimitiveType)t count:(NSUInteger)n start:(NSUInteger)s instances:(NSUInteger)i baseInstance:(NSUInteger)bi
       indexBuffer:(NBBuffer *)b offset:(NSUInteger)o indexType:(MTLIndexType)k baseVertex:(NSInteger)v {
  NBRenderPipeline *p=_coverPipeline;
- if(!p || !p->_coverDecode){[self coverFlush];return false;}
+ if(!p || !p->_coverDecode){[self coverFlush];_p12Boxed=false;return false;}
  cover::Box box;int why=0;
  const bool boxed=[self coverBox:box type:t count:n start:s instances:i indexBuffer:b offset:o indexType:k baseVertex:v why:why];
  const bool active=p->_coverEligible && cover::enabled() && !coverOffInSlot();
@@ -1391,6 +1439,7 @@ static void x3Log(NBBuffer *b,const char *cause,uint64_t at,uint64_t n) {
   if(entry>=0)_geom[entry].second='h';
   return true;
  }
+ _p12Boxed=boxed;_p12Box=box;  // perf12: the box of the draw recorded straight after this
  return false;
 }
 // One draw of the inventoried pass: "fragment[/i]NxI[@x,y,WxH]", runs of the same item as "*k"; the signature hashes the
@@ -1524,6 +1573,7 @@ static void x3Log(NBBuffer *b,const char *cause,uint64_t at,uint64_t n) {
  if(_inventory)snprintf(_inventoryScissor,sizeof _inventoryScissor,"@%lu,%lu,%lux%lu",(unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height);
  const uint64_t values[4]={r.x,r.y,r.width,r.height};
  if(_elide){const double d[4]={(double)r.x,(double)r.y,(double)r.width,(double)r.height};_elide->setValues(1,d,4);}
+ _p12Scissor=!(r.x==0 && r.y==0 && r.x+r.width>=_p12W && r.y+r.height>=_p12H);  // perf12: the current scissor holds the whole target
  [self coverFlush];
  [self check:nmb_render_set_scissor(self.handle,values) what:"setScissorRect"];
 }
@@ -1589,7 +1639,8 @@ static void x3Log(NBBuffer *b,const char *cause,uint64_t at,uint64_t n) {
   if(_elide->draw(call,nullptr,0,elideOffInSlot()))return;
  }
  if([self coverDraw:t count:n start:s instances:i baseInstance:b indexBuffer:nil offset:0 indexType:MTLIndexTypeUInt16 baseVertex:0])return;
- [self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];
+ [self p12Before:_coverPipeline boxed:_p12Boxed box:_p12Box];
+ [self p12After:[self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"]];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
  [self drawPrimitives:t vertexStart:s vertexCount:n instanceCount:i baseInstance:0];
@@ -1614,7 +1665,8 @@ static void x3Log(NBBuffer *b,const char *cause,uint64_t at,uint64_t n) {
   if(_elide->draw(call,cpu?contents+at:nullptr,cpu?length-at:0,elideOffInSlot(),(__bridge const void *)b,at))return;
  }
  if([self coverDraw:t count:n start:0 instances:i baseInstance:bi indexBuffer:(NBBuffer *)b offset:o indexType:k baseVertex:v])return;
- [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
+ [self p12Before:_coverPipeline boxed:_p12Boxed box:_p12Box];
+ [self p12After:[self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"]];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
                 instanceCount:(NSUInteger)i {
@@ -1922,6 +1974,17 @@ static void scheduled(void *context);
  else if(id<MTLTexture> t0=d.colorAttachments[0].texture) {
   const NSUInteger level=d.colorAttachments[0].level;
   renderEncoder->_rtWidth=(uint32_t)std::max<NSUInteger>(1,t0.width>>level);renderEncoder->_rtHeight=(uint32_t)std::max<NSUInteger>(1,t0.height>>level);
+ }
+ // perf12 (M2V_NOLOAD): colour attachment 0 loaded and stored, one plain 2D single-sampled level that is the whole render target
+ // of a one-layer pass: its load may be skipped where the first draw overwrites it (NoLoad.h).
+ MTLRenderPassColorAttachmentDescriptor *c0=d.colorAttachments[0];
+ if(c0.texture && renderEncoder->_rtWidth && renderEncoder->_rtHeight) {
+  id<MTLTexture> t=c0.texture;
+  const uint32_t w=(uint32_t)std::max<NSUInteger>(1,t.width>>c0.level),h=(uint32_t)std::max<NSUInteger>(1,t.height>>c0.level);
+  renderEncoder->_p12Att0=c0.loadAction==MTLLoadActionLoad && c0.storeAction==MTLStoreActionStore && t.textureType==MTLTextureType2D &&
+   t.sampleCount==1 && t.storageMode!=MTLStorageModeMemoryless && noload::plainFormat((uint64_t)t.pixelFormat) && d.renderTargetArrayLength<=1 &&
+   w==renderEncoder->_rtWidth && h==renderEncoder->_rtHeight;
+  renderEncoder->_p12W=w;renderEncoder->_p12H=h;
  }
  return [self encoder:renderEncoder handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
 }
@@ -2904,6 +2967,14 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
   }
   state->_coverEligible=state->_coverDecode && known && why==0 && d.fragmentFunction && [d.fragmentFunction.name isEqualToString:@"A2Xhfs"] &&
    d.rasterSampleCount<=1;
+  // perf12 (M2V_NOLOAD): such a fill also writes every channel of colour attachment 0 (write mask all, a plain format whose
+  // bits are all channels), every sample it covers (no alpha to coverage, rasterization on): a pass whose first draw it is,
+  // over the whole attachment, need not load that attachment (NoLoad.h).
+  {
+   MTLRenderPipelineColorAttachmentDescriptor *c0=d.colorAttachments[0];
+   state->_p12Fill=state->_coverEligible && c0.writeMask==MTLColorWriteMaskAll && noload::plainFormat((uint64_t)c0.pixelFormat) &&
+    !d.alphaToCoverageEnabled && d.rasterizationEnabled;
+  }
   if(inventoryOn()) {
    // One line per fragment function and answer (Core Animation makes A2Xhfs both opaque, PBGRAXm, and blended, PBGRABsovXm).
    static std::mutex lock;static std::set<std::string> seen;
@@ -3383,6 +3454,21 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
    row("C cover%d fills%llu held%llu covered%llu recorded%llu offwhy%u heaps%d",cover::enabled()?1:0,(unsigned long long)c.fills.load(),
     (unsigned long long)c.held.load(),(unsigned long long)c.covered.load(),(unsigned long long)c.recorded.load(),e.offWhy.load(),
     gHeapOrResidency.load()?1:0);
+   // perf12 (M2V_NOLOAD): first draws of passes whose colour 0 may skip its load, those (not) fitting by cause (1 pipeline, 2 box
+   // unread, 3 scissor, 4 viewport, 5 rectangle short of the target), marked, refused by the bridge, undone, off by slot; then
+   // metal2vulkan 0108's counters: marked, kept DONT_CARE at the pass's end, undone, and kept LOAD (drew nothing, stand-in or
+   // planes, other shape, not loaded+stored), refused at the mark.
+   {
+    noload::Counters &n=noload::counters();
+    uint64_t rt[8]={0,0,0,0,0,0,0,0};nmb_sweet_overwrite_counters(rt);
+    row("L noload%d first%llu fit%llu marked%llu unfit%llu/%llu/%llu/%llu/%llu refused%llu undone%llu off%llu rt%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+     noload::enabled()?1:0,(unsigned long long)n.first.load(),(unsigned long long)n.fit.load(),(unsigned long long)n.marked.load(),
+     (unsigned long long)n.unfit[1].load(),(unsigned long long)n.unfit[2].load(),(unsigned long long)n.unfit[3].load(),
+     (unsigned long long)n.unfit[4].load(),(unsigned long long)n.unfit[5].load(),(unsigned long long)n.refusedTotal(),
+     (unsigned long long)n.undone.load(),(unsigned long long)n.off.load(),(unsigned long long)rt[0],(unsigned long long)rt[1],
+     (unsigned long long)rt[2],(unsigned long long)rt[3],(unsigned long long)rt[4],(unsigned long long)rt[5],(unsigned long long)rt[6],
+     (unsigned long long)rt[7]);
+   }
    // perf10: the cover-eligible fills (opaque A2Xhfs) whose box was read (ok), not read for their indices (x3, by cause: p no CPU view,
    // s IOSurface, o comparison off, l range, e index overflow, n non-indexed overflow, else the first mark: b f t x g c w a u r v), other.
    std::string x3s;

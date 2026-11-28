@@ -6,7 +6,7 @@ name: hotmetal2-davinci
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-perf]
+    branches: [davinci-perf, davinci-perf12, davinci-integ3-metal]
     paths:
       - "phone/metal2/**"
       - "tools/build-m2v-bridge.sh"
@@ -66,6 +66,12 @@ jobs:
           ./cover_test | tee cover_test.log
           grep -q COVER_TEST_OK cover_test.log
 
+      - name: Host test of the overwritten-load rule (perf12, M2V_NOLOAD)
+        run: |
+          clang++ -std=c++17 -O1 -Wall -Wextra -o noload_test phone/metal2/noload_test.cpp
+          ./noload_test | tee noload_test.log
+          grep -q NOLOAD_TEST_OK noload_test.log
+
       - name: Build metal2vulkan bridge (libnative_metal_bridge.a)
         run: |
           rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
@@ -114,6 +120,8 @@ jobs:
           strings -a "$B/HotMetal2" | grep -c "native-metal: limits filled: %u from this device's answers" || { echo "photos1 limits fill missing"; exit 1; }
           strings -a "$B/HotMetal2" | grep -c "native-metal: newLibraryWithSource: -> " || { echo "photos1 source-library journal missing"; exit 1; }
           strings -a "$B/HotMetal2" | grep -c "maxTextureHeight2D" || { echo "photos1 limits table missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "L noload%d first%llu fit%llu marked%llu" || { echo "perf12 overwritten-load telemetry missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "M2V_NOLOAD" || { echo "perf12 switch missing"; exit 1; }
           if cmp -s rel/Extensions/HotMetal2.bundle/_CodeSignature/CodeResources "$B/_CodeSignature/CodeResources"; then echo "CodeResources: same as the release"; else echo "CodeResources: changed"; fi
           ls -la "$B" "$B/_CodeSignature"
           (cd dist && shasum -a 256 HotMetal2.bundle/HotMetal2 HotMetal2.bundle/Info.plist HotMetal2.bundle/libvulkan_freedreno.dylib HotMetal2.bundle/_CodeSignature/CodeResources | tee SHA256SUMS)
