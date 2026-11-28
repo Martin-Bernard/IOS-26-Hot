@@ -20,14 +20,41 @@
  * degree (a town), altitude to 10 m, and the raw GGA/RMC sentences are never printed. The full fix stays in memory
  * (gnss_last_fix) for a later feeder to iOS.
  * Off: file /var/local/gnss.off or boot-arg davincigps=0 (then nothing is sent to the LOC service).
+ *
+ * gps2 (faster, and the position for iOS):
+ *   0x3E Set NMEA Types      TLV 1 u32 GGA|RMC|GSV|GSA|VTG (+ what the modem had): gps1 saw only $PQWP3 sentences
+ *   0x38 Inject UTC Time     TLV 1 u64 ms since 1970, TLV 2 u32 uncertainty ms (location_service_v02.h
+ *                            qmiLocInjectUtcTimeReqMsgT_v02): the time of an NTP server's answer seen by the bridge
+ *                            (bridge.c), as soon as there is one, and again when the engine asks (indication 0x28)
+ *   0x39 Inject Position     0x10 lat, 0x11 lon (double), 0x12 horizontal uncertainty (float m), 0x13 confidence u8,
+ *                            0x14 reliability u32, 0x1B UTC ms u64, 0x1D source u32 (qmiLocInjectPositionReqMsgT_v02,
+ *                            optional TLVs from 0x10 in declaration order): ONLY a position read from the network at
+ *                            this boot (IP geolocation, one plain HTTP request to ip-api.com once NTP answered), in
+ *                            memory only, never printed, never written; 50 km uncertainty. Off: davincigpsnet=0 or
+ *                            /var/local/gnss-net.off. The request reveals the phone's public IP address to ip-api.com.
+ *   events 0x10 (time request) and 0x40 (position request) added to the registration mask (0x1D7).
+ *   gnss-ios: /private/var/local/bin/gnss-ios (cust), started by wland once the session runs, gets every fix at full
+ *   precision on the Unix datagram socket /private/var/run/gnss-ios.sock and hands it to locationd
+ *   (com.apple.locationd.simulation); its output lines are relayed here as "GPS: -> locationd ..." (it never prints a
+ *   coordinate). Off: davincigpsios=0. Restarted 30 s after an exit, 5 times at most.
+ * Assistance data (XTRA predicted orbits, 0x35) is not injected: its servers need HTTPS and a right clock.
  */
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <netdb.h>
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
@@ -46,16 +73,37 @@
 #define LOC_GET_ENGINE_LOCK	0x3B
 #define LOC_GET_NMEA_TYPES	0x3F
 #define LOC_SET_OP_MODE		0x4A
+#define LOC_INJECT_TIME_REQ_IND	0x28
+#define LOC_INJECT_POS_REQ_IND	0x2A
+#define LOC_INJECT_UTC_TIME	0x38
+#define LOC_INJECT_POSITION	0x39
+#define LOC_SET_NMEA_TYPES	0x3E
 
 #define EV_POSITION	(1ull << 0)
 #define EV_SV_INFO	(1ull << 1)
 #define EV_NMEA		(1ull << 2)
+#define EV_TIME_REQ	(1ull << 4)
+#define EV_POS_REQ	(1ull << 6)
 #define EV_ENGINE	(1ull << 7)
 #define EV_SESSION	(1ull << 8)
 
 #ifndef GNSS_OFF_FILE
 #define GNSS_OFF_FILE	"/var/local/gnss.off"
 #endif
+#ifndef GNSS_NET_OFF_FILE
+#define GNSS_NET_OFF_FILE	"/var/local/gnss-net.off"
+#endif
+#ifndef GNSS_IOS_BIN
+#define GNSS_IOS_BIN	"/private/var/local/bin/gnss-ios"
+#endif
+#ifndef GNSS_IOS_SOCK
+#define GNSS_IOS_SOCK	"/private/var/run/gnss-ios.sock"
+#endif
+#define NMEA_WANT	0x1Fu		/* GGA RMC GSV GSA VTG */
+#define NETPOS_HOST	"ip-api.com"
+#define NETPOS_UNC_M	50000.f
+
+extern char **environ;
 
 struct gnss_fix gnss_last_fix;
 
@@ -64,15 +112,17 @@ static int found;
 static uint32_t loc_node, loc_port, loc_instance;
 static uint64_t t_found;
 
-enum { S_REG, S_GETLOCK, S_SETLOCK, S_OPMODE, S_NMEA, S_START, S_RUN, S_GAVEUP };
+enum { S_REG, S_GETLOCK, S_SETLOCK, S_OPMODE, S_NMEA, S_SETNMEA, S_START, S_RUN, S_GAVEUP };
 static const struct { uint16_t id; int ind; const char *what; } steps[] = {
-	[S_REG] = { LOC_REG_EVENTS, 0, "register events (position, satellites, NMEA, engine, session)" },
+	[S_REG] = { LOC_REG_EVENTS, 0, "register events (position, satellites, NMEA, engine, session, time/position requests)" },
 	[S_GETLOCK] = { LOC_GET_ENGINE_LOCK, 1, "get engine lock" },
 	[S_SETLOCK] = { LOC_SET_ENGINE_LOCK, 1, "unlock the engine (lock none)" },
 	[S_OPMODE] = { LOC_SET_OP_MODE, 1, "set operation mode standalone" },
 	[S_NMEA] = { LOC_GET_NMEA_TYPES, 1, "get NMEA types" },
+	[S_SETNMEA] = { LOC_SET_NMEA_TYPES, 1, "set NMEA types (GGA RMC GSV GSA VTG)" },
 	[S_START] = { LOC_START, 0, "start session 1 (periodic 1 s, intermediate reports)" },
 };
+static uint32_t nmea_types_have;	/* what Get NMEA Types said (0: not said) */
 static int step = S_REG, phase;		/* phase 0: to send, 1: waiting for the response, 2: for the indication */
 static uint16_t txn_next = 1, cur_txn;
 static uint64_t deadline, next_start;
@@ -92,6 +142,27 @@ static unsigned pos_reports, pos_by_status[9];
 static int fix_now, last_bad_status = -1, engine_state = -1;
 static uint16_t other_ids[8];
 static unsigned other_count;
+static char nm_other_types[48];		/* the first few other sentence types seen (e.g. PQWP3) */
+
+/* gps2: side requests (time, position injections), one at a time, outside the step machine */
+static uint16_t side_id, side_txn;
+static uint64_t side_deadline;
+static uint64_t ntp_utc, ntp_at;
+static int ntp_have, time_pending, time_injects, time_req_said, pos_req_said;
+static int net_off = -1, ios_off;
+/* network position: written by the fetch thread, read under the mutex; never printed */
+static pthread_mutex_t np_mu = PTHREAD_MUTEX_INITIALIZER;
+static int np_state;			/* 0 not asked, 1 fetching, 2 got it, 3 failed, 4 injected */
+static double np_lat, np_lon;
+static char np_why[96];
+static int np_pending;
+/* gnss-ios (the feeder of locationd) */
+static int ios_fd = -1, ios_out = -1, ios_spawns, ios_absent_said;
+static pid_t ios_pid = -1;
+static uint64_t ios_next;
+static unsigned ios_sent, ios_dropped;
+static char ios_lb[256];
+static size_t ios_ll;
 
 /* services announced by the modem (diagnosis) */
 static uint32_t svc_list[64];
@@ -100,7 +171,7 @@ static int svc_said, none_said;
 
 static void say(const char *fmt, ...)
 {
-	char l[200];
+	char l[320];
 	va_list ap;
 	va_start(ap, fmt);
 	vsnprintf(l, sizeof(l), fmt, ap);
@@ -139,9 +210,17 @@ static void read_off(void)
 #ifdef __APPLE__
 	char args[1024] = "";
 	size_t n = sizeof(args) - 1;
-	if (!sysctlbyname("kern.bootargs", args, &n, NULL, 0) && strstr(args, "davincigps=0"))
-		off = 2;
+	if (!sysctlbyname("kern.bootargs", args, &n, NULL, 0)) {
+		if (strstr(args, "davincigps=0"))
+			off = 2;
+		if (strstr(args, "davincigpsnet=0"))
+			net_off = 2;
+		if (strstr(args, "davincigpsios=0"))
+			ios_off = 1;
+	}
 #endif
+	if (net_off < 0)
+		net_off = access(GNSS_NET_OFF_FILE, F_OK) == 0;
 }
 
 static void send_step(void)
@@ -154,7 +233,10 @@ static void send_step(void)
 	qmi_start(&q, QMI_REQUEST, cur_txn, steps[step].id);
 	switch (step) {
 	case S_REG:
-		qmi_tlv_u64(&q, 1, EV_POSITION | EV_SV_INFO | EV_NMEA | EV_ENGINE | EV_SESSION);
+		qmi_tlv_u64(&q, 1, EV_POSITION | EV_SV_INFO | EV_NMEA | EV_TIME_REQ | EV_POS_REQ | EV_ENGINE | EV_SESSION);
+		break;
+	case S_SETNMEA:
+		qmi_tlv_u32(&q, 1, nmea_types_have | NMEA_WANT);
 		break;
 	case S_SETLOCK:
 		qmi_tlv_u32(&q, 1, 1);
@@ -246,8 +328,30 @@ void gnss_on_server(uint32_t cmd, uint32_t service, uint32_t instance, uint32_t 
 	}
 }
 
+static void on_side_response(const struct qmi_msg *m)
+{
+	uint16_t l = 0, res = 0xffff, err = 0xffff;
+	const uint8_t *r = qmi_get(m, 2, &l);
+	if (r && l >= 4) {
+		memcpy(&res, r, 2);
+		memcpy(&err, r + 2, 2);
+	}
+	if (res != 0) {
+		say("%s -> QMI error %#x (result %u)", m->id == LOC_INJECT_UTC_TIME ? "inject UTC time" : "inject the network position",
+		    err, res);
+		side_id = 0;
+		return;
+	}
+	side_deadline = link_ms() + 5000;	/* now its indication */
+	side_txn = 0;
+}
+
 static void on_response(const struct qmi_msg *m)
 {
+	if (side_id && m->id == side_id && m->txn == side_txn) {
+		on_side_response(m);
+		return;
+	}
 	if (step >= S_RUN || phase != 1 || m->txn != cur_txn || m->id != steps[step].id) {
 		printf("gnss: response msg %#x txn %u not awaited (step %d phase %d)\n", m->id, m->txn, step, phase);
 		return;
@@ -304,9 +408,13 @@ static void on_step_ind(const struct qmi_msg *m)
 			if (v & (1u << b))
 				o += (size_t)snprintf(names + o, sizeof(names) - o, "%s%s", o ? " " : "", nn[b]);
 		if (have)
+			nmea_types_have = v;
+		if (have)
 			say("modem NMEA types %#x (%s%s) (%s)", v, names, v >> 15 ? " +more" : "", ind_status_name(st));
 		else
 			say("modem NMEA types not said (%s)", ind_status_name(st));
+	} else if (m->id == LOC_SET_NMEA_TYPES) {
+		say("set NMEA types %#x -> %s", nmea_types_have | NMEA_WANT, ind_status_name(st));
 	} else {
 		say("%s -> %s", step < S_RUN && steps[step].id == m->id ? steps[step].what : "request", ind_status_name(st));
 	}
@@ -378,6 +486,8 @@ static void on_sv_info(const struct qmi_msg *m)
 		    heard, n, sv_best);
 	}
 }
+
+static void ios_feed(const struct gnss_fix *x);
 
 /* ddmm.mmmm + hemisphere -> degrees (memory only) */
 static double nmea_deg(const char *v, const char *h)
@@ -461,6 +571,11 @@ static void on_sentence(const char *s)
 		gsa_fix = atoi(f[2]);
 	} else {
 		nm_other++;
+		size_t ol = strlen(nm_other_types);
+		char t[8];
+		snprintf(t, sizeof(t), "%.5s", talk);
+		if (!strstr(nm_other_types, t) && ol + strlen(t) + 2 < sizeof(nm_other_types))
+			snprintf(nm_other_types + ol, sizeof(nm_other_types) - ol, "%s%s", ol ? " " : "", t);
 	}
 }
 
@@ -516,6 +631,7 @@ static void on_position(const struct qmi_msg *m)
 	x.valid = 1;
 	x.at_ms = link_ms();
 	gnss_last_fix = x;
+	ios_feed(&x);
 	t_last_fix = x.at_ms;
 	last_bad_status = -1;
 	if (!fix_now || !t_first_fix) {
@@ -544,6 +660,40 @@ static void on_other_ind(const struct qmi_msg *m)
 			engine_state = (int)v;
 			say("engine %s", v == 1 ? "ON" : v == 2 ? "off" : "state ?");
 		}
+		return;
+	}
+	if (m->id == LOC_INJECT_UTC_TIME || m->id == LOC_INJECT_POSITION) {
+		qmi_get_u32(m, 1, &v);
+		if (m->id == LOC_INJECT_UTC_TIME) {
+			time_injects++;
+			say("UTC time injected (from the NTP answer, +-1000 ms) -> %s", ind_status_name(v));
+		} else {
+			say("network position injected (IP geolocation at this boot, +-%.0f km, never printed) -> %s",
+			    (double)NETPOS_UNC_M / 1000.0, ind_status_name(v));
+		}
+		if (side_id == m->id)
+			side_id = 0;
+		return;
+	}
+	if (m->id == LOC_INJECT_TIME_REQ_IND) {
+		if (!time_req_said) {
+			time_req_said = 1;
+			say("the engine asks for the UTC time (%s)", ntp_have ? "injecting the NTP time" : "no NTP answer yet");
+		}
+		if (ntp_have)
+			time_pending = 1;
+		return;
+	}
+	if (m->id == LOC_INJECT_POS_REQ_IND) {
+		if (!pos_req_said) {
+			pos_req_said = 1;
+			say("the engine asks for a position (%s)", np_state >= 2 && np_state != 3 ? "injecting the network position" :
+			    "no network position yet");
+		}
+		pthread_mutex_lock(&np_mu);
+		if (np_state == 4)
+			np_pending = 1;
+		pthread_mutex_unlock(&np_mu);
 		return;
 	}
 	if (m->id == LOC_FIX_SESSION_IND) {
@@ -592,6 +742,7 @@ void gnss_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
 	case LOC_SET_ENGINE_LOCK:
 	case LOC_SET_OP_MODE:
 	case LOC_GET_NMEA_TYPES:
+	case LOC_SET_NMEA_TYPES:
 		on_step_ind(&m);
 		break;
 	default:
@@ -617,8 +768,307 @@ static void summary(uint64_t now)
 		coarse(c, sizeof(c), gnss_last_fix.lat, gnss_last_fix.lon);
 		snprintf(fx, sizeof(fx), "FIX %s +-%.0f m %u used", c, (double)gnss_last_fix.hunc_m, gnss_last_fix.sats_used);
 	}
-	say("+%u s NMEA %u (GSV %u), GGA q%d %d sats hdop %.1f, RMC %c, GSA %d; reports %u (%u ok); %s", el, nm_total,
-	    nm_gsv, gga_q, gga_sats, (double)gga_hdop, rmc_status, gsa_fix, pos_reports, pos_by_status[0], fx);
+	say("+%u s NMEA %u (GGA %u RMC %u GSV %u GSA %u other %u%s%s), GGA q%d %d sats hdop %.1f, RMC %c, GSA %d; reports %u (%u ok); "
+	    "%s; time %s; iOS %u sent %u dropped", el, nm_total, nm_gga, nm_rmc, nm_gsv, nm_gsa, nm_other,
+	    nm_other_types[0] ? ": " : "", nm_other_types, gga_q, gga_sats, (double)gga_hdop, rmc_status, gsa_fix, pos_reports,
+	    pos_by_status[0], fx, time_injects ? "injected" : ntp_have ? "known" : "none", ios_sent, ios_dropped);
+}
+
+/* ---- gps2: UTC time and network position injections ---- */
+
+void gnss_ntp_time(uint64_t utc_ms)
+{
+	if (utc_ms < 1700000000000ull || utc_ms > 4102444800000ull)	/* 2023 .. 2100 */
+		return;
+	ntp_utc = utc_ms;
+	ntp_at = link_ms();
+	if (!ntp_have) {
+		ntp_have = 1;
+		time_pending = 1;
+		time_t t = (time_t)(utc_ms / 1000);
+		struct tm g;
+		char u[32] = "?";
+		if (gmtime_r(&t, &g))
+			strftime(u, sizeof(u), "%Y-%m-%d %H:%M:%S", &g);
+		say("UTC time from an NTP answer: %s UTC (%s)", u, found ? "to inject" : "kept until the LOC service");
+	}
+}
+
+static uint64_t utc_now(void)
+{
+	return ntp_utc + (link_ms() - ntp_at);
+}
+
+static void side_send(uint16_t id)
+{
+	struct qmi_buf q;
+	side_txn = txn_next++;
+	if (!txn_next)
+		txn_next = 1;
+	qmi_start(&q, QMI_REQUEST, side_txn, id);
+	if (id == LOC_INJECT_UTC_TIME) {
+		qmi_tlv_u64(&q, 1, utc_now());
+		qmi_tlv_u32(&q, 2, 1000);
+	} else {
+		double lat, lon;
+		pthread_mutex_lock(&np_mu);
+		lat = np_lat;
+		lon = np_lon;
+		pthread_mutex_unlock(&np_mu);
+		float unc = NETPOS_UNC_M;
+		uint64_t ts = utc_now();
+		qmi_tlv(&q, 0x10, &lat, 8);
+		qmi_tlv(&q, 0x11, &lon, 8);
+		qmi_tlv(&q, 0x12, &unc, 4);
+		qmi_tlv_u8(&q, 0x13, 68);		/* confidence % of the uncertainty circle */
+		qmi_tlv_u32(&q, 0x14, 2);		/* reliability LOW */
+		qmi_tlv_u64(&q, 0x1B, ts);
+		qmi_tlv_u32(&q, 0x1D, 6);		/* source: other (IP geolocation) */
+	}
+	size_t len = qmi_finish(&q);
+	int r = len ? qrtr_send(QRTR_TYPE_DATA, GNSS_PORT, loc_node, loc_port, q.b, (uint32_t)len) : -1;
+	printf("[%6llu] gnss: > msg %#x txn %u (%zu bytes) -> %d\n", (unsigned long long)link_ms(), id, side_txn, len, r);
+	side_id = id;
+	side_deadline = link_ms() + 5000;
+	if (r) {
+		say("%s: send failed (%d)", id == LOC_INJECT_UTC_TIME ? "inject UTC time" : "inject the network position", r);
+		side_id = 0;
+	}
+}
+
+static void np_done(int ok, double lat, double lon, const char *why)
+{
+	pthread_mutex_lock(&np_mu);
+	if (ok && lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0 && (lat != 0.0 || lon != 0.0)) {
+		np_lat = lat;
+		np_lon = lon;
+		np_state = 2;
+	} else {
+		np_state = 3;
+		snprintf(np_why, sizeof(np_why), "%s", ok ? "position out of range" : why);
+	}
+	pthread_mutex_unlock(&np_mu);
+}
+
+#ifdef GNSS_NETPOS_TEST
+void gnss_test_netpos(int ok, double lat, double lon)
+{
+	np_done(ok, lat, lon, "test: failed");
+}
+#else
+/* one plain HTTP request (no TLS: the phone's clock is wrong until the NTP time is set), in its own thread so the
+ * modem services and the Wi-Fi bridge never wait for the network */
+static void *np_thread(void *arg)
+{
+	(void)arg;
+	struct addrinfo hints, *ai = NULL;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	int e = getaddrinfo(NETPOS_HOST, "80", &hints, &ai);
+	if (e || !ai) {
+		char w[96];
+		snprintf(w, sizeof(w), "DNS %s: %s", NETPOS_HOST, gai_strerror(e));
+		np_done(0, 0, 0, w);
+		return NULL;
+	}
+	int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+	if (fd < 0) {
+		freeaddrinfo(ai);
+		np_done(0, 0, 0, "socket");
+		return NULL;
+	}
+	struct timeval tv = { 10, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+	if (connect(fd, ai->ai_addr, ai->ai_addrlen)) {
+		char w[96];
+		snprintf(w, sizeof(w), "connect %s: %s", NETPOS_HOST, strerror(errno));
+		close(fd);
+		freeaddrinfo(ai);
+		np_done(0, 0, 0, w);
+		return NULL;
+	}
+	freeaddrinfo(ai);
+	static const char rq[] = "GET /json/?fields=status,lat,lon HTTP/1.0\r\nHost: " NETPOS_HOST
+				 "\r\nUser-Agent: wland\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+	char b[2048];
+	size_t got = 0;
+	if (send(fd, rq, sizeof(rq) - 1, 0) != (ssize_t)(sizeof(rq) - 1)) {
+		close(fd);
+		np_done(0, 0, 0, "send");
+		return NULL;
+	}
+	for (;;) {
+		ssize_t r = recv(fd, b + got, sizeof(b) - 1 - got, 0);
+		if (r <= 0)
+			break;
+		got += (size_t)r;
+		if (got >= sizeof(b) - 1)
+			break;
+	}
+	close(fd);
+	b[got] = 0;
+	const char *body = strstr(b, "\r\n\r\n"), *pl = body ? strstr(body, "\"lat\":") : NULL,
+		   *po = body ? strstr(body, "\"lon\":") : NULL;
+	if (!body || !strstr(body, "\"success\"") || !pl || !po) {
+		char w[96];
+		snprintf(w, sizeof(w), "no position in the answer (%zu bytes, %.12s)", got, got ? b : "");
+		np_done(0, 0, 0, w);
+		return NULL;
+	}
+	np_done(1, strtod(pl + 6, NULL), strtod(po + 6, NULL), "");
+	return NULL;
+}
+#endif
+
+static void netpos_poll(void)
+{
+	pthread_mutex_lock(&np_mu);
+	int st = np_state;
+	pthread_mutex_unlock(&np_mu);
+	if (st == 0 && ntp_have && !net_off) {
+		pthread_mutex_lock(&np_mu);
+		np_state = 1;
+		pthread_mutex_unlock(&np_mu);
+		say("network position: asking %s (once, plain HTTP; davincigpsnet=0 to stop)", NETPOS_HOST);
+#ifndef GNSS_NETPOS_TEST
+		pthread_t th;
+		pthread_attr_t a;
+		pthread_attr_init(&a);
+		pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+		if (pthread_create(&th, &a, np_thread, NULL))
+			np_done(0, 0, 0, "thread");
+		pthread_attr_destroy(&a);
+#endif
+		return;
+	}
+	if (st == 3) {
+		pthread_mutex_lock(&np_mu);
+		np_state = 5;		/* said */
+		pthread_mutex_unlock(&np_mu);
+		say("network position: none (%s): the engine searches without it", np_why);
+		return;
+	}
+	if ((st == 2 || (st == 4 && np_pending)) && !side_id) {
+		pthread_mutex_lock(&np_mu);
+		np_state = 4;
+		np_pending = 0;
+		pthread_mutex_unlock(&np_mu);
+		side_send(LOC_INJECT_POSITION);
+	}
+}
+
+/* ---- gps2: gnss-ios, the feeder of locationd ---- */
+
+static void ios_feed(const struct gnss_fix *x)
+{
+	if (ios_off)
+		return;
+	if (ios_fd < 0) {
+		ios_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+		if (ios_fd < 0)
+			return;
+		(void)fcntl(ios_fd, F_SETFL, O_NONBLOCK);
+	}
+	struct sockaddr_un a;
+	memset(&a, 0, sizeof(a));
+	a.sun_family = AF_UNIX;
+	snprintf(a.sun_path, sizeof(a.sun_path), "%s", GNSS_IOS_SOCK);
+	char l[200];	/* full precision, for locationd only: never printed */
+	int n = snprintf(l, sizeof(l), "FIX %.8f %.8f %.1f %.1f %.2f %.1f %u\n", x->lat, x->lon,
+			 isnan(x->alt_m) ? -99999.0 : (double)x->alt_m, (double)x->hunc_m, (double)x->speed_mps,
+			 (double)x->heading_deg, x->sats_used);
+	if (n > 0 && sendto(ios_fd, l, (size_t)n, 0, (struct sockaddr *)&a, sizeof(a)) == n)
+		ios_sent++;
+	else
+		ios_dropped++;
+}
+
+static void ios_spawn(void)
+{
+	if (access(GNSS_IOS_BIN, X_OK)) {
+		if (!ios_absent_said) {
+			ios_absent_said = 1;
+			say("-> locationd: gnss-ios absent (%s): no position for iOS", GNSS_IOS_BIN);
+		}
+		ios_spawns = 99;
+		return;
+	}
+	int p[2];
+	if (pipe(p)) {
+		ios_next = link_ms() + 30000;
+		return;
+	}
+	char *argv[] = { "gnss-ios", GNSS_IOS_SOCK, NULL };
+	posix_spawn_file_actions_t fa;
+	posix_spawnattr_t at;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawnattr_init(&at);
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+	posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);	/* only 0, 1, 2 reach the child */
+#endif
+	posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+	posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+	posix_spawn_file_actions_adddup2(&fa, p[1], 2);
+	int e = posix_spawn(&ios_pid, GNSS_IOS_BIN, &fa, &at, argv, environ);
+	posix_spawn_file_actions_destroy(&fa);
+	posix_spawnattr_destroy(&at);
+	close(p[1]);
+	ios_spawns++;
+	if (e) {
+		close(p[0]);
+		ios_pid = -1;
+		ios_next = link_ms() + 30000;
+		say("-> locationd: gnss-ios not started: %s", strerror(e));
+		return;
+	}
+	(void)fcntl(p[0], F_SETFL, O_NONBLOCK);
+	(void)fcntl(p[0], F_SETFD, FD_CLOEXEC);
+	ios_out = p[0];
+	ios_ll = 0;
+	say("-> locationd: gnss-ios started (pid %d, try %d)", (int)ios_pid, ios_spawns);
+}
+
+static void ios_poll(uint64_t now)
+{
+	if (ios_out >= 0) {
+		char b[512];
+		ssize_t r;
+		while ((r = read(ios_out, b, sizeof(b))) > 0) {
+			for (ssize_t i = 0; i < r; i++) {
+				if (b[i] == '\n' || ios_ll >= sizeof(ios_lb) - 1) {
+					ios_lb[ios_ll] = 0;
+					if (ios_ll)
+						say("-> locationd %s", ios_lb);
+					ios_ll = 0;
+				} else if (b[i] != '\r') {
+					ios_lb[ios_ll++] = b[i];
+				}
+			}
+		}
+		if (r == 0) {		/* the child closed its output: it ended */
+			close(ios_out);
+			ios_out = -1;
+			int stt = 0;
+			pid_t w = ios_pid > 0 ? waitpid(ios_pid, &stt, WNOHANG) : -1;
+			say("-> locationd: gnss-ios ended (%s %d)%s", w == ios_pid && WIFSIGNALED(stt) ? "signal" : "status",
+			    w == ios_pid ? (WIFSIGNALED(stt) ? WTERMSIG(stt) : WEXITSTATUS(stt)) : -1,
+			    ios_spawns < 5 ? ": again in 30 s" : ": not restarted");
+			ios_pid = -1;
+			ios_next = now + 30000;
+		}
+	} else if (ios_pid > 0) {
+		int stt = 0;
+		if (waitpid(ios_pid, &stt, WNOHANG) == ios_pid)
+			ios_pid = -1;
+	}
+	if (ios_pid < 0 && ios_out < 0 && ios_spawns < 5 && now >= ios_next)
+		ios_spawn();
 }
 
 void gnss_poll(void)
@@ -662,6 +1112,19 @@ void gnss_poll(void)
 	}
 	if (step != S_RUN)
 		return;
+	if (!ios_off)
+		ios_poll(now);
+	if (side_id && now >= side_deadline) {
+		say("%s: no %s in 5 s", side_id == LOC_INJECT_UTC_TIME ? "inject UTC time" : "inject the network position",
+		    side_txn ? "answer" : "indication");
+		side_id = 0;
+	}
+	if (!side_id && time_pending && ntp_have) {
+		time_pending = 0;
+		side_send(LOC_INJECT_UTC_TIME);
+	}
+	if (!side_id)
+		netpos_poll();
 	if (fix_now && now - t_last_fix > 10000) {
 		fix_now = 0;
 		say("fix lost (no position for 10 s)");

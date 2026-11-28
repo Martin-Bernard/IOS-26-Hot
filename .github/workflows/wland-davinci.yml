@@ -8,6 +8,7 @@ on:
     branches: [davinci-wifi, davinci-v10w, davinci-gps]
     paths:
       - "phone/wifi/**"
+      - "phone/gnss-ios/**"
       - ".github/workflows/wland-davinci.yml"
 
 concurrency:
@@ -44,7 +45,21 @@ jobs:
           otool -L phone/wifi/out/wland-davinci
           strings phone/wifi/out/wland-davinci | grep -F 'WIFI DIAG: files'
           strings phone/wifi/out/wland-davinci | grep -F 'LOC service (QMI 0x10'
+          strings phone/wifi/out/wland-davinci | grep -F 'UTC time injected'
+          strings phone/wifi/out/wland-davinci | grep -F 'RPMh %s (%s) -> %d'
+          strings phone/wifi/out/wland-davinci | grep -F '/private/var/local/bin/gnss-ios'
           shasum -a 256 phone/wifi/out/wland-davinci | tee phone/wifi/out/wland-davinci.sha256
+
+      - name: Build gnss-ios (gps2 feeder of locationd)
+        run: |
+          sh phone/gnss-ios/build.sh
+          file phone/gnss-ios/out/gnss-ios
+          codesign -d --entitlements - phone/gnss-ios/out/gnss-ios 2>&1 | tee /tmp/gnss-ios-ents.txt
+          grep -q 'com.apple.locationd.simulation' /tmp/gnss-ios-ents.txt
+          codesign -v phone/gnss-ios/out/gnss-ios
+          otool -L phone/gnss-ios/out/gnss-ios
+          strings phone/gnss-ios/out/gnss-ios | grep -F 'com.apple.locationd.simulation'
+          shasum -a 256 phone/gnss-ios/out/gnss-ios | tee phone/gnss-ios/out/gnss-ios.sha256
 
       - name: Host test of autojoin.c (v10w keychain reader, AUTO, DHCP; macOS, radio stubs)
         run: |
@@ -58,13 +73,17 @@ jobs:
         run: |
           cd phone/wifi
           clang -O1 -Wall -Wextra -Werror -Wno-unused-parameter -DGNSS_OFF_FILE='"/nonexistent/gnss.off"' \
+            -DGNSS_IOS_SOCK='"/tmp/test-gnss-ios.sock"' -DGNSS_IOS_BIN='"/nonexistent/gnss-ios"' -DGNSS_NETPOS_TEST \
             -o /tmp/test-gnss test-gnss.c gnss.c qmi.c -lm
           /tmp/test-gnss | tee /tmp/test-gnss.log
           grep -q '^GNSS_TEST_OK$' /tmp/test-gnss.log
           grep -q 'GPS: FIRST SATELLITES heard' /tmp/test-gnss.log
           grep -q 'GPS: FIRST FIX .* ~10.1N 20.7E (rounded to 0.1 deg)' /tmp/test-gnss.log
           grep -q 'GPS: +60 s NMEA .* FIX ~10.1N 20.7E' /tmp/test-gnss.log
-          ! grep -E '10\.12|20\.65|1007\.4|02039\.2' /tmp/test-gnss.log
+          grep -q 'GPS: UTC time injected' /tmp/test-gnss.log
+          grep -q 'GPS: network position injected' /tmp/test-gnss.log
+          grep -q 'iOS 1 sent 0 dropped' /tmp/test-gnss.log
+          ! grep -E '10\.12|20\.65|1007\.4|02039\.2|10\.31|20\.47|10\.3N|20\.5E' /tmp/test-gnss.log
 
       - uses: actions/upload-artifact@v4
         with:
@@ -72,4 +91,6 @@ jobs:
           path: |
             phone/wifi/out/wland-davinci
             phone/wifi/out/wland-davinci.sha256
+            phone/gnss-ios/out/gnss-ios
+            phone/gnss-ios/out/gnss-ios.sha256
           if-no-files-found: error

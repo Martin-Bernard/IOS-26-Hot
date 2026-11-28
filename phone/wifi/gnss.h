@@ -17,6 +17,13 @@ void gnss_handle(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n);
 /* from the link's idle hook: requests, timeouts, summary lines */
 void gnss_poll(void);
 
+/* gps2: UTC time (ms since 1970) read from an NTP server's answer seen by the bridge; injected into the engine */
+void gnss_ntp_time(uint64_t utc_ms);
+#ifdef GNSS_NETPOS_TEST
+/* host test only: what the network position fetch would have returned (ok = 0: failed) */
+void gnss_test_netpos(int ok, double lat, double lon);
+#endif
+
 /* the last fix, full precision, in memory only (never printed, never written): for a later feeder to iOS */
 struct gnss_fix {
 	int valid;			/* 1 = a fix (session status success) */

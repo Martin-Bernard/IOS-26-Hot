@@ -1,0 +1,186 @@
+/*
+ * gnss-ios - davinci (Mi 9T) gps2: hands the fixes of the modem's GNSS engine (read by wland, phone/wifi/gnss.c) to
+ * iOS's locationd, through locationd's own simulation service.
+ *
+ *   wland --(Unix datagram /private/var/run/gnss-ios.sock: "FIX lat lon alt hunc speed course sats")--> gnss-ios
+ *   gnss-ios --(NSXPC com.apple.locationd.simulation, CLSimulationLocationProtocol)--> locationd --> apps
+ *
+ * locationd 26.5.2 (read in /usr/libexec/locationd, periph/gps/ETUDE-ios.md section 3): NSXPCListener on the Mach
+ * service com.apple.locationd.simulation, client accepted when its entitlement com.apple.locationd.simulation is true;
+ * appendSimulatedLocations: takes {NSArray, CLLocation}; setLocationRepeatBehavior:1 repeats the last fix with the
+ * current time (no "location unavailable" between two fixes); setLocationDeliveryBehavior:0 = direct delivery.
+ * Timestamps: [NSDate date] at reception (the phone's clock is not the GNSS time).
+ *
+ * Started by wland (posix_spawn, stdout/stderr = a pipe wland relays as "GPS: -> locationd <line>"): every line here
+ * is short and NEVER carries a coordinate. argv[1] = socket path (default /private/var/run/gnss-ios.sock).
+ * Lookup: first the default (per-user redirect, locationd runs in user/501), then NSXPCConnectionPrivileged.
+ */
+#import <Foundation/Foundation.h>
+#import <CoreLocation/CoreLocation.h>
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+@protocol CLSimulationLocationProtocol
+- (void)startLocationSimulation;
+- (void)stopLocationSimulation;
+- (void)appendSimulatedLocations:(NSArray *)locations;
+- (void)clearSimulatedLocations;
+- (void)setLocationDeliveryBehavior:(unsigned char)behavior;
+- (void)setLocationRepeatBehavior:(unsigned char)behavior;
+@end
+
+static NSXPCConnection *conn;
+static int started, lookup_privileged, connects, invalidations;
+static unsigned long sent, sent_said, xpc_errors;
+static CFAbsoluteTime last_sent, connected_at;
+
+static void say(const char *fmt, ...)
+{
+	char l[200];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(l, sizeof(l), fmt, ap);
+	va_end(ap);
+	printf("%s\n", l);
+	fflush(stdout);
+}
+
+static id<CLSimulationLocationProtocol> proxy(void)
+{
+	if (!conn) {
+		connects++;
+		NSXPCConnectionOptions o = lookup_privileged ? NSXPCConnectionPrivileged : 0;
+		conn = [[NSXPCConnection alloc] initWithMachServiceName:@"com.apple.locationd.simulation" options:o];
+		NSXPCInterface *i = [NSXPCInterface interfaceWithProtocol:@protocol(CLSimulationLocationProtocol)];
+		NSSet *cls = [NSSet setWithObjects:[NSArray class], [CLLocation class], nil];
+		[i setClasses:cls forSelector:@selector(appendSimulatedLocations:) argumentIndex:0 ofReply:NO];
+		conn.remoteObjectInterface = i;
+		NSXPCConnection *me = conn;
+		conn.interruptionHandler = ^{
+			dispatch_async(dispatch_get_main_queue(), ^{
+				say("xpc interrupted (locationd restarted?): reconnect at the next fix");
+				if (conn == me) {
+					[me invalidate];
+					conn = nil;
+					started = 0;
+				}
+			});
+		};
+		conn.invalidationHandler = ^{
+			dispatch_async(dispatch_get_main_queue(), ^{
+				if (conn != me)
+					return;
+				invalidations++;
+				say("xpc invalidated after %.1f s (%s lookup, %lu sent): refused or no such service; next: %s lookup",
+				    CFAbsoluteTimeGetCurrent() - connected_at, lookup_privileged ? "privileged" : "default", sent,
+				    lookup_privileged ? "default" : "privileged");
+				conn = nil;
+				started = 0;
+				lookup_privileged = !lookup_privileged;
+			});
+		};
+		[conn resume];
+		connected_at = CFAbsoluteTimeGetCurrent();
+		id<CLSimulationLocationProtocol> p = [conn remoteObjectProxyWithErrorHandler:^(NSError *e) {
+			xpc_errors++;
+			if (xpc_errors <= 3)
+				say("xpc error %ld (%s)", (long)e.code, e.domain.UTF8String);
+		}];
+		[p stopLocationSimulation];
+		[p clearSimulatedLocations];
+		[p setLocationDeliveryBehavior:0];
+		[p setLocationRepeatBehavior:1];
+		say("xpc com.apple.locationd.simulation opened (%s lookup, connection %d): direct delivery, repeat the last fix",
+		    lookup_privileged ? "privileged" : "default", connects);
+		NSXPCConnection *c0 = conn;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			if (conn == c0)
+				say("xpc still open 5 s later: locationd accepted the client (entitlement seen)");
+		});
+	}
+	return [conn remoteObjectProxyWithErrorHandler:^(NSError *e) {
+		xpc_errors++;
+		if (xpc_errors <= 3)
+			say("xpc error %ld (%s)", (long)e.code, e.domain.UTF8String);
+	}];
+}
+
+static void on_fix(const char *l)
+{
+	double lat, lon, alt, hunc, spd, crs;
+	unsigned sats = 0;
+	if (sscanf(l, "FIX %lf %lf %lf %lf %lf %lf %u", &lat, &lon, &alt, &hunc, &spd, &crs, &sats) < 6)
+		return;
+	if (!(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180))
+		return;
+	BOOL has_alt = alt > -99000.0;
+	CLLocation *loc = [[CLLocation alloc] initWithCoordinate:CLLocationCoordinate2DMake(lat, lon)
+							altitude:has_alt ? alt : 0
+					      horizontalAccuracy:hunc > 0 ? hunc : 50
+						verticalAccuracy:has_alt ? (hunc > 0 ? hunc * 1.5 : 75) : -1
+							  course:crs >= 0 && crs < 360 && spd > 0.5 ? crs : -1
+							   speed:spd >= 0 ? spd : -1
+						       timestamp:[NSDate date]];
+	id<CLSimulationLocationProtocol> p = proxy();
+	[p appendSimulatedLocations:@[ loc ]];
+	if (!started) {
+		[p startLocationSimulation];
+		started = 1;
+		say("first location of this connection sent (%u satellites used): simulation started", sats);
+	}
+	sent++;
+	last_sent = CFAbsoluteTimeGetCurrent();
+}
+
+int main(int argc, char **argv)
+{
+	@autoreleasepool {
+		setvbuf(stdout, NULL, _IOLBF, 0);
+		const char *path = argc > 1 ? argv[1] : "/private/var/run/gnss-ios.sock";
+		int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+		struct sockaddr_un a;
+		memset(&a, 0, sizeof(a));
+		a.sun_family = AF_UNIX;
+		snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+		unlink(path);
+		if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a))) {
+			say("cannot listen on %s: %s", path, strerror(errno));
+			return 1;
+		}
+		chmod(path, 0600);
+		say("gnss-ios gps2 up (pid %d, uid %d): listening on %s", (int)getpid(), (int)getuid(), path);
+		(void)proxy();		/* open the XPC at once: its lines prove the path before any fix */
+		dispatch_source_t rd = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0,
+							      dispatch_get_main_queue());
+		dispatch_source_set_event_handler(rd, ^{
+			char b[256];
+			ssize_t r;
+			while ((r = recv(fd, b, sizeof(b) - 1, MSG_DONTWAIT)) > 0) {
+				b[r] = 0;
+				on_fix(b);
+			}
+		});
+		dispatch_resume(rd);
+		dispatch_source_t tick = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+		dispatch_source_set_timer(tick, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), 60 * NSEC_PER_SEC,
+					  NSEC_PER_SEC);
+		dispatch_source_set_event_handler(tick, ^{
+			if (sent != sent_said) {
+				say("%lu locations sent (%lu this minute), last %.0f s ago; xpc %s, %d invalidation(s)", sent,
+				    sent - sent_said, CFAbsoluteTimeGetCurrent() - last_sent, conn ? "open" : "closed",
+				    invalidations);
+				sent_said = sent;
+			}
+		});
+		dispatch_resume(tick);
+		dispatch_main();
+	}
+	return 0;
+}

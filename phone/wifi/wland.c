@@ -122,12 +122,61 @@ static int levels(const char *res, int print)
 	return (int)(len / 2);
 }
 
+static void wland_console(const char *msg);
+
+/*
+ * gps2 / perf4 section 5: the first RPMh commands (ldoa9, then ldoc1/2/10, cx.lvl, mss.lvl) can time out in the
+ * kernel (TCS done=0 although every command says "completed": the completion IRQ was missed), -> 60 (ETIMEDOUT).
+ * wland used to stop there without a word. Now: 3 tries (100 ms, then 500 ms apart), a console line for every
+ * failure, and the bring-up goes on after the last one (the commands reached the RPMh; without them there is no
+ * Wi-Fi at all anyway). Kernel 0062/0102: after a timeout the RPMh slot is quarantined for the boot ("refusing
+ * further access"), so the later tries come back -> 5 (EIO) at once: the line says it, the fix is in the kernel.
+ */
+static const char *rpmh_why(int rc)
+{
+	return rc == 60 ? "ETIMEDOUT: the RPMh completion IRQ was missed" :
+	       rc == 5 ? "EIO: the kernel refuses RPMh after an earlier timeout (slot quarantined for this boot)" :
+	       rc == 16 ? "EBUSY: no free RPMh TCS" : rc == 22 ? "EINVAL: not in cmd-db" : "error";
+}
+
+static int rpmh_retry(const char *res, unsigned n, uint32_t *off, uint32_t *val, const char *what)
+{
+	int rc = -1;
+	for (int t = 1; t <= 3; t++) {
+		rc = pm_rpmh(res, n, off, val);
+		if (!rc) {
+			if (t > 1) {
+				char m[160];
+				snprintf(m, sizeof(m), "wland: RPMh %s (%s) -> 0 at try %d of 3\n", res, what, t);
+				wland_console(m);
+				printf("%s", m);
+			}
+			return 0;
+		}
+		char m[240];
+		snprintf(m, sizeof(m), "wland: RPMh %s (%s) -> %d (%s), try %d of 3%s\n", res, what, rc, rpmh_why(rc), t,
+			 t < 3 ? (t == 1 ? ": again in 100 ms" : ": again in 500 ms") : "");
+		wland_console(m);
+		printf("%s", m);
+		if (t < 3)
+			usleep(t == 1 ? 100000 : 500000);
+	}
+	return rc;
+}
+
 static int vote(const char *res, uint32_t level_index)
 {
 	uint32_t off[1] = { 0 }, val[1] = { level_index };
-	int rc = pm_rpmh(res, 1, off, val);
+	int rc = rpmh_retry(res, 1, off, val, "level vote");
 	printf("vote %s level index %u -> %d\n", res, level_index, rc);
-	return rc;
+	if (rc) {
+		char m[200];
+		snprintf(m, sizeof(m), "wland: RPMh %s level %u NOT confirmed after 3 tries (-> %d): going on anyway\n", res,
+			 level_index, rc);
+		wland_console(m);
+		printf("%s", m);
+	}
+	return 0;
 }
 
 /*
@@ -156,10 +205,16 @@ static int wlan_power(void)
 #endif
 	for (unsigned i = 0; i < sizeof(ldo) / sizeof(ldo[0]); i++) {
 		uint32_t off[3] = { 0, 8, 4 }, val[3] = { ldo[i].mv, 7, 1 };
-		int rc = pm_rpmh(ldo[i].res, 3, off, val);
+		int rc = rpmh_retry(ldo[i].res, 3, off, val, "WLAN/modem supply");
 		printf("wlan power: %s %u mV on -> %d\n", ldo[i].res, ldo[i].mv, rc);
-		if (rc)
-			return -1;
+		if (rc) {
+			/* was: return -1, silently (no Wi-Fi for the whole boot) */
+			char m[200];
+			snprintf(m, sizeof(m), "wland: WIFI POWER: %s %u mV NOT confirmed after 3 tries (-> %d): going on anyway\n",
+				 ldo[i].res, ldo[i].mv, rc);
+			wland_console(m);
+			printf("%s", m);
+		}
 	}
 #ifdef WLAND_BOARD_DAVINCI
 	/*

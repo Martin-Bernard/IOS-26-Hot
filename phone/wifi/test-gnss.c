@@ -8,9 +8,16 @@
  */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include "gnss.h"
 #include "qmi.h"
+#if !defined(GNSS_IOS_SOCK) || !defined(GNSS_NETPOS_TEST)
+#error "build with -DGNSS_IOS_SOCK=... -DGNSS_IOS_BIN=... -DGNSS_NETPOS_TEST (see the CI)"
+#endif
 
 static uint64_t now_ms;
 uint64_t link_ms(void) { return now_ms; }
@@ -113,7 +120,7 @@ int main(void)
 	uint64_t mask = 0;
 	assert(p && l == 8);
 	memcpy(&mask, p, 8);
-	assert(mask == 0x187);
+	assert(mask == 0x1D7);			/* gps2: + time (0x10) and position (0x40) requests */
 	respond(0x21, 0);
 	/* 2. engine lock: the modem says MI -> wland unlocks */
 	assert(next_request() == 0x3B);
@@ -133,6 +140,11 @@ int main(void)
 	assert(next_request() == 0x3F);
 	respond(0x3F, 0);
 	now_ms += 5100;
+	/* 4b. gps2: set NMEA types GGA RMC GSV GSA VTG (nothing said before: 0x1F) */
+	assert(next_request() == 0x3E);
+	assert(!qmi_get_u32(&req, 1, &v) && v == 0x1F);
+	respond(0x3E, 0);
+	indicate_u32(0x3E, 0, 0, 0);
 	/* 5. start: first refused (QMI error), retried 30 s later, then ok */
 	assert(next_request() == 0x22);
 	uint8_t sid = 0;
@@ -187,6 +199,50 @@ int main(void)
 		qmi_tlv_u32(&q, 0x10, 7);
 		deliver(&q);
 	}
+	/* gps2: an NTP answer -> UTC time injection (side request), then the network position (test hook) */
+	gnss_ntp_time(1795860000000ull);
+	assert(next_request() == 0x38);
+	{
+		uint64_t tu = 0;
+		const uint8_t *pt = qmi_get(&req, 1, &l);
+		assert(pt && l == 8);
+		memcpy(&tu, pt, 8);
+		assert(tu >= 1795860000000ull && tu < 1795860001000ull);
+		assert(!qmi_get_u32(&req, 2, &v) && v == 1000);
+	}
+	respond(0x38, 0);
+	indicate_u32(0x38, 0, 0, 0);
+	gnss_poll();				/* asks the network position (test: no thread) */
+	gnss_test_netpos(1, 10.31, 20.47);	/* synthetic, nobody's; never printed */
+	assert(next_request() == 0x39);
+	{
+		double la = 0, lo = 0;
+		float un = 0;
+		const uint8_t *pp = qmi_get(&req, 0x10, &l);
+		assert(pp && l == 8);
+		memcpy(&la, pp, 8);
+		pp = qmi_get(&req, 0x11, &l);
+		assert(pp && l == 8);
+		memcpy(&lo, pp, 8);
+		pp = qmi_get(&req, 0x12, &l);
+		assert(pp && l == 4);
+		memcpy(&un, pp, 4);
+		assert(la == 10.31 && lo == 20.47 && un == 50000.f);
+		assert(!qmi_get_u32(&req, 0x1D, &v) && v == 6);
+	}
+	respond(0x39, 0);
+	indicate_u32(0x39, 0, 0, 0);
+	/* the feeder's socket (gnss-ios stands in): wland sends each fix there at full precision */
+	unlink(GNSS_IOS_SOCK);
+	int ios = socket(AF_UNIX, SOCK_DGRAM, 0);
+	{
+		struct sockaddr_un a;
+		memset(&a, 0, sizeof(a));
+		a.sun_family = AF_UNIX;
+		snprintf(a.sun_path, sizeof(a.sun_path), "%s", GNSS_IOS_SOCK);
+		assert(ios >= 0 && !bind(ios, (struct sockaddr *)&a, sizeof(a)));
+	}
+
 	now_ms = t_start + 30000;
 	gnss_poll();				/* first summary */
 	assert(!gnss_last_fix.valid);
@@ -212,6 +268,17 @@ int main(void)
 		deliver(&q);
 	}
 	assert(gnss_last_fix.valid && gnss_last_fix.lat == 10.123456 && gnss_last_fix.sats_used == 7);
+	{
+		char fx[200];
+		ssize_t r = recv(ios, fx, sizeof(fx) - 1, MSG_DONTWAIT);
+		assert(r > 0);
+		fx[r] = 0;
+		double la = 0, lo = 0;
+		assert(sscanf(fx, "FIX %lf %lf", &la, &lo) == 2);
+		assert(la > 10.1234559 && la < 10.1234561 && lo > 20.6543209 && lo < 20.6543211);	/* full precision, not printed */
+		close(ios);
+		unlink(GNSS_IOS_SOCK);
+	}
 	now_ms = t_start + 60000;
 	gnss_poll();				/* summary with the fix, rounded */
 	now_ms += 11000;

@@ -21,6 +21,7 @@
 #include "flamewlan.h"
 #include "link.h"
 #include "radio.h"
+#include "gnss.h"
 #include "bridge.h"
 #include "autojoin.h"
 
@@ -256,6 +257,15 @@ static void watch(const uint8_t *e, uint32_t len, int out)
 			nw.ntp_q++;
 		} else if (!out && sport == 123) {
 			nw.ntp_a++;
+			/* gps2: the server's transmit time (NTP payload bytes 40..47, seconds since 1900 + fraction) for
+			 * the GNSS engine's UTC time injection; only a server answer (mode 4), stratum 1..15, not "alarm" */
+			if (l4len >= 8 + 48) {
+				const uint8_t *np = l4 + 8;
+				uint32_t secs = (uint32_t)np[40] << 24 | (uint32_t)np[41] << 16 | (uint32_t)np[42] << 8 | np[43];
+				uint32_t frac = (uint32_t)np[44] << 24 | (uint32_t)np[45] << 16 | (uint32_t)np[46] << 8 | np[47];
+				if ((np[0] & 7) == 4 && np[1] >= 1 && np[1] <= 15 && (np[0] >> 6) != 3 && secs > 2208988800u)
+					gnss_ntp_time((uint64_t)(secs - 2208988800u) * 1000ull + (((uint64_t)frac * 1000ull) >> 32));
+			}
 			if (!nw.ntp_said) {
 				nw.ntp_said = 1;
 				printf("[%6llu] WIFI +%u ms a time server (NTP %u.%u.%u.%u) answered: the clock can be set\n",
