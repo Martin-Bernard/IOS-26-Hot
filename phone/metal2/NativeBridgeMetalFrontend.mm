@@ -2543,10 +2543,13 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
   }
   state->_elideIdempotent=known && why==0 && d.vertexFunction!=nil;
   if(inventoryOn()) {
+   // One line per fragment function and answer (Core Animation makes A2Xhfs both opaque, PBGRAXm, and blended, PBGRABsovXm).
    static std::mutex lock;static std::set<std::string> seen;
    const std::string name=d.fragmentFunction?d.fragmentFunction.name.UTF8String:"-";
-   bool first=false;{std::lock_guard<std::mutex> g(lock);if(seen.size()<512)first=seen.insert(name).second;}
-   if(first){char line[200];snprintf(line,sizeof line,"P redraw%x%s %s",why,known?"":"v",name.c_str());sm2_logs(line);}
+   const char *label=d.label.UTF8String?:"-";const char *dot=strrchr(label,'.');if(dot)label=dot+1;
+   char line[240];snprintf(line,sizeof line,"P redraw%x%s %s %.120s",why,known?"":"v",name.c_str(),label);
+   bool first=false;{std::lock_guard<std::mutex> g(lock);if(seen.size()<1024)first=seen.insert(name+" "+std::to_string(why)+(known?"":"v")).second;}
+   if(first)sm2_logs(line);
   }
  }
  if(inventoryOn()) {
