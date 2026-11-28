@@ -14,6 +14,7 @@
 #include <memory>
 #include <set>
 #include "Elide.h"
+#include "Cover.h"
 #include <atomic>
 #include <initializer_list>
 #include <mutex>
@@ -129,6 +130,16 @@ static bool elideOffInSlot() {
  const size_t slot=skipSlotOf(skipEpochNow());
  return slot && c.tokens[slot-1]=="!elide";
 }
+// perf9: the token "!cover" likewise records every held fill during its slot (M2V_COVER off): frames with and without it.
+static bool coverOffInSlot() {
+ const SkipCycle &c=skipCycle();if(!c.on)return false;
+ const size_t slot=skipSlotOf(skipEpochNow());
+ return slot && c.tokens[slot-1]=="!cover";
+}
+// perf9: heaps or residency sets make buffers reachable without naming them; then a compute dispatch (or a memory-writing
+// render pipeline) turns the byte comparison off for the process, as perf8 did at any dispatch.
+static std::atomic<bool> gHeapOrResidency{false};
+static std::atomic<uint64_t> gGeomLines{0};
 static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates;
 struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;};
 struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
@@ -819,6 +830,8 @@ static std::string quartzCoreCallers();
  elide::Layout _elideLayouts[elide::kSlots];  // perf8: its vertex descriptor's buffers (M2V_ELIDE)
  bool _elideHasLayouts,_elideIdempotent;      // a vertex descriptor; metal2vulkan's redraw_changes() is 0
  bool _elideWritesMemory;                      // a stage writes memory (redraw_changes() bit 2)
+ bool _coverDecode,_coverEligible;             // perf9: Core Animation's VfxXh layout; the fill A2Xhfs may be left out (Cover.h)
+ uint32_t _coverBuffer,_coverStride;           // its vertex-descriptor buffer index and stride
 }
 @property(nonatomic) NmbRenderPipeline *handle;
 @property(nonatomic,copy) NSString *inventoryName;   // its fragment function's name (perf5 pass inventory)
@@ -951,6 +964,7 @@ static bool elideBufferIsCpu(const void *object) {
 @interface NBEncoder : NBObject {
 @public
  std::unique_ptr<elide::Track> _elide;  // perf8: a render encoder's state for leaving out exact repeats (M2V_ELIDE)
+ bool _coverWriting;                    // perf9: a memory-writing render pipeline was set: buffers bound since are GPU-written
 }
 @property(nonatomic) NmbEncoder *handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
@@ -977,8 +991,15 @@ static void waitForResource(id resource) {
  if(!ok)[_commandBuffer refuse:[NSString stringWithFormat:@"%s: %@",what,lastError()]];
  return ok;
 }
+// perf9 (M2V_COVER): a render encoder may hold one draw back; any call of another kind records it first (NBRenderEncoder).
+- (void)coverFlush {}
+- (bool)coverQueue:(int)kind stage:(uint32_t)stage index:(NSUInteger)index buffer:(id)buffer offset:(NSUInteger)offset
+             bytes:(const void *)bytes length:(NSUInteger)length {
+ (void)kind;(void)stage;(void)index;(void)buffer;(void)offset;(void)bytes;(void)length;return false;
+}
 - (void)endEncoding {
  if(_refused){_refused=NO;return;}
+ [self coverFlush];
  NmbEncoder *handle=_handle;_handle=nullptr;
  if(!handle){[_commandBuffer refuse:@"endEncoding twice"];return;}
  [self check:nmb_encoder_end(handle) what:"endEncoding"];
@@ -986,8 +1007,8 @@ static void waitForResource(id resource) {
 - (void)insertDebugSignpost:(NSString *)s {(void)s;}
 - (void)pushDebugGroup:(NSString *)s {(void)s;}
 - (void)popDebugGroup {}
-- (void)useResidencySet:(id)residencySet {(void)residencySet;}
-- (void)useResidencySets:(const id __unsafe_unretained [])residencySets count:(NSUInteger)count {(void)residencySets;(void)count;}
+- (void)useResidencySet:(id)residencySet {(void)residencySet;gHeapOrResidency=true;}
+- (void)useResidencySets:(const id __unsafe_unretained [])residencySets count:(NSUInteger)count {(void)residencySets;(void)count;gHeapOrResidency=true;}
 - (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before {(void)after;(void)before;}
 // Stage 0 compute, 1 vertex, 2 fragment (the bridge's numbering).
 - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
@@ -999,6 +1020,10 @@ static void waitForResource(id resource) {
  }
  if(_elide)_elide->setBuffer(stage,index,(__bridge const void *)buffer,buffer?(const uint8_t *)[(NBBuffer *)buffer contents]:nullptr,buffer?[(NBBuffer *)buffer length]:0,offset,
   buffer && elideBufferIsCpu((__bridge const void *)buffer));
+ // perf9: a compute function may write the buffers it is given; a memory-writing render pipeline those of its stages.
+ if(buffer && (stage==0 || _coverWriting))elideMarkBuffer(buffer);
+ if([self coverQueue:0 stage:stage index:index buffer:buffer offset:offset bytes:nullptr length:0])return;
+ [self coverFlush];
  [self check:nmb_encoder_set_buffer(_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"];
 }
 - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
@@ -1012,6 +1037,8 @@ static void waitForResource(id resource) {
   if(!u || (u&MTLTextureUsageShaderWrite))[_commandBuffer.writtenSurfaces addObject:t];
  }
  if(_elide)_elide->setTexture(stage,index,(__bridge const void *)texture);
+ if(texture && (stage==0 || _coverWriting))elideMarkTexture(texture);  // perf9: as for buffers
+ [self coverFlush];
  [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
 }
 - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
@@ -1019,11 +1046,14 @@ static void waitForResource(id resource) {
  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
  if(sampler)[_commandBuffer.resourceOwners addObject:sampler];
  if(_elide)_elide->setSampler(stage,index,(__bridge const void *)sampler);
+ [self coverFlush];
  [self check:nmb_encoder_set_sampler(_handle,stage,sampler?[(NBSampler *)sampler handle]:nullptr,(uint32_t)index) what:"setSamplerState"];
 }
 - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
  if(_refused)return;
  if(_elide)_elide->setBytes(stage,index,bytes,length);
+ if([self coverQueue:2 stage:stage index:index buffer:nil offset:0 bytes:bytes length:length])return;
+ [self coverFlush];
  [self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];
 }
 - (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
@@ -1032,6 +1062,7 @@ static void waitForResource(id resource) {
  [_commandBuffer.resourceOwners addObject:fence];
  NmbFence *handle=[(NBFence *)fence handle];
  if(_elide)_elide->changed();
+ [self coverFlush];
  [self check:update?nmb_encoder_update_fence(_handle,handle,stages):nmb_encoder_wait_fence(_handle,handle,stages) what:update?"updateFence":"waitForFence"];
 }
 - (void)retainUsedResource:(id)r usage:(MTLResourceUsage)u {
@@ -1049,6 +1080,8 @@ static void waitForResource(id resource) {
 - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
  if(_refused)return;
  if(_elide)_elide->setOffset(stage,index,offset);
+ if([self coverQueue:1 stage:stage index:index buffer:nil offset:offset bytes:nullptr length:0])return;
+ [self coverFlush];
  [self check:nmb_encoder_set_buffer_offset(_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"];
 }
 @end
@@ -1091,7 +1124,9 @@ static void waitForResource(id resource) {
  if(self.refused)return;
  gDispatches++;self.commandBuffer->encodedWork.dispatches++;
  const uint64_t s[3]={size.width,size.height,size.depth},g[3]={group.width,group.height,group.depth};
- elide::counters().contentOff=true;  // perf8: a compute function may write any buffer it reaches
+ // perf8 turned the byte comparison off here; perf9 marks the buffers and textures given to compute functions instead, unless
+ // heaps or residency sets make others reachable.
+ if(gHeapOrResidency.load()){elide::counters().offWhy|=1;elide::counters().contentOff=true;}
  [self check:nmb_compute_dispatch(self.handle,s,g,threads) what:"dispatch"];
 }
 - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
@@ -1100,9 +1135,10 @@ static void waitForResource(id resource) {
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c usage:(MTLResourceUsage)u {
  for(NSUInteger i=0;i<c && r;i++)[self retainUsedResource:r[i] usage:u];
 }
-- (void)useHeap:(id<MTLHeap>)h {if(h)[self.commandBuffer.resourceOwners addObject:h];}
+- (void)useHeap:(id<MTLHeap>)h {if(h)[self.commandBuffer.resourceOwners addObject:h];gHeapOrResidency=true;elide::counters().offWhy|=1;elide::counters().contentOff=true;}
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)c {
  for(NSUInteger i=0;i<c && h;i++)if(h[i])[self.commandBuffer.resourceOwners addObject:h[i]];
+ gHeapOrResidency=true;elide::counters().offWhy|=1;elide::counters().contentOff=true;
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;}
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c {(void)r;(void)c;}
@@ -1110,8 +1146,22 @@ static void waitForResource(id resource) {
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h {(void)w;(void)h;}
 @end
 
+// perf9 (M2V_COVER): a vertex-buffer call made while a draw is held back, recorded after the held draw (or alone if it is
+// left out): 0 setVertexBuffer, 1 setVertexBufferOffset, 2 setVertexBytes.
+struct CoverCall {int kind=0;uint32_t stage=0;NSUInteger index=0,offset=0;id buffer=nil;std::vector<uint8_t> bytes;};
 @interface NBRenderEncoder : NBEncoder {
  @public
+ NBRenderPipeline *_coverPipeline;  // perf9: the pipeline set (M2V_COVER, G lines)
+ bool _coverOn;                     // a draw is held back
+ bool _coverIndexed;
+ cover::Box _coverBox;
+ int _coverEntry;                   // its G entry, -1 none
+ MTLPrimitiveType _coverType;MTLIndexType _coverIndexType;
+ NSUInteger _coverCount,_coverStart,_coverInstances,_coverBaseInstance,_coverIndexOffset;NSInteger _coverBaseVertex;
+ NBBuffer *_coverIndexBuffer;
+ std::vector<CoverCall> _coverQueued;
+ std::vector<std::pair<std::string,char>> _geom;  // G lines of this pass: geometry, and h held / c left out / r recorded / d drawn
+ uint32_t _rtWidth,_rtHeight;       // the render target, for Metal's default viewport
  bool _inventory;                  // a pass of >= 2 Mpx while the inventory is on (perf5)
  bool _full;                       // a pass of >= 2 Mpx (perf6 skip cycle)
  uint32_t _inventoryDraws,_inventoryRun;
@@ -1123,6 +1173,102 @@ static void waitForResource(id resource) {
 }
 @end
 @implementation NBRenderEncoder
+- (bool)coverQueue:(int)kind stage:(uint32_t)stage index:(NSUInteger)index buffer:(id)buffer offset:(NSUInteger)offset
+             bytes:(const void *)bytes length:(NSUInteger)length {
+ if(!_coverOn || stage!=1 || !_coverPipeline || index!=_coverPipeline->_coverBuffer)return false;
+ CoverCall c;c.kind=kind;c.stage=stage;c.index=index;c.offset=offset;c.buffer=buffer;
+ if(kind==2 && bytes && length)c.bytes.assign((const uint8_t *)bytes,(const uint8_t *)bytes+length);
+ _coverQueued.push_back(std::move(c));
+ return true;
+}
+- (void)coverReplay {
+ std::vector<CoverCall> queued;queued.swap(_coverQueued);
+ for(CoverCall &c:queued) {
+  if(c.kind==0)[self check:nmb_encoder_set_buffer(self.handle,c.stage,c.buffer?[(NBBuffer *)c.buffer handle]:nullptr,c.offset,(uint32_t)c.index) what:"setBuffer"];
+  else if(c.kind==1)[self check:nmb_encoder_set_buffer_offset(self.handle,c.stage,c.offset,(uint32_t)c.index) what:"setBufferOffset"];
+  else [self check:nmb_encoder_set_bytes(self.handle,c.stage,c.bytes.data(),c.bytes.size(),(uint32_t)c.index) what:"setBytes"];
+ }
+}
+// Records the held draw, then the calls made since.
+- (void)coverFlush {
+ if(!_coverOn)return;
+ _coverOn=false;cover::counters().recorded++;
+ if(_coverEntry>=0 && _coverEntry<(int)_geom.size())_geom[_coverEntry].second='r';
+ if(_coverIndexed)[self check:nmb_render_draw_indexed(self.handle,_coverType,(uint32_t)_coverCount,_coverIndexType,[_coverIndexBuffer handle],_coverIndexOffset,
+  (uint32_t)_coverInstances,(int32_t)_coverBaseVertex,(uint32_t)_coverBaseInstance) what:"drawIndexedPrimitives"];
+ else [self check:nmb_render_draw(self.handle,_coverType,(uint32_t)_coverStart,(uint32_t)_coverCount,(uint32_t)_coverInstances,(uint32_t)_coverBaseInstance) what:"drawPrimitives"];
+ _coverIndexBuffer=nil;
+ [self coverReplay];
+}
+// The pixel box of a draw of a VfxXh pipeline (Cover.h), where the CPU reads its indices, vertices and mvp as the GPU will;
+// why: 0 known, else the first missing condition (1 no tracker, 2 not one instance of a triangle list of <= 64 indices,
+// 3 indices, 4 vertices, 5 mvp, 6 viewport, 7 cull or fill mode, 8 positions: an index past the bytes, w != 1...).
+- (bool)coverBox:(cover::Box &)box type:(MTLPrimitiveType)t count:(NSUInteger)n start:(NSUInteger)s instances:(NSUInteger)i
+     indexBuffer:(NBBuffer *)b offset:(NSUInteger)o indexType:(MTLIndexType)k baseVertex:(NSInteger)v why:(int &)why {
+ NBRenderPipeline *p=_coverPipeline;
+ why=1;if(!p || !_elide)return false;
+ why=2;if(t!=MTLPrimitiveTypeTriangle || i!=1 || n==0 || n>64 || n%3)return false;
+ uint32_t idx[64];
+ if(b) {
+  const uint8_t *contents=(const uint8_t *)[b contents];const uint64_t length=[b length];
+  const uint64_t size=k==MTLIndexTypeUInt16?2:4,low=(uint64_t)(uint32_t)o,at=low-low%size;  // as metal2vulkan reads them
+  why=3;if(!contents || !elideBufferIsCpu((__bridge const void *)b) || elide::counters().contentOff.load() || at>length || length-at<n*size)return false;
+  for(NSUInteger j=0;j<n;j++) {
+   uint32_t x;if(size==2){uint16_t h;memcpy(&h,contents+at+2*j,2);x=h;}else memcpy(&x,contents+at+4*j,4);
+   const int64_t e=(int64_t)x+v;if(e<0 || e>(int64_t)UINT32_MAX)return false;
+   idx[j]=(uint32_t)e;
+  }
+ } else {
+  why=3;if(s+n>UINT32_MAX)return false;
+  for(NSUInteger j=0;j<n;j++)idx[j]=(uint32_t)(s+j);
+ }
+ const uint8_t *vb=nullptr,*mb=nullptr;uint64_t va=0,ma=0;
+ why=4;if(!_elide->view(p->_coverBuffer,vb,va))return false;
+ why=5;if(!_elide->view(2,mb,ma) || ma<64)return false;
+ float mvp[16];memcpy(mvp,mb,64);
+ const double *vp=_elide->viewport();const double whole[6]={0,0,(double)_rtWidth,(double)_rtHeight,0,1};
+ if(!vp && _rtWidth && _rtHeight)vp=whole;  // Metal's default viewport: the whole render target
+ why=6;if(!vp)return false;
+ NSNumber *cull=objc_getAssociatedObject(self,"cull"),*fill=objc_getAssociatedObject(self,"fill");
+ why=7;if(cull.unsignedLongLongValue!=MTLCullModeNone || fill.unsignedLongLongValue!=MTLTriangleFillModeFill)return false;
+ why=8;if(!cover::box(idx,(uint32_t)n,vb,va,p->_coverStride,mvp,vp,box))return false;
+ why=0;return true;
+}
+// perf9 (M2V_COVER): true when this draw is held back, to be recorded at the next call of another kind, or left out if the
+// next draw covers it (Cover.h). A held draw the next draw covers is left out here.
+- (bool)coverDraw:(MTLPrimitiveType)t count:(NSUInteger)n start:(NSUInteger)s instances:(NSUInteger)i baseInstance:(NSUInteger)bi
+      indexBuffer:(NBBuffer *)b offset:(NSUInteger)o indexType:(MTLIndexType)k baseVertex:(NSInteger)v {
+ NBRenderPipeline *p=_coverPipeline;
+ if(!p || !p->_coverDecode){[self coverFlush];return false;}
+ cover::Box box;int why=0;
+ const bool boxed=[self coverBox:box type:t count:n start:s instances:i indexBuffer:b offset:o indexType:k baseVertex:v why:why];
+ const bool active=p->_coverEligible && cover::enabled() && !coverOffInSlot();
+ if(p->_coverEligible)cover::counters().fills++;
+ int entry=-1;
+ if(_inventory && _geom.size()<64) {
+  char text[200];
+  const char *name=_inventoryFragment?_inventoryFragment.UTF8String:"?";
+  if(boxed)snprintf(text,sizeof text,"%s%s %.2f,%.2f,%.2f,%.2f%s z%.3g c%.3f,%.3f,%.3f,%.3f%s",name,_inventoryBlend?_inventoryBlend.UTF8String:"",
+   box.x0,box.y0,box.x1,box.y1,box.rect?"R":"",box.zmax,box.color[0],box.color[1],box.color[2],box.color[3],box.oneColor?"":"*");
+  else snprintf(text,sizeof text,"%s%s x%d n%lu",name,_inventoryBlend?_inventoryBlend.UTF8String:"",why,(unsigned long)n);
+  _geom.emplace_back(text,'d');entry=(int)_geom.size()-1;
+ }
+ if(_coverOn) {
+  if(active && boxed && cover::covers(box,_coverBox)) {
+   _coverOn=false;cover::counters().covered++;_coverIndexBuffer=nil;
+   if(_coverEntry>=0 && _coverEntry<(int)_geom.size())_geom[_coverEntry].second='c';
+   [self coverReplay];
+  } else [self coverFlush];
+ }
+ if(active && boxed) {
+  _coverOn=true;_coverBox=box;_coverEntry=entry;cover::counters().held++;
+  _coverIndexed=b!=nil;_coverType=t;_coverCount=n;_coverStart=s;_coverInstances=i;_coverBaseInstance=bi;_coverIndexBuffer=b;_coverIndexOffset=o;
+  _coverIndexType=k;_coverBaseVertex=v;
+  if(entry>=0)_geom[entry].second='h';
+  return true;
+ }
+ return false;
+}
 // One draw of the inventoried pass: "fragment[/i]NxI[@x,y,WxH]", runs of the same item as "*k"; the signature hashes the
 // fragment names only.
 - (void)inventoryDraw:(NSUInteger)n instances:(NSUInteger)i indexed:(bool)indexed {
@@ -1146,14 +1292,24 @@ static void waitForResource(id resource) {
  _inventoryItem.clear();_inventoryRun=0;
 }
 - (void)endEncoding {
+ if(!self.refused)[self coverFlush];
  if(_inventory) {
   _inventory=false;
   [self inventoryFlushRun];
-  bool first=false;size_t distinct=0;
+  bool first=false;size_t distinct=0;uint64_t seen=0;
   {
    std::lock_guard<std::mutex> lock(gInventoryLock);
    InventoryEntry &e=gInventory[_inventoryHash];
-   first=e.count++==0;e.draws=_inventoryDraws;distinct=gInventory.size();
+   seen=e.count;first=e.count++==0;e.draws=_inventoryDraws;distinct=gInventory.size();
+  }
+  // perf9: the geometry of the pass's Core Animation fills (VfxXh), its 1st, 30th and 300th time: pixel box (R: two halves
+  // of one rectangle), z, colour (*: not all vertices), and what M2V_COVER did (h held, c left out, r recorded, d drawn).
+  if(!_geom.empty() && (seen==0 || seen==29 || seen==299) && gGeomLines.load()<6000) {
+   for(size_t g=0;g<_geom.size();g++) {
+    char line[300];
+    snprintf(line,sizeof line,"G %016llx n%llu %zu %s %c",(unsigned long long)_inventoryHash,(unsigned long long)seen+1,g,_geom[g].first.c_str(),_geom[g].second);
+    sm2_logs(line);gGeomLines++;
+   }
   }
   if(first && distinct<=1024) {
    // At most 12 lines of 480 characters a signature (perf7: the blend tags lengthen the items).
@@ -1171,8 +1327,15 @@ static void waitForResource(id resource) {
  if(self.refused)return;
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
  if(_inventory || (_full && skipCycle().on)){_inventoryFragment=[(NBRenderPipeline *)state inventoryName];_inventoryBlend=[(NBRenderPipeline *)state inventoryBlend];}
+ [self coverFlush];
  [self.commandBuffer.resourceOwners addObject:state];
- if(((NBRenderPipeline *)state)->_elideWritesMemory)elide::counters().contentOff=true;  // perf8: its stages may write any buffer
+ _coverPipeline=(NBRenderPipeline *)state;
+ if(((NBRenderPipeline *)state)->_elideWritesMemory) {
+  // perf8 turned the byte comparison off here; perf9 marks what its stages are given (bound now or later in this encoder).
+  if(gHeapOrResidency.load()){elide::counters().offWhy|=2;elide::counters().contentOff=true;}
+  _coverWriting=true;
+  if(_elide)_elide->forEachObject([](const void *o){id x=(__bridge id)o;elideMarkBuffer(x);elideMarkTexture(x);});
+ }
  if(_elide){NBRenderPipeline *p=(NBRenderPipeline *)state;_elide->setPipeline((__bridge const void *)p,p->_elideHasLayouts?p->_elideLayouts:nullptr,p->_elideIdempotent);}
  [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
 }
@@ -1221,12 +1384,14 @@ static void waitForResource(id resource) {
  if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
  if(state)[self.commandBuffer.resourceOwners addObject:state];
  if(_elide)_elide->changed();
+ [self coverFlush];
  [self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"];
 }
 - (void)setViewport:(MTLViewport)v {
  if(self.refused)return;
  const double values[6]={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
  if(_elide)_elide->setValues(0,values,6);
+ [self coverFlush];
  [self check:nmb_render_set_viewport(self.handle,values) what:"setViewport"];
 }
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)c {if(v && c)[self setViewport:v[0]];}
@@ -1235,6 +1400,7 @@ static void waitForResource(id resource) {
  if(_inventory)snprintf(_inventoryScissor,sizeof _inventoryScissor,"@%lu,%lu,%lux%lu",(unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height);
  const uint64_t values[4]={r.x,r.y,r.width,r.height};
  if(_elide){const double d[4]={(double)r.x,(double)r.y,(double)r.width,(double)r.height};_elide->setValues(1,d,4);}
+ [self coverFlush];
  [self check:nmb_render_set_scissor(self.handle,values) what:"setScissorRect"];
 }
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)c {if(r && c)[self setScissorRect:r[0]];}
@@ -1247,6 +1413,7 @@ static void waitForResource(id resource) {
  if(self.refused)return;
  if(_elide)_elide->changed();
  NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
+ [self coverFlush];
  [self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"];
 }
 - (void)setCullMode:(MTLCullMode)m {objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
@@ -1255,12 +1422,14 @@ static void waitForResource(id resource) {
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
  if(self.refused)return;
  if(_elide)_elide->changed();
+ [self coverFlush];
  [self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"];
 }
-- (void)setLineWidth:(float)width {if(self.refused)return;if(_elide)_elide->changed();[self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"];}
+- (void)setLineWidth:(float)width {if(self.refused)return;if(_elide)_elide->changed();[self coverFlush];[self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"];}
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
  if(self.refused)return;
  if(_elide)_elide->setVisibility(mode!=MTLVisibilityResultModeDisabled);
+ [self coverFlush];
  [self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"];
 }
 - (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si {
@@ -1274,16 +1443,17 @@ static void waitForResource(id resource) {
 - (void)setTileBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {(void)p;(void)n;(void)i;if(self.refused)return;[self.commandBuffer refuse:@"tile shaders are not supported"];}
 - (void)dispatchThreadsPerTile:(MTLSize)size {(void)size;if(self.refused)return;[self.commandBuffer refuse:@"tile shaders are not supported"];}
 - (void)dispatchThreadsPerTile:(MTLSize)size inRegion:(MTLRegion)region {(void)size;(void)region;if(self.refused)return;[self.commandBuffer refuse:@"tile shaders are not supported"];}
-- (void)setStencilReferenceValue:(uint32_t)v {if(self.refused)return;if(_elide)_elide->changed();[self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"];}
+- (void)setStencilReferenceValue:(uint32_t)v {if(self.refused)return;if(_elide)_elide->changed();[self coverFlush];[self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"];}
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
  if(self.refused)return;
  if(_elide)_elide->changed();
+ [self coverFlush];
  [self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"];
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
  if(self.refused)return;
  if(_elide)_elide->changed();
- const float c[4]={r,g,b,a};[self check:nmb_render_set_blend_color(self.handle,c) what:"setBlendColor"];
+ const float c[4]={r,g,b,a};[self coverFlush];[self check:nmb_render_set_blend_color(self.handle,c) what:"setBlendColor"];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
  if(self.refused)return;
@@ -1294,6 +1464,7 @@ static void waitForResource(id resource) {
   elide::Call call;call.type=t;call.count=n;call.instances=i;call.baseInstance=b;call.first=s;
   if(_elide->draw(call,nullptr,0,elideOffInSlot()))return;
  }
+ if([self coverDraw:t count:n start:s instances:i baseInstance:b indexBuffer:nil offset:0 indexType:MTLIndexTypeUInt16 baseVertex:0])return;
  [self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
@@ -1318,6 +1489,7 @@ static void waitForResource(id resource) {
   const bool cpu=contents && elideBufferIsCpu((__bridge const void *)b) && at<=length;
   if(_elide->draw(call,cpu?contents+at:nullptr,cpu?length-at:0,elideOffInSlot(),(__bridge const void *)b,at))return;
  }
+ if([self coverDraw:t count:n start:0 instances:i baseInstance:bi indexBuffer:(NBBuffer *)b offset:o indexType:k baseVertex:v])return;
  [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
@@ -1335,13 +1507,17 @@ static void waitForResource(id resource) {
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c usage:(MTLResourceUsage)u stages:(MTLRenderStages)s {
  (void)s;for(NSUInteger i=0;i<c && r;i++)[self retainUsedResource:r[i] usage:u];
 }
-- (void)useHeap:(id<MTLHeap>)h {if(h)[self.commandBuffer.resourceOwners addObject:h];}
-- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s {(void)s;if(h)[self.commandBuffer.resourceOwners addObject:h];}
+// perf9: a heap makes its buffers reachable unnamed; with a memory-writing pipeline in this encoder, no byte is compared.
+- (void)coverHeap {gHeapOrResidency=true;if(_coverWriting){elide::counters().offWhy|=2;elide::counters().contentOff=true;}}
+- (void)useHeap:(id<MTLHeap>)h {if(h)[self.commandBuffer.resourceOwners addObject:h];[self coverHeap];}
+- (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)s {(void)s;if(h)[self.commandBuffer.resourceOwners addObject:h];[self coverHeap];}
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)c {
  for(NSUInteger i=0;i<c && h;i++)if(h[i])[self.commandBuffer.resourceOwners addObject:h[i]];
+ [self coverHeap];
 }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)c stages:(MTLRenderStages)s {
  (void)s;for(NSUInteger i=0;i<c && h;i++)if(h[i])[self.commandBuffer.resourceOwners addObject:h[i]];
+ [self coverHeap];
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {(void)s;(void)after;(void)before;}
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)c afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {(void)r;(void)c;(void)after;(void)before;}
@@ -1523,10 +1699,10 @@ static void scheduled(void *context);
 // Debug groups and cache hints name work for tools and the driver's caches; they change nothing the GPU computes here.
 - (void)pushDebugGroup:(NSString *)name {(void)name;}
 - (void)popDebugGroup {}
-- (void)useResidencySet:(id)residencySet {(void)residencySet;}
-- (void)useResidencySets:(const id __unsafe_unretained [])residencySets count:(NSUInteger)count {(void)residencySets;(void)count;}
-- (void)useInternalResidencySet:(id)residencySet {(void)residencySet;}
-- (void)useInternalResidencySets:(const id __unsafe_unretained [])residencySets count:(NSUInteger)count {(void)residencySets;(void)count;}
+- (void)useResidencySet:(id)residencySet {(void)residencySet;gHeapOrResidency=true;}
+- (void)useResidencySets:(const id __unsafe_unretained [])residencySets count:(NSUInteger)count {(void)residencySets;(void)count;gHeapOrResidency=true;}
+- (void)useInternalResidencySet:(id)residencySet {(void)residencySet;gHeapOrResidency=true;}
+- (void)useInternalResidencySets:(const id __unsafe_unretained [])residencySets count:(NSUInteger)count {(void)residencySets;(void)count;gHeapOrResidency=true;}
 - (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before {(void)after;(void)before;}
 - (void)encodeCacheHintTag:(uint64_t)tag resourceGroups:(const id __unsafe_unretained [])groups count:(NSUInteger)count {(void)tag;(void)groups;(void)count;}
 - (void)encodeCacheHintFinalize:(uint64_t)tag resourceGroups:(const id __unsafe_unretained [])groups count:(NSUInteger)count {(void)tag;(void)groups;(void)count;}
@@ -1610,12 +1786,19 @@ static void scheduled(void *context);
  if(d.visibilityResultBuffer) {
   if(![(id)d.visibilityResultBuffer isKindOfClass:[NBBuffer class]])return [self refuseEncoder:[NBRenderEncoder new] why:@"foreign visibility result buffer"];
   [_resourceOwners addObject:d.visibilityResultBuffer];
+  elideMarkBuffer(d.visibilityResultBuffer);  // perf9: the GPU writes it
   pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
  }
  NBRenderEncoder *renderEncoder=[NBRenderEncoder new];
  if(passPixels>=2000000 && inventoryOn())renderEncoder->_inventory=true;
  if(passPixels>=2000000)renderEncoder->_full=true;
- if(elide::enabled()){renderEncoder->_elide.reset(new elide::Track());renderEncoder->_elide->setCheck(elideBufferIsCpu);}
+ if(elide::enabled() || cover::enabled()){renderEncoder->_elide.reset(new elide::Track());renderEncoder->_elide->setCheck(elideBufferIsCpu);}
+ renderEncoder->_coverEntry=-1;
+ if(pass.width && pass.height){renderEncoder->_rtWidth=(uint32_t)pass.width;renderEncoder->_rtHeight=(uint32_t)pass.height;}
+ else if(id<MTLTexture> t0=d.colorAttachments[0].texture) {
+  const NSUInteger level=d.colorAttachments[0].level;
+  renderEncoder->_rtWidth=(uint32_t)std::max<NSUInteger>(1,t0.width>>level);renderEncoder->_rtHeight=(uint32_t)std::max<NSUInteger>(1,t0.height>>level);
+ }
  return [self encoder:renderEncoder handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
@@ -1774,12 +1957,12 @@ static void completed(void *context) {
 - (int)requestCounters:(id)counters withIndex:(unsigned)index {(void)counters;(void)index;return -1;}
 - (void)addPerfSampleHandler:(id)block {(void)block;}
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)d {(void)d;return [self commandBuffer];}
-- (void)addResidencySet:(id)residencySet {(void)residencySet;}
-- (void)addResidencySets:(const id __unsafe_unretained [])residencySets count:(NSUInteger)count {(void)residencySets;(void)count;}
+- (void)addResidencySet:(id)residencySet {(void)residencySet;gHeapOrResidency=true;}
+- (void)addResidencySets:(const id __unsafe_unretained [])residencySets count:(NSUInteger)count {(void)residencySets;(void)count;gHeapOrResidency=true;}
 - (void)removeResidencySet:(id)residencySet {(void)residencySet;}
 - (void)removeResidencySets:(const id __unsafe_unretained [])residencySets count:(NSUInteger)count {(void)residencySets;(void)count;}
-- (void)addInternalResidencySet:(id)residencySet {(void)residencySet;}
-- (void)addInternalResidencySets:(const id __unsafe_unretained [])residencySets count:(NSUInteger)count {(void)residencySets;(void)count;}
+- (void)addInternalResidencySet:(id)residencySet {(void)residencySet;gHeapOrResidency=true;}
+- (void)addInternalResidencySets:(const id __unsafe_unretained [])residencySets count:(NSUInteger)count {(void)residencySets;(void)count;gHeapOrResidency=true;}
 - (void)removeInternalResidencySet:(id)residencySet {(void)residencySet;}
 - (void)removeInternalResidencySets:(const id __unsafe_unretained [])residencySets count:(NSUInteger)count {(void)residencySets;(void)count;}
 @end
@@ -2567,12 +2750,29 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
   }
   state->_elideIdempotent=known && why==0 && d.vertexFunction!=nil;
   state->_elideWritesMemory=why==UINT32_MAX || (why&2);
+  // perf9 (M2V_COVER, G lines): Core Animation's VfxXh layout - attribute 0 float4 at 0 and attribute 3 half4 at 32 of one
+  // per-vertex buffer, the mvp at vertex buffer 2 - and whether its fill A2Xhfs may be left out under a covering draw: the
+  // two functions Cover.h's rule was read from (perf/p9/air-vfxxh.md), no blend nor read-back nor memory write (why 0), one
+  // sample per pixel.
+  if(vd && d.vertexFunction && [d.vertexFunction.name isEqualToString:@"VfxXh"]) {
+   MTLVertexAttributeDescriptor *a0=vd.attributes[0],*a3=vd.attributes[3];
+   if(a0.format==MTLVertexFormatFloat4 && a0.offset==0 && a3.format==MTLVertexFormatHalf4 && a3.offset==32 && a0.bufferIndex==a3.bufferIndex &&
+      a0.bufferIndex<elide::kSlots && a0.bufferIndex!=2) {
+    MTLVertexBufferLayoutDescriptor *ld=vd.layouts[a0.bufferIndex];
+    if(ld.stepFunction==MTLVertexStepFunctionPerVertex && ld.stride>=40) {
+     state->_coverDecode=true;state->_coverBuffer=(uint32_t)a0.bufferIndex;state->_coverStride=(uint32_t)ld.stride;
+    }
+   }
+  }
+  state->_coverEligible=state->_coverDecode && known && why==0 && d.fragmentFunction && [d.fragmentFunction.name isEqualToString:@"A2Xhfs"] &&
+   d.rasterSampleCount<=1;
   if(inventoryOn()) {
    // One line per fragment function and answer (Core Animation makes A2Xhfs both opaque, PBGRAXm, and blended, PBGRABsovXm).
    static std::mutex lock;static std::set<std::string> seen;
    const std::string name=d.fragmentFunction?d.fragmentFunction.name.UTF8String:"-";
    const char *label=d.label.UTF8String?:"-";const char *dot=strrchr(label,'.');if(dot)label=dot+1;
-   char line[240];snprintf(line,sizeof line,"P redraw%x%s %s %.120s",why,known?"":"v",name.c_str(),label);
+   char line[300];snprintf(line,sizeof line,"P redraw%x%s %s %.120s v=%.40s cover%d%d",why,known?"":"v",name.c_str(),label,
+    d.vertexFunction?d.vertexFunction.name.UTF8String:"-",state->_coverDecode?1:0,state->_coverEligible?1:0);
    bool first=false;{std::lock_guard<std::mutex> g(lock);if(seen.size()<1024)first=seen.insert(name+" "+std::to_string(why)+(known?"":"v")).second;}
    if(first)sm2_logs(line);
   }
@@ -2978,6 +3178,11 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
    elide::Counters &e=elide::counters();
    row("E elide%d elided%llu cleared0 eligible%llu draws%llu cpu%d",elide::enabled()?1:0,(unsigned long long)e.elided.load(),
     (unsigned long long)e.eligible.load(),(unsigned long long)e.draws.load(),e.contentOff.load()?0:1);
+   // perf9: fills left out under a covering draw (M2V_COVER): fills of a cover-eligible pipeline, held back, left out, recorded.
+   cover::Counters &c=cover::counters();
+   row("C cover%d fills%llu held%llu covered%llu recorded%llu offwhy%u heaps%d",cover::enabled()?1:0,(unsigned long long)c.fills.load(),
+    (unsigned long long)c.held.load(),(unsigned long long)c.covered.load(),(unsigned long long)c.recorded.load(),e.offWhy.load(),
+    gHeapOrResidency.load()?1:0);
   }
   uint64_t order[3]={};
   if(nmb_raster_order_stats(order))row("O order fetchonly%llu ordered%llu plain%llu",(unsigned long long)order[2],(unsigned long long)order[0],

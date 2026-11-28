@@ -45,6 +45,11 @@ inline bool enabled() {
 struct Counters {
   std::atomic<uint64_t> draws{0}, eligible{0}, elided{0};
   std::atomic<bool> contentOff{false};  // a GPU write the plugin cannot bound happened: compare identities only
+  // perf9: why (bit 1: a compute dispatch, or a compute encoder's heap, while heaps or residency sets make any buffer
+  // reachable; bit 2: a memory-writing render pipeline in the same case). Without heaps or residency sets, a compute
+  // function writes only the buffers and textures it is given or told to use for writing (Metal's rule for indirect
+  // resources), and those are marked one by one (perf8 turned the comparison off for the whole process at the first dispatch).
+  std::atomic<uint32_t> offWhy{0};
 };
 inline Counters &counters() {
   static Counters c;
@@ -135,6 +140,28 @@ class Track {
   }
   void setVisibility(bool counting) { visibility_ = counting; dirty_ = true; }
   void changed() { dirty_ = true; }
+
+  // perf9 (M2V_COVER): a vertex-stage buffer's bytes from its offset, where the CPU's view is the GPU's (the rule above).
+  bool view(uint64_t index, const uint8_t *&p, uint64_t &avail) const {
+    if (index >= kSlots) return false;
+    const Slot &s = slots_[0][index];
+    if (!s.set) return false;
+    if (s.isBytes) { p = s.bytes.data(); avail = s.bytes.size(); return p != nullptr; }
+    if (!s.cpu || !s.base || counters().contentOff.load(std::memory_order_relaxed) || (check_ && !check_(s.object))) return false;
+    if (s.offset > s.length) return false;
+    p = s.base + s.offset; avail = s.length - s.offset;
+    return true;
+  }
+  const double *viewport() const { return valuesSet_[0] ? values_[0] : nullptr; }
+  // Every buffer and texture bound to the vertex and fragment stages (a memory-writing pipeline may write them).
+  template <class F> void forEachObject(F f) const {
+    for (int st = 0; st < 2; st++) {
+      for (int i = 0; i < kSlots; i++)
+        if (slots_[st][i].set && !slots_[st][i].isBytes && slots_[st][i].object) f(slots_[st][i].object);
+      for (int i = 0; i < kTextures; i++)
+        if (textures_[st][i]) f(textures_[st][i]);
+    }
+  }
 
   // A draw: true when it repeats the draw before it and is left out. index: the index bytes from the draw's offset
   // (null for an unindexed draw, or where the CPU's view of the index buffer is not the GPU's), indexBytes how many the

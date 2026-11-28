@@ -60,6 +60,12 @@ jobs:
           ./elide_test | tee elide_test.log
           grep -q ELIDE_TEST_OK elide_test.log
 
+      - name: Host test of the covered-fill rule (perf9, M2V_COVER)
+        run: |
+          clang++ -std=c++17 -O1 -Wall -Wextra -o cover_test phone/metal2/cover_test.cpp
+          ./cover_test | tee cover_test.log
+          grep -q COVER_TEST_OK cover_test.log
+
       - name: Build metal2vulkan bridge (libnative_metal_bridge.a)
         run: |
           rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
