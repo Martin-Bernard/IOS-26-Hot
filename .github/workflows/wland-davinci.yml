@@ -45,6 +45,14 @@ jobs:
           strings phone/wifi/out/wland-davinci | grep -F 'WIFI DIAG: files'
           shasum -a 256 phone/wifi/out/wland-davinci | tee phone/wifi/out/wland-davinci.sha256
 
+      - name: Host test of autojoin.c (v10w keychain reader, AUTO, DHCP; macOS, radio stubs)
+        run: |
+          cd phone/wifi
+          clang -O1 -Wall -Wextra -Wno-unused-parameter -DKN_PLIST='"/tmp/aj-kn.plist"' -DAJ_IF='"zz9"' \
+            -o /tmp/test-autojoin test-autojoin.c -framework CoreFoundation -framework Security
+          /tmp/test-autojoin | tee /tmp/test-autojoin.log
+          grep -q '^AUTOJOIN_TEST_OK$' /tmp/test-autojoin.log
+
       - uses: actions/upload-artifact@v4
         with:
           name: wland-davinci

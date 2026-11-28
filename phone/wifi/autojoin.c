@@ -81,12 +81,22 @@ extern char **environ;
 #define LOG(fmt, ...)	printf("[%6llu] autojoin: " fmt "\n", (unsigned long long)link_ms(), ##__VA_ARGS__)
 #define SAY(fmt, ...)	printf("[%6llu] WIFI " fmt "\n", (unsigned long long)link_ms(), ##__VA_ARGS__)
 
+/* (the #ifndef: test-autojoin.c, the CI's host test on macOS, points them elsewhere; the phone build never does) */
+#ifndef KN_PLIST
 #define KN_PLIST	"/private/var/preferences/com.apple.wifi.known-networks.plist"
+#endif
+#ifndef W1_PLIST
 #define W1_PLIST	"/private/var/preferences/SystemConfiguration/com.apple.wifi.plist"
+#endif
+#ifndef W2_PLIST
 #define W2_PLIST	"/private/var/preferences/com.apple.wifi.plist"
+#endif
 #define KC_DB		"/private/var/Keychains/keychain-2.db"
 #define WLAND_KNOWN	"/private/var/local/wland/known-network"
 #define WLAND_PATH	"/private/var/local/bin/wland"
+#ifndef AJ_IF
+#define AJ_IF		"en0"
+#endif
 
 #define DIAG_MS		45000u	/* after en0 is live (the first scan with /dev/wlan open) */
 #define AUTO_MS		60000u	/* wifid's own join first: wland's only if none 60 s after the first scan */
@@ -200,7 +210,7 @@ static uint32_t en0_ipv4(void)	/* network order, 0 = none */
 	uint32_t have = 0;
 	if (getifaddrs(&list) == 0) {
 		for (struct ifaddrs *i = list; i; i = i->ifa_next)
-			if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && !strcmp(i->ifa_name, "en0"))
+			if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && !strcmp(i->ifa_name, AJ_IF))
 				have = ((const struct sockaddr_in *)(const void *)i->ifa_addr)->sin_addr.s_addr;
 		freeifaddrs(list);
 	}
@@ -1098,14 +1108,14 @@ static int en0_set(char *res, size_t n)
 		return -1;
 	}
 	memset(&ifra, 0, sizeof(ifra));
-	snprintf(ifra.ifra_name, sizeof(ifra.ifra_name), "en0");
+	snprintf(ifra.ifra_name, sizeof(ifra.ifra_name), "%s", AJ_IF);
 	ifa_set(&ifra.ifra_addr, dh.ip);
 	ifa_set(&ifra.ifra_broadaddr, dh.ip | ~dh.mask);
 	ifa_set(&ifra.ifra_mask, dh.mask);
 	if (ioctl(s, SIOCAIFADDR, &ifra) < 0)
 		e1 = errno;
 	memset(&ifr, 0, sizeof(ifr));
-	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "en0");
+	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", AJ_IF);
 	if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0 && !(ifr.ifr_flags & IFF_UP)) {
 		ifr.ifr_flags |= IFF_UP;
 		(void)ioctl(s, SIOCSIFFLAGS, &ifr);
