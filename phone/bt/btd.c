@@ -2157,7 +2157,7 @@ int main(int argc, char **argv)
 	if (baud_code((u32)obaud) < 0 || !hciflow)
 		obaud = 115200;
 	lbegin();
-	ls("btd davinci 4 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 4) : davincibt=");
+	ls("btd davinci 5 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 5 : demarrage BlueTool repondu) : davincibt=");
 	ld(en);
 	ls(", debit de travail ");
 	ld(obaud);

@@ -25,6 +25,19 @@
  *     IORegistryEntryCreateCFProperty(that entry, "local-mac-address") return the 6 bytes of btd's address
  *     (/private/var/run/btd-hci.addr, else the ADT's mac-address-bluetooth0); other keys on it -> NULL (absent).
  *     bluetoothd then logs "Got local-mac-address: ..." and sets BT_DEVICE_ADDRESS itself.
+ *   - btshim 5, the chip boot: in H4, bluetoothd's "Booting chipset" (0x1004009f4) sends the XPC message
+ *     {kMsgId "RunBuiltinScript", kMsgArgs {script "boot"}} to com.apple.BlueTool through
+ *     xpc_connection_send_message_with_reply_sync (0x1003239c0) and waits for {result, manufacturer, firmware}
+ *     (reply handler 0x100400038: result 0 = booted; not a dictionary -> status 0xd5 "timed out booting the chip",
+ *     power init 0x100581558 retries). BlueTool 26.5.2 has no override script outside internal installs
+ *     (0x100014414), so it runs the iPhone12,3 builtin boot function of its firmwareList (BCM4378 PCIe): it prints
+ *     "Device not open yet, use 'device' to open it." (getChipset 0x100045064 before any device) and never answers:
+ *     its 30 s watchdog (0x100046abc) kills it, hence one BlueTool every ~31 s in bt4 and no transport ever opened.
+ *     btd has already booted the WCN3990 (rampatch + NVM + HCI_Reset), so libbtshim 5 answers every message sent
+ *     on a connection named "com.apple.BlueTool" itself: {result 0, manufacturer 'mura' (BlueTool's
+ *     getManufacturer fourcc for Murata, 0x6d757261), firmware BCM4378B1_..._PCIE_Hei_OS_MUR_...bin} (sync and
+ *     async variants interposed). bluetoothd then goes on to its power init, opens its HCI transport (H4 POSIX,
+ *     com.apple.uart.bluetooth -> btd) and sends its HCI init.
  * Every step is one "BT: shim[pid name]: ..." line on stderr; launchd points it at /dev/null, which kernel 0048 copies
  * to the console as "|bluetoothd| BT: shim..." / "|BlueTool| BT: shim..." when both names are in boot-arg sweetnull.
  */
@@ -42,7 +55,25 @@
 #include <termios.h>
 #include <unistd.h>
 #include <mach/mach.h>
+#include <dispatch/dispatch.h>
 #include <CoreFoundation/CoreFoundation.h>
+
+/* libxpc (prototypes of xpc/xpc.h and xpc/connection.h, C view: objects are opaque pointers) */
+typedef void *btshim_xpc_t;
+typedef void (^btshim_xpc_handler_t)(btshim_xpc_t);
+struct _xpc_type_s;
+extern const struct _xpc_type_s _xpc_type_dictionary;
+extern const struct _xpc_type_s *xpc_get_type(btshim_xpc_t object);
+extern btshim_xpc_t xpc_connection_send_message_with_reply_sync(btshim_xpc_t connection, btshim_xpc_t message);
+extern void xpc_connection_send_message_with_reply(btshim_xpc_t connection, btshim_xpc_t message,
+						   dispatch_queue_t replyq, btshim_xpc_handler_t handler);
+extern const char *xpc_connection_get_name(btshim_xpc_t connection);
+extern btshim_xpc_t xpc_dictionary_create(const char *const *keys, const btshim_xpc_t *values, size_t count);
+extern const char *xpc_dictionary_get_string(btshim_xpc_t xdict, const char *key);
+extern btshim_xpc_t xpc_dictionary_get_value(btshim_xpc_t xdict, const char *key);
+extern void xpc_dictionary_set_int64(btshim_xpc_t xdict, const char *key, int64_t value);
+extern void xpc_dictionary_set_string(btshim_xpc_t xdict, const char *key, const char *string);
+extern void xpc_release(btshim_xpc_t object);
 
 /* IOKit (no IOKit headers in the iPhoneOS SDK: prototypes of IOKitLib.h) */
 typedef mach_port_t btshim_io_object_t;
@@ -346,6 +377,60 @@ static kern_return_t my_IOObjectRelease(btshim_io_object_t o)
 }
 DYLD_INTERPOSE(my_IOObjectRelease, IOObjectRelease)
 
+/* ---- btshim 5: BlueTool's chip boot answered here (btd has booted the WCN3990 already) ---- */
+#define BTSHIM_BLUETOOL "com.apple.BlueTool"
+#define BTSHIM_FW "BCM4378B1_23.5.549.4090_PCIE_Hei_OS_MUR_20260107.bin" /* /usr/share/firmware/bluetooth, iPhone12,3 */
+#define BTSHIM_MANUF 0x6d757261LL /* 'mura': BlueTool getManufacturer() fourcc for a Murata module (0x100044754) */
+static int g_n_bluetool;
+
+static int is_bluetool(btshim_xpc_t c)
+{
+	const char *n = c ? xpc_connection_get_name(c) : NULL;
+	return n && strcmp(n, BTSHIM_BLUETOOL) == 0;
+}
+
+static btshim_xpc_t bluetool_reply(btshim_xpc_t msg, const char *how)
+{
+	const char *id = NULL, *script = NULL;
+	if (msg && xpc_get_type(msg) == &_xpc_type_dictionary) {
+		id = xpc_dictionary_get_string(msg, "kMsgId");
+		btshim_xpc_t a = xpc_dictionary_get_value(msg, "kMsgArgs");
+		if (a && xpc_get_type(a) == &_xpc_type_dictionary)
+			script = xpc_dictionary_get_string(a, "script");
+	}
+	btshim_xpc_t r = xpc_dictionary_create(NULL, NULL, 0);
+	xpc_dictionary_set_int64(r, "result", 0);
+	xpc_dictionary_set_int64(r, "manufacturer", BTSHIM_MANUF);
+	xpc_dictionary_set_string(r, "firmware", BTSHIM_FW);
+	if (g_n_bluetool++ < 16)
+		say("BlueTool %s \"%s\" (%s) answered here: result 0, manufacturer mura, firmware %s", id ? id : "(no kMsgId)",
+		    script ? script : "-", how, BTSHIM_FW);
+	return r;
+}
+
+static btshim_xpc_t my_xpc_connection_send_message_with_reply_sync(btshim_xpc_t c, btshim_xpc_t msg)
+{
+	if (is_bluetool(c))
+		return bluetool_reply(msg, "sync");
+	return xpc_connection_send_message_with_reply_sync(c, msg);
+}
+DYLD_INTERPOSE(my_xpc_connection_send_message_with_reply_sync, xpc_connection_send_message_with_reply_sync)
+
+static void my_xpc_connection_send_message_with_reply(btshim_xpc_t c, btshim_xpc_t msg, dispatch_queue_t q,
+						      btshim_xpc_handler_t h)
+{
+	if (!is_bluetool(c) || !h) {
+		xpc_connection_send_message_with_reply(c, msg, q, h);
+		return;
+	}
+	btshim_xpc_t r = bluetool_reply(msg, "async");
+	dispatch_async(q ? q : dispatch_get_global_queue(0, 0), ^{
+		h(r);
+		xpc_release(r);
+	});
+}
+DYLD_INTERPOSE(my_xpc_connection_send_message_with_reply, xpc_connection_send_message_with_reply)
+
 static int hexn(char c)
 {
 	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
@@ -399,6 +484,7 @@ __attribute__((constructor)) static void btshim_init(void)
 	}
 	if (!getenv("BT_HCI_TRANSPORT"))
 		setenv("BT_HCI_TRANSPORT", BTSHIM_TRANSPORT, 1);
-	say("btshim 4 loaded: address %s from %s, served as IORegistry local-mac-address%s ; BT_HCI_TRANSPORT=%s", addr,
+	say("btshim 5 loaded: address %s from %s, served as IORegistry local-mac-address%s ; BT_HCI_TRANSPORT=%s ; "
+	    "BlueTool boot answered here (result 0)", addr,
 	    from, envw, getenv("BT_HCI_TRANSPORT"));
 }
