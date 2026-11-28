@@ -1,0 +1,54 @@
+name: adspd-davinci
+
+# adspd for the Xiaomi Mi 9T "davinci" (SM7150): phone/adsp built with -DADSPD_BOARD_DAVINCI
+# (phone/adsp/build-davinci.sh -> phone/adsp/out/adspd-davinci). The RMX1931 adspd stays in userland.yml.
+on:
+  workflow_dispatch:
+  push:
+    branches: [davinci-son]
+    paths:
+      - "phone/adsp/**"
+      - "phone/audio/hot_audio.h"
+      - ".github/workflows/adspd-davinci.yml"
+
+concurrency:
+  group: adspd-davinci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        run: |
+          DEV_DIR=$(xcode-select -p 2>/dev/null || true)
+          if [ -z "$DEV_DIR" ] || [ ! -d "$DEV_DIR" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=/Applications/Xcode.app
+            sudo xcode-select -s "$XC"
+            DEV_DIR="$XC/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          chmod +x work/userland/bin/ios-cc
+
+      - name: Build adspd-davinci
+        run: |
+          sh phone/adsp/build-davinci.sh
+          file phone/adsp/out/adspd-davinci
+          strings phone/adsp/out/adspd-davinci | grep -F '/var/local/fw/adsp'
+          strings phone/adsp/out/adspd-davinci | grep -F 'davinciadsp=1'
+          strings phone/adsp/out/adspd-davinci | grep -F 'AUDIO: %s'
+          shasum -a 256 phone/adsp/out/adspd-davinci | tee phone/adsp/out/adspd-davinci.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: adspd-davinci
+          path: |
+            phone/adsp/out/adspd-davinci
+            phone/adsp/out/adspd-davinci.sha256
+          if-no-files-found: error

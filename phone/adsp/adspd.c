@@ -70,6 +70,26 @@ adsp_log(const char *fmt, ...)
 	line[n++] = '\n';
 	line[n] = '\0';
 	(void)write(STDOUT_FILENO, line, (size_t)n);
+#ifdef ADSPD_BOARD_DAVINCI
+	{
+		/* davinci: mirror the first 80 lines on /dev/console as "AUDIO: ..." (non-blocking: a slow
+		 * console drops lines instead of stalling the ADSP services), like wland's wlandcons. */
+		static int cons_fd = -2;
+		static unsigned cons_lines;
+		if (cons_fd == -2) {
+			cons_fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+		}
+		if (cons_fd >= 0 && cons_lines < 80u) {
+			char c[560];
+			const char *m = strstr(line, "adspd: ");
+			int k = snprintf(c, sizeof(c), "AUDIO: %s", m != NULL ? m + 7 : line);
+			if (k > 0) {
+				(void)write(cons_fd, c, (size_t)(k < (int)sizeof(c) ? k : (int)sizeof(c) - 1));
+			}
+			cons_lines++;
+		}
+	}
+#endif
 	if (!g_status.asm_stream_up || g_status.periods_written < 24u) {
 		(void)fsync(STDOUT_FILENO);
 	}
@@ -475,6 +495,10 @@ cmd_status(void)
 static int
 cmd_i2c_scan(void)
 {
+#ifdef ADSPD_BOARD_DAVINCI
+	fprintf(stderr, "adspd: i2c-scan uses RMX1931 TLMM pins: refused on davinci\n");
+	return 2;
+#endif
 	if (pm_open_dev() != 0) {
 		return 1;
 	}
@@ -668,6 +692,15 @@ run_daemon(bool is_auto, bool tone_only, unsigned tone_ms)
 			fprintf(stderr, "adspd: disabled via %s or sweetaudio=0\n", ADSP_OFF_PATH);
 			return 0;
 		}
+#ifdef ADSPD_BOARD_DAVINCI
+		if (strstr(bootargs, "davinciadsp=1") == NULL) {
+			/* KeepAlive job: idle instead of exiting, so launchd does not respawn us every 10 s */
+			fprintf(stderr, "adspd: davinci build idle (no davinciadsp=1 boot-arg)\n");
+			for (;;) {
+				pause();
+			}
+		}
+#endif
 		(void)rename(ADSP_LOG_PATH, ADSP_LOG_PATH ".prev");
 		if (freopen(ADSP_LOG_PATH, "a", stdout) != NULL) {
 			(void)dup2(fileno(stdout), STDERR_FILENO);
@@ -730,6 +763,33 @@ run_daemon(bool is_auto, bool tone_only, unsigned tone_ms)
 		return 0;
 	}
 
+#ifdef ADSPD_BOARD_DAVINCI
+	snprintf(g_status.state, sizeof(g_status.state), "q6core_probe");
+	adsp_status_write();
+	if (adsp_q6_core_probe() == 0) {
+		g_status.q6_core_ready = true;
+		snprintf(g_status.state, sizeof(g_status.state), "adsp_up_q6core_ready");
+	} else {
+		snprintf(g_status.last_error, sizeof(g_status.last_error), "Q6Core AVCS not ready");
+		snprintf(g_status.state, sizeof(g_status.state), "adsp_up_q6core_timeout");
+	}
+	adsp_log("davinci step 1 done: state=%s booted=%d smp2p_ready=%d ipcrtr=%d apr=%d q6core=%d pd_queries=%u tftp_reads=%u",
+	    g_status.state, g_status.adsp_booted ? 1 : 0, g_status.smp2p_ready ? 1 : 0,
+	    g_status.glink_ipcrtr_up ? 1 : 0, g_status.glink_apr_up ? 1 : 0, g_status.q6_core_ready ? 1 : 0,
+	    g_status.pd_queries, g_status.tftp_reads);
+	adsp_status_write();
+	/* keep serving GLINK/QRTR (pd-mapper, tftp) for the ADSP; no SMMU/TLMM/I2C on davinci yet */
+	(void)setpriority(PRIO_PROCESS, 0, 0);
+	last_status_ms = now_ms();
+	while (!g_stop_requested) {
+		(void)adsp_glink_poll(250);
+		if (now_ms() - last_status_ms >= 2000ULL) {
+			last_status_ms = now_ms();
+			adsp_status_write();
+		}
+	}
+	return 0;
+#endif
 	snprintf(g_status.state, sizeof(g_status.state), "q6_bringup");
 	adsp_status_write();
 	if (adsp_q6_bringup_playback() != 0) {

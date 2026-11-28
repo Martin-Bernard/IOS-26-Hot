@@ -1404,3 +1404,10 @@ adsp_q6_teardown(void)
 		g_status.afe_quat_rx_up = false;
 	}
 }
+
+/* davinci step 1: AVCS readiness only (no SMMU/AFE/amplifier). */
+int
+adsp_q6_core_probe(void)
+{
+	return q6core_wait_ready(15000);
+}

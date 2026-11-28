@@ -15,7 +15,12 @@
 #include "../audio/hot_audio.h"
 
 /* ---- File paths ---- */
+#ifdef ADSPD_BOARD_DAVINCI
+/* davinci: adsp.mdt/.bNN + adspr/adsps/adspua.jsn from the cust partition overlay (NON-HLOS.bin IMAGE/adsp*) */
+#define ADSP_FW_DIR                 "/var/local/fw/adsp"
+#else
 #define ADSP_FW_DIR                 "/var/local/fw/modem"
+#endif
 #define ADSP_LOG_PATH               "/var/local/adspd.log"
 #define ADSP_STATUS_PATH            "/var/local/adsp-status.json"
 #define ADSP_OFF_PATH               "/var/local/adspd.off"
@@ -24,8 +29,28 @@
 
 /* ---- SM8150 LPASS / ADSP hardware constants ---- */
 #define PAS_ADSP                    1u
+#ifdef ADSPD_BOARD_DAVINCI
+/*
+ * Xiaomi Mi 9T "davinci" (SM7150), values from the stock ROM device tree (davinci-miui.dts V12.1.4.0):
+ *   pil_adsp_region@95700000 size 0x2600000 (qcom,lpass@62400000 pas-id 1); adsp.mdt PT_LOADs are
+ *   relocatable, linked at 0x93c00000 and span exactly 0x2600000.
+ *   qcom,glink lpass: mboxes = <&apcs 24>; qcom,smp2p-adsp: qcom,ipc = <&apcs_ipc 0 26> (0x1a).
+ *   SMEM 0x86000000/0x200000, APCS IPC 0x17c0000c, AOSS QMP 0xc300000 (irq-mask 1), cmd-db 0xc3f000c,
+ *   TCSR mutex 0x1f40000 lock 3, lcx.lvl/lmx.lvl/cx.lvl: same as SM8150.
+ * XNU only manages the high DRAM bank on davinci; the PAS metadata goes to low RAM below 4 GiB
+ * (like Android's scm DMA buffer), in 0xC0000000..0xC4000000 (no DT reservation, under the GPU at
+ * 0xC4000000, wland at 0xE0000000).
+ * This build only boots the ADSP and opens GLINK IPCRTR + apr_audio_svc, then asks Q6Core for AVCS
+ * readiness: no SMMU, TLMM, I2C or amplifier access (those are SM8150/RMX1931 addresses).
+ */
+#define ADSP_CARVEOUT_PA            0x95700000ULL
+#define ADSP_CARVEOUT_SIZE          0x02600000ULL /* 38 MiB */
+#define ADSP_META_PA                0xC0100000ULL
+#define ADSP_META_MAX               0x00100000ULL
+#else
 #define ADSP_CARVEOUT_PA            0x9b200000ULL
 #define ADSP_CARVEOUT_SIZE          0x01e00000ULL /* 30 MiB */
+#endif
 
 /*
  * Uncached <4 GiB HLOS DRAM audio DMA pool at 0xC3800000 (56 MiB inside the
@@ -77,8 +102,13 @@
 
 #define APCS_IPC_PA                 0x17c0000cULL
 #define IPC_BIT_AOSS                0u
+#ifdef ADSPD_BOARD_DAVINCI
+#define IPC_BIT_ADSP_GLINK          24u  /* davinci: mboxes = <0x93 0x18> */
+#define IPC_BIT_ADSP_SMP2P          26u  /* davinci: qcom,ipc = <0x99 0x00 0x1a> */
+#else
 #define IPC_BIT_ADSP_GLINK          8u   /* mboxes = <&apss_shared 8> */
 #define IPC_BIT_ADSP_SMP2P          10u  /* qcom,ipc = <&apss_shared 0 10> */
+#endif
 
 #define SMP2P_ADSP_OUT_ITEM         429u /* master-kernel */
 #define SMP2P_ADSP_IN_ITEM          443u /* slave-kernel */
@@ -202,6 +232,7 @@ bool     adsp_apr_is_open(void);
 /* ---- Q6Core / Q6AFE / Q6ADM / Q6ASM / Q6Voice (adsp_q6.c) ---- */
 void     adsp_apr_rx(const uint8_t *data, uint32_t len);
 int      adsp_q6_bringup_playback(void);
+int      adsp_q6_core_probe(void);
 void     adsp_q6_tick(void);
 void     adsp_q6_play_tone_Start(unsigned duration_ms);
 bool     adsp_q6_tone_active(void);

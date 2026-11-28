@@ -1002,7 +1002,11 @@ adsp_pas_boot(void)
 		free(hseg);
 	}
 
+#ifdef ADSPD_BOARD_DAVINCI
+	meta_pa = meta_len <= ADSP_META_MAX ? ADSP_META_PA : 0;
+#else
 	meta_pa = pm_alloc(meta_len, 0x1000);
+#endif
 	if (meta_pa == 0) {
 		adsp_log("pas: pm_alloc(%zu) for metadata failed", meta_len);
 		free(meta);
@@ -1014,7 +1018,9 @@ adsp_pas_boot(void)
 	free(meta);
 
 	rc = pas_scm(1, 2ULL | (2ULL << 6), PAS_ADSP, meta_pa, 0, &r1); /* PAS_INIT_IMAGE */
+#ifndef ADSPD_BOARD_DAVINCI
 	(void)pm_free(meta_pa);
+#endif
 	adsp_log("pas: init_image (%zu B) -> rc=%lld r1=0x%llx",
 	    meta_len, (long long)rc, (unsigned long long)r1);
 	if (rc != 0 || r1 != 0) {
