@@ -17,6 +17,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <CoreLocation/CoreLocation.h>
+#import <objc/message.h>
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
@@ -35,6 +36,18 @@
 - (void)setLocationDeliveryBehavior:(unsigned char)behavior;
 - (void)setLocationRepeatBehavior:(unsigned char)behavior;
 @end
+
+/*
+ * -[NSXPCConnection initWithMachServiceName:options:] is marked unavailable on iOS in the SDK but exists in the
+ * runtime (iOS daemons use it): called through objc_msgSend. init returns self (+1, consuming the alloc): ARC's view
+ * (+0 result retained, `a` released) balances to one owner. NSXPCConnectionPrivileged = 1 << 12.
+ */
+static NSXPCConnection *mach_connection(NSString *name, NSUInteger options)
+{
+	id a = [NSXPCConnection alloc];
+	NSXPCConnection *(*f)(id, SEL, NSString *, NSUInteger) = (NSXPCConnection * (*)(id, SEL, NSString *, NSUInteger))objc_msgSend;
+	return f(a, NSSelectorFromString(@"initWithMachServiceName:options:"), name, options);
+}
 
 static NSXPCConnection *conn;
 static int started, lookup_privileged, connects, invalidations;
@@ -56,8 +69,7 @@ static id<CLSimulationLocationProtocol> proxy(void)
 {
 	if (!conn) {
 		connects++;
-		NSXPCConnectionOptions o = lookup_privileged ? NSXPCConnectionPrivileged : 0;
-		conn = [[NSXPCConnection alloc] initWithMachServiceName:@"com.apple.locationd.simulation" options:o];
+		conn = mach_connection(@"com.apple.locationd.simulation", lookup_privileged ? (NSUInteger)1 << 12 : 0);
 		NSXPCInterface *i = [NSXPCInterface interfaceWithProtocol:@protocol(CLSimulationLocationProtocol)];
 		NSSet *cls = [NSSet setWithObjects:[NSArray class], [CLLocation class], nil];
 		[i setClasses:cls forSelector:@selector(appendSimulatedLocations:) argumentIndex:0 ofReply:NO];
