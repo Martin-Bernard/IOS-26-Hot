@@ -78,6 +78,20 @@
  *     195.7.1.2) are checked word by word against the running code first; any difference -> left as is (bt10).
  *     Logged too (Settings only): available / powerState changes, setDeviceScanningEnabled:, the number of devices
  *     discovered by the pane (never their names or addresses).
+ *   - btshim 12, the Control Center button (bt11: Settings switch green, devices listed; the CC Bluetooth button is
+ *     -[CCUIBluetoothModuleViewController _currentState] (ControlCenterUI) = [[BluetoothManager sharedInstance]
+ *     bluetoothState], in SpringBoard, where the same failed -_attach leaves BluetoothManager nil). SpringBoard starts
+ *     at ~9 s, before btd: the cust's /private/var/local/inject.conf (read by the kernel at ~6.6 s, after the cust
+ *     overlay) adds "/private/var/local/lib/libbtsb.dylib SpringBoard", a byte copy of this library under another name
+ *     (btd's own entry, "libbtshim ... bluetoothd BlueTool Preferences", is only appended at ~44 s and skips itself
+ *     when "libbtshim" is already there). In SpringBoard: the -_attach completion of btshim 11, deferred until btd's
+ *     relay has served a client (/private/var/run/btshim-runs >= 1) + 8 s, -_attach returning YES with _available 1
+ *     meanwhile (what it does while MobileBluetooth's own delayed attach runs); os_log untouched, no served IOService;
+ *     lines go to stderr AND to /private/var/local/btshim-SpringBoard.log (sweetnull has no room for SpringBoard).
+ *     /private/var/local/btshim-nosb present -> nothing done in SpringBoard. Pairing path logged in Settings and
+ *     SpringBoard: bluetoothState changes, setPowered:, connectDevice:(withServices:), acceptSSP:forDevice:,
+ *     setDevicePairingEnabled:, cancelPairing and the names of BluetoothManager's notifications (never device names,
+ *     addresses or codes).
  * Every step is one "BT: shim[pid name]: ..." line on stderr; launchd points it at /dev/null, which kernel 0048 copies
  * to the console as "|bluetoothd| BT: shim..." / "|BlueTool| BT: shim..." when both names are in boot-arg sweetnull.
  */
@@ -90,6 +104,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <termios.h>
@@ -167,6 +184,9 @@ struct bt_sockaddr_ctl {
 
 static uint8_t g_mark[1024]; /* fd -> 1 = CTLIOCGINFO on a bluetooth uart control, 2 = connected to btd */
 static int g_pref; /* btshim 10: loaded into Preferences (Settings): os_log untouched, NanoRegistry answered */
+static int g_sb;   /* btshim 12: loaded into SpringBoard (Control Center button): BluetoothManager only */
+static int g_logfd = -1;
+static unsigned long g_logn;
 static struct termios g_tio;
 static int g_tio_set, g_n_access, g_n_sockopt;
 
@@ -186,6 +206,11 @@ static void say(const char *fmt, ...)
 		n = (int)sizeof(b) - 2;
 	b[n++] = '\n';
 	(void)write(2, b, (size_t)n);
+	/* btshim 12: SpringBoard is not in sweetnull: its lines also go to a file (128 KB per boot at most) */
+	if (g_logfd >= 0 && g_logn + (unsigned long)n <= 131072) {
+		g_logn += (unsigned long)n;
+		(void)write(g_logfd, b, (size_t)n);
+	}
 }
 
 static int marked(int fd)
@@ -359,7 +384,7 @@ static btshim_io_object_t my_IOServiceGetMatchingService(mach_port_t port, CFDic
 	if (ours)
 		g_btdict = NULL;
 	btshim_io_object_t r = IOServiceGetMatchingService(port, matching); /* consumes the dictionary */
-	if (!ours)
+	if (!ours || g_sb) /* btshim 12: SpringBoard gets no served service (only -_attach is completed there) */
 		return r;
 	if (r) {
 		say("IOServiceGetMatchingService(\"%s\") -> 0x%x : a real service exists, left as is", g_btname, r);
@@ -841,6 +866,57 @@ static int bm_session_attach(const char *name, const void *const *callbacks, voi
 	return 0;
 }
 
+/* btshim 12: SpringBoard creates BluetoothManager long before bluetoothd is on the relay (~50 s): the session is attached
+ * once btd's relay has served a client (/private/var/run/btshim-runs >= 1, kept by btd) and 8 s more have passed */
+struct sb_pending {
+	id self;
+	const void *const *cb;
+	dispatch_queue_t q;
+	int waited, armed;
+	char name[160];
+};
+
+static int relay_clients(void)
+{
+	int fd = open(BTSHIM_RUNS, O_RDONLY);
+	if (fd < 0)
+		return -1;
+	char b[16];
+	ssize_t n = read(fd, b, sizeof(b) - 1);
+	close(fd);
+	if (n <= 0)
+		return -1;
+	b[n] = 0;
+	return atoi(b);
+}
+
+static void sb_try_attach(void *ctx)
+{
+	struct sb_pending *p = ctx;
+	int n = relay_clients();
+	if (n < 1 && p->waited < 240) {
+		p->waited += 2;
+		if (p->waited == 2 || p->waited % 30 == 0)
+			say("-[BluetoothManager _attach] in SpringBoard: waiting for btd's relay to serve bluetoothd (%d s, "
+			    "clients %d)", p->waited, n);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2000000000LL), dispatch_get_global_queue(0x19, 0), p,
+				 sb_try_attach);
+		return;
+	}
+	if (!p->armed) {
+		p->armed = 1;
+		say("-[BluetoothManager _attach] in SpringBoard: relay clients %d after %d s: session attached in 8 s", n,
+		    p->waited);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 8000000000LL), dispatch_get_global_queue(0x19, 0), p,
+				 sb_try_attach);
+		return;
+	}
+	int r = bm_session_attach(p->name, p->cb, (void *)p->self, p->q, 0);
+	say("-[BluetoothManager _attach] in SpringBoard: session \"%s\" attached by libbtshim (deferred %d s) -> %s", p->name,
+	    p->waited + 8, r ? "allocation FAILED" : "0, _available 2 once bluetoothd answers");
+	free(p);
+}
+
 static bool my_bm_attach(id self, SEL cmd)
 {
 	bool r = ((bool (*)(id, SEL))g_bm_attach_orig)(self, cmd);
@@ -867,9 +943,24 @@ static bool my_bm_attach(id self, SEL cmd)
 	snprintf(name, sizeof(name), "%s-%u", bid, (unsigned)getpid());
 	dispatch_queue_t q = ((dispatch_queue_t(*)(id, SEL))objc_msgSend)((id)objc_getClass("BluetoothManager"),
 									   sel_registerName("sharedInstanceQueue"));
+	const void *const *cb = (const void *const *)((uintptr_t)C_BM_CB + g_bm_slide);
+	if (g_sb && relay_clients() < 1) {
+		struct sb_pending *p = calloc(1, sizeof(*p));
+		if (!p)
+			return r;
+		g_bm_tries++;
+		p->self = self, p->cb = cb, p->q = q ? q : dispatch_get_main_queue();
+		dispatch_retain(p->q);
+		strcpy(p->name, name);
+		*(int *)((char *)self + g_bm_off_avail) = 1;
+		say("-[BluetoothManager _attach]: BTSessionAttachWithQueue failed here (no marconi-bt / bluetooth IOService) "
+		    "-> YES with _available 1, session \"%s\" deferred until btd's relay serves bluetoothd (attempt %d, queue %s)",
+		    name, g_bm_tries, p->q == dispatch_get_main_queue() ? "main" : "other");
+		sb_try_attach(p);
+		return true;
+	}
 	int64_t delay = g_bm_tries ? (int64_t)(100000000LL << (g_bm_tries < 6 ? g_bm_tries : 6)) : 0; /* 0, 0.2 s .. 6.4 s */
 	g_bm_tries++;
-	const void *const *cb = (const void *const *)((uintptr_t)C_BM_CB + g_bm_slide);
 	if (bm_session_attach(name, cb, (void *)self, q, delay)) {
 		say("-[BluetoothManager _attach]: session allocation failed");
 		return r;
@@ -935,6 +1026,84 @@ static IMP imp_swap(Class c, const char *sel, IMP repl, int *ok)
 	return method_setImplementation(m, repl);
 }
 
+/* ---- btshim 12: the pairing path, logged (Settings and SpringBoard): method names, states, notification names,
+ * never a device name, address or code. Each wrapper passes x0..x3 through and returns x0 (void / BOOL / long). ---- */
+static IMP g_bm_state_orig, g_bm_setpow_orig, g_bm_conn_orig, g_bm_connsv_orig, g_bm_ssp_orig, g_bm_pairen_orig,
+	g_bm_cancel_orig, g_bm_post_orig;
+static long g_bm_last_state = -99;
+static volatile int g_n_pair, g_n_post;
+
+static long my_bm_bluetoothState(id self, SEL cmd)
+{
+	long r = ((long (*)(id, SEL))g_bm_state_orig)(self, cmd);
+	if (r != g_bm_last_state) {
+		g_bm_last_state = r;
+		if (__sync_add_and_fetch(&g_n_pair, 1) <= 60)
+			say("[BluetoothManager bluetoothState] -> %ld (Control Center button state ; available %d, powerState %d)",
+			    r, g_bm_last_avail, g_bm_last_power);
+	}
+	return r;
+}
+
+static long my_bm_setPowered(id self, SEL cmd, long on)
+{
+	long r = ((long (*)(id, SEL, long))g_bm_setpow_orig)(self, cmd, on);
+	if (__sync_add_and_fetch(&g_n_pair, 1) <= 60)
+		say("[BluetoothManager setPowered:%s] -> %ld (a tap on a Bluetooth switch or button)", (on & 1) ? "YES" : "NO",
+		    r & 0xff);
+	return r;
+}
+
+static long my_bm_connectDevice(id self, SEL cmd, id dev)
+{
+	if (__sync_add_and_fetch(&g_n_pair, 1) <= 60)
+		say("[BluetoothManager connectDevice:] (a tap on a device: connection / pairing asked ; device not named here)");
+	return ((long (*)(id, SEL, id))g_bm_conn_orig)(self, cmd, dev);
+}
+
+static long my_bm_connectDeviceSv(id self, SEL cmd, id dev, long sv)
+{
+	if (__sync_add_and_fetch(&g_n_pair, 1) <= 60)
+		say("[BluetoothManager connectDevice:withServices:0x%lx] (connection asked)", (unsigned long)(sv & 0xffffffff));
+	return ((long (*)(id, SEL, id, long))g_bm_connsv_orig)(self, cmd, dev, sv);
+}
+
+static long my_bm_acceptSSP(id self, SEL cmd, long code, id dev)
+{
+	if (__sync_add_and_fetch(&g_n_pair, 1) <= 60)
+		say("[BluetoothManager acceptSSP:%ld forDevice:] (Secure Simple Pairing answered: 0 = accepted)", code);
+	return ((long (*)(id, SEL, long, id))g_bm_ssp_orig)(self, cmd, code, dev);
+}
+
+static long my_bm_setPairingEnabled(id self, SEL cmd, long on)
+{
+	if (__sync_add_and_fetch(&g_n_pair, 1) <= 60)
+		say("[BluetoothManager setDevicePairingEnabled:%s] (pairing agent)", (on & 1) ? "YES" : "NO");
+	return ((long (*)(id, SEL, long))g_bm_pairen_orig)(self, cmd, on);
+}
+
+static long my_bm_cancelPairing(id self, SEL cmd)
+{
+	if (__sync_add_and_fetch(&g_n_pair, 1) <= 60)
+		say("[BluetoothManager cancelPairing]");
+	return ((long (*)(id, SEL))g_bm_cancel_orig)(self, cmd);
+}
+
+static long my_bm_postNotification(id self, SEL cmd, id name)
+{
+	char n[96];
+	n[0] = 0;
+	if (name && ((bool (*)(id, SEL, Class))objc_msgSend)(name, sel_registerName("isKindOfClass:"),
+							      (Class)objc_getClass("NSString")))
+		CFStringGetCString((CFStringRef)name, n, sizeof(n), kCFStringEncodingUTF8);
+	/* scanning floods BluetoothDeviceDiscoveredNotification: 3 of them, then only the others */
+	static volatile int ndisc;
+	int disc = strstr(n, "Discovered") != NULL;
+	if ((!disc || __sync_add_and_fetch(&ndisc, 1) <= 3) && __sync_add_and_fetch(&g_n_post, 1) <= 120)
+		say("BluetoothManager notification %s", n[0] ? n : "(not a string)");
+	return ((long (*)(id, SEL, id))g_bm_post_orig)(self, cmd, name);
+}
+
 static int bm_patch(const char *how)
 {
 	if (g_bm_done)
@@ -950,9 +1119,18 @@ static int bm_patch(const char *how)
 	g_bm_avail_orig = imp_swap(c, "available", (IMP)my_bm_available, &ok);
 	g_bm_power_orig = imp_swap(c, "powerState", (IMP)my_bm_powerState, &ok);
 	g_bm_scan_orig = imp_swap(c, "setDeviceScanningEnabled:", (IMP)my_bm_setScan, &ok);
+	int ok2 = 1;
+	g_bm_state_orig = imp_swap(c, "bluetoothState", (IMP)my_bm_bluetoothState, &ok2);
+	g_bm_setpow_orig = imp_swap(c, "setPowered:", (IMP)my_bm_setPowered, &ok2);
+	g_bm_conn_orig = imp_swap(c, "connectDevice:", (IMP)my_bm_connectDevice, &ok2);
+	g_bm_connsv_orig = imp_swap(c, "connectDevice:withServices:", (IMP)my_bm_connectDeviceSv, &ok2);
+	g_bm_ssp_orig = imp_swap(c, "acceptSSP:forDevice:", (IMP)my_bm_acceptSSP, &ok2);
+	g_bm_pairen_orig = imp_swap(c, "setDevicePairingEnabled:", (IMP)my_bm_setPairingEnabled, &ok2);
+	g_bm_cancel_orig = imp_swap(c, "cancelPairing", (IMP)my_bm_cancelPairing, &ok2);
+	g_bm_post_orig = imp_swap(c, "_postNotification:", (IMP)my_bm_postNotification, &ok2);
 	say("BluetoothManager answered here (%s): -_attach completed by libbtshim when MobileBluetooth fails, available / "
-	    "powerState / setDeviceScanningEnabled: logged%s ; _available ivar at 0x%lx",
-	    how, ok ? "" : " (a method is MISSING)", (unsigned long)g_bm_off_avail);
+	    "powerState / setDeviceScanningEnabled: logged%s ; _available ivar at 0x%lx ; pairing path logged%s",
+	    how, ok ? "" : " (a method is MISSING)", (unsigned long)g_bm_off_avail, ok2 ? "" : " (a pairing method is MISSING)");
 	if (g_bm_attach_orig)
 		(void)bm_check(); /* logs a layout mismatch now, before the pane opens */
 	return 1;
@@ -1001,10 +1179,48 @@ static void pref_init(void)
 	if (hb)
 		bm_patch("BluetoothManager loaded by libbtshim");
 	_dyld_register_func_for_add_image(pref_add_image);
-	say("btshim 11 loaded in Settings: NanoRegistry %s ; BluetoothManager %s ; \"bluetooth\" IOService served for "
+	say("btshim 12 loaded in Settings: NanoRegistry %s ; BluetoothManager %s ; \"bluetooth\" IOService served for "
 	    "BluetoothManager ; os_log untouched",
 	    g_nr_done ? "answered" : (h ? "loaded, class missing: waiting" : "not loaded yet: waiting"),
 	    g_bm_done ? "attach completed here" : (hb ? "loaded, class missing: waiting" : "not loaded yet: waiting"));
+}
+
+/* btshim 12: SpringBoard (Control Center Bluetooth button) -- BluetoothManager only */
+static void sb_add_image(const struct mach_header *mh, intptr_t slide)
+{
+	if (!g_bm_done)
+		bm_patch("when BluetoothManager was loaded");
+}
+
+static void sb_init(void)
+{
+	g_pref = 1; /* os_log untouched, as in Settings */
+	g_sb = 1;
+	if (access("/private/var/local/btshim-nosb", F_OK) == 0) {
+		say("btshim 12 in SpringBoard: /private/var/local/btshim-nosb present: nothing done");
+		return;
+	}
+	/* own log file, emptied at the first SpringBoard of each boot (file older than the boot) */
+	const char *lp = "/private/var/local/btshim-SpringBoard.log";
+	struct timeval bt;
+	size_t bl = sizeof(bt);
+	int fresh = 0;
+	struct stat st;
+	if (sysctlbyname("kern.boottime", &bt, &bl, NULL, 0) == 0 && stat(lp, &st) == 0 && st.st_mtime < bt.tv_sec)
+		fresh = 1;
+	g_logfd = open(lp, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | (fresh ? O_TRUNC : 0), 0666);
+	if (g_logfd < 0)
+		g_logfd = open("/private/var/mobile/Library/Logs/btshim-SpringBoard.log",
+			       O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | (fresh ? O_TRUNC : 0), 0666);
+	void *hb = dlopen("/System/Library/PrivateFrameworks/BluetoothManager.framework/BluetoothManager",
+			  RTLD_NOW | RTLD_GLOBAL);
+	if (hb)
+		bm_patch("BluetoothManager loaded by libbtshim");
+	_dyld_register_func_for_add_image(sb_add_image);
+	say("btshim 12 loaded in SpringBoard (Control Center button): BluetoothManager %s ; -_attach deferred until btd's "
+	    "relay serves bluetoothd ; os_log untouched, no served IOService ; relay clients now %d ; log file %s",
+	    g_bm_done ? "attach completed here" : (hb ? "loaded, class missing: waiting" : "not loaded yet: waiting"),
+	    relay_clients(), g_logfd >= 0 ? "open" : "NOT open (stderr only)");
 }
 
 __attribute__((constructor)) static void btshim_init(void)
@@ -1036,6 +1252,11 @@ __attribute__((constructor)) static void btshim_init(void)
 		pref_init();
 		return;
 	}
+	/* btshim 12: in SpringBoard (inserted as libbtsb.dylib by the cust's inject.conf), BluetoothManager only */
+	if (strcmp(getprogname(), "SpringBoard") == 0) {
+		sb_init();
+		return;
+	}
 	/* release bluetoothd clears an address read from BT_DEVICE_ADDRESS (see the header): never leave it set */
 	const char *env = getenv("BT_DEVICE_ADDRESS");
 	char envw[64];
@@ -1048,7 +1269,7 @@ __attribute__((constructor)) static void btshim_init(void)
 		setenv("BT_HCI_TRANSPORT", BTSHIM_TRANSPORT, 1);
 	if (strcmp(getprogname(), "bluetoothd") == 0)
 		count_runs();
-	say("btshim 11 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit + abort traced, "
+	say("btshim 12 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit + abort traced, "
 	    "os_log budget per format (6 / 300 lines, 4000 in all)",
 	    addr, from, envw, getenv("BT_HCI_TRANSPORT"), g_runs);
 }

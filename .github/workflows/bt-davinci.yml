@@ -1,10 +1,10 @@
 name: bt-davinci
 
-# btd 10 + libbtshim 11 for the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990): phone/bt/build-davinci.sh -> phone/bt/out/.
+# btd 12 + libbtshim 12 for the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990): phone/bt/build-davinci.sh -> phone/bt/out/.
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-bt]
+    branches: [davinci-bt, davinci-bt12]
     paths:
       - "phone/bt/**"
       - ".github/workflows/bt-davinci.yml"
@@ -46,7 +46,12 @@ jobs:
           nm -m $B | head -40 || true
           otool -L $B
           echo "imported symbols:"; nm -u $B | tee phone/bt/out/btd.imports
-          strings $B | grep -F 'btd davinci 10 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 10 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcodes renvoyes, scan LE Broadcom traduit, libbtshim dans Reglages)'
+          strings $B | grep -F 'btd davinci 12 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 12 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcodes renvoyes, scan LE Broadcom traduit, libbtshim dans Reglages, boucle ACL, appairage journalise sans adresse)'
+          strings $B | grep -F 'BOUCLE ACL : Write_Loopback_Mode -> statut '
+          strings $B | grep -F 'CHEMIN ACL OK dans les deux sens (paquets de 1000 o)'
+          strings $B | grep -F 'APPAIRAGE : CLE DE LIEN RECUE (type '
+          strings $B | grep -F ' [adresse masquee]'
+          strings $B | grep -xF 'davincibtlb'
           strings $B | grep -F '/private/var/local/lib/libbtshim.dylib bluetoothd BlueTool Preferences'
           strings $B | grep -F 'sous-opcode 0xFCE9/0xFD23/0xFE2C/0xFE6E renvoye, scan Broadcom 0xFE37/0xFE29 traduit en scan LE standard pour la puce (btd 9)'
           strings $B | grep -F 'SCAN : scan LE ACTIVE sur la puce (0xFE29 de bluetoothd traduit par btd)'
@@ -65,8 +70,14 @@ jobs:
           otool -l $L | grep -B2 -A6 '__interpose'
           echo "libbtshim imports:"; nm -u $L | tee phone/bt/out/libbtshim.imports
           for s in _access _close _connect _getsockopt _ioctl _setsockopt _dup2 _setenv _unsetenv _IOServiceNameMatching _IOServiceGetMatchingService _IORegistryEntrySearchCFProperty _IORegistryEntryCreateCFProperty _IORegistryGetRootEntry _IOObjectRelease _CFDataCreate _xpc_connection_send_message_with_reply_sync _xpc_connection_send_message_with_reply _xpc_connection_get_name _xpc_dictionary_create _xpc_dictionary_set_int64 _xpc_dictionary_set_string _xpc_get_type _dispatch_async __os_log_impl __os_log_error_impl __os_log_fault_impl __exit _exit _abort _abort_with_payload __dyld_get_image_vmaddr_slide _pthread_get_stackaddr_np; do grep -qx "$s" phone/bt/out/libbtshim.imports || { echo "missing import $s"; exit 1; }; done
-          strings $L | grep -F 'btshim 11 loaded: address'
-          strings $L | grep -F 'btshim 11 loaded in Settings'
+          strings $L | grep -F 'btshim 12 loaded: address'
+          strings $L | grep -F 'btshim 12 loaded in Settings'
+          strings $L | grep -F 'btshim 12 loaded in SpringBoard (Control Center button)'
+          strings $L | grep -xF '/private/var/local/btshim-SpringBoard.log'
+          strings $L | grep -xF '/private/var/local/btshim-nosb'
+          strings $L | grep -xF '_postNotification:'
+          strings $L | grep -xF 'acceptSSP:forDevice:'
+          strings $L | grep -F 'deferred until btd'
           strings $L | grep -F 'attached by libbtshim (attempt'
           strings $L | grep -xF 'BTSessionAttachWithQueue'
           strings $L | grep -xF '/System/Library/PrivateFrameworks/BluetoothManager.framework/BluetoothManager'

@@ -42,7 +42,14 @@
  *  11. (version 10) also inserts libbtshim into Preferences (Settings): there libbtshim 10 only answers
  *      -[NRPairedDeviceRegistry isPaired] (nanoregistryd is not in our launchd.plist, the Bluetooth pane waited for
  *      it forever on the main thread: bt9) and serves the absent "bluetooth" IOService for BluetoothManager.
- * Boot-args: davincibt=0 (do nothing), davincibtdelay=N (seconds before starting, default 30),
+ *  12. (version 12) checks the ACL data path before the relay (controller local loopback, Write_Loopback_Mode: 6
+ *      packets one by one then 6 in a burst, 1000 and 27 bytes, compared byte for byte, then HCI_Reset): bt11 never
+ *      carried ACL data, and pairing, L2CAP, SDP and A2DP all ride on it. Connection and pairing events and commands
+ *      are logged by name (CONNEXION / APPAIRAGE lines, ACL bytes, NOCP, SSP, keys, encryption in the 10 s summary)
+ *      WITHOUT the peer's BD address, name, link key, PIN, passkey or numeric value (par_policy, pair_event); the
+ *      Remote_Name_Request parameters and Remote_Name_Request_Complete are no longer dumped either.
+ * Boot-args: davincibt=0 (do nothing), davincibtdelay=N (seconds before starting, default 30), davincibtlb=0 (no
+ * ACL loopback check),
  * davincibtrelay=0 (stop after stage 1, as btd 2), davincibtaddr=aa:bb:cc:dd:ee:ff (BD_ADDR to set),
  * davincibtfw=0 (never download the firmware), davincibtflow=0 (CTS ignored, stays at 115200),
  * davincibtbaud=N (operating speed: 115200, 921600, 1000000, 2000000, 3000000 = default, 3200000).
@@ -772,6 +779,31 @@ static void rx_drop(unsigned n)
 	g_rxn -= n;
 }
 
+/* btd 12: ACL path check (controller local loopback, before the relay): looped packets counted and compared */
+static u16 g_lb_h;                 /* ACL handle of the loopback connection while the check runs, else 0 */
+static u32 g_lb_rx, g_lb_bad, g_lb_bytes;
+static u8 g_lbp[5 + 1000];
+
+static u32 lb_len(u8 i)
+{
+	return i < 4 ? 1000u : 27u;
+}
+
+static void lb_check(const u8 *p, u32 len)
+{
+	g_lb_rx++;
+	g_lb_bytes += len;
+	if (!len || p[0] > 11 || len != lb_len((u8)(p[0] % 6))) {
+		g_lb_bad++;
+		return;
+	}
+	for (u32 k = 1; k < len; k++)
+		if (p[k] != (u8)(p[0] * 7u + k)) {
+			g_lb_bad++;
+			return;
+		}
+}
+
 /* H4 framer: 1 = one event in ev (ev[0] = code, ev[1] = length, ev[2..] = parameters), 0 = nothing complete.
  * ACL (0x02: handle 2, length 2), SCO (0x03: handle 2, length 1) and ISO (0x05) packets are skipped whole:
  * after HCI_Reset the WCN3990 sends its debug log as ACL packets on handle 0x2EDC (hci_qca.c QCA_DEBUG_HANDLE).
@@ -799,6 +831,14 @@ static int h4_next(u8 *ev)
 			u32 h = g_rx[1] | (u32)g_rx[2] << 8, len = g_rx[3] | (u32)g_rx[4] << 8;
 			if (t == 0x05)
 				len &= 0x3fff;
+			/* btd 12: during the loopback check, the looped ACL packets are kept whole and compared */
+			if (t == 0x02 && g_lb_h && (h & 0x0fff) == g_lb_h && 5 + len <= sizeof(g_rx)) {
+				if (g_rxn < 5 + len)
+					return 0;
+				lb_check(g_rx + 5, len);
+				rx_drop(5 + len);
+				continue;
+			}
 			if ((h & 0x0fff) == 0x0edc) {
 				if (!g_dbg) {
 					lbegin();
@@ -1459,6 +1499,7 @@ static u32 g_n_cmd, g_n_fake, g_n_fwd, g_n_evt, g_n_aclin, g_n_aclout, g_n_drop,
  * The relay sets the bit in the Read_Local_Supported_Commands answer and answers 0x0C5B itself. */
 static int g_sc18 = -1;
 static u32 g_n_inq, g_n_inqres, g_n_lescan, g_n_leadv, g_n_conn;
+static u32 g_b_aclin, g_b_aclout, g_n_nocp, g_n_pairev, g_n_disc, g_n_encon, g_n_spok, g_n_lkey; /* btd 12 */
 static u8 g_scan_on;
 
 static int log_budget(u16 op)
@@ -1483,7 +1524,40 @@ static const struct opname k_ops[] = {
 	{ 0x0401, "Inquiry" },
 	{ 0x0402, "Inquiry_Cancel" },
 	{ 0x0405, "Create_Connection" },
+	{ 0x0406, "Disconnect" },
+	{ 0x0408, "Create_Connection_Cancel" },
+	{ 0x0409, "Accept_Connection_Request" },
+	{ 0x040a, "Reject_Connection_Request" },
+	{ 0x040b, "Link_Key_Request_Reply" },
+	{ 0x040c, "Link_Key_Request_Neg_Reply" },
+	{ 0x040d, "PIN_Code_Request_Reply" },
+	{ 0x040e, "PIN_Code_Request_Neg_Reply" },
+	{ 0x0411, "Authentication_Requested" },
+	{ 0x0413, "Set_Connection_Encryption" },
 	{ 0x0419, "Remote_Name_Request" },
+	{ 0x041b, "Read_Remote_Features" },
+	{ 0x041c, "Read_Remote_Ext_Features" },
+	{ 0x041d, "Read_Remote_Version" },
+	{ 0x0428, "Setup_Synchronous_Connection" },
+	{ 0x0429, "Accept_Synchronous_Connection" },
+	{ 0x042b, "IO_Capability_Request_Reply" },
+	{ 0x042c, "User_Confirmation_Reply" },
+	{ 0x042d, "User_Confirmation_Neg_Reply" },
+	{ 0x0434, "IO_Capability_Request_Neg_Reply" },
+	{ 0x0803, "Sniff_Mode" },
+	{ 0x0804, "Exit_Sniff_Mode" },
+	{ 0x080b, "Switch_Role" },
+	{ 0x080d, "Write_Link_Policy_Settings" },
+	{ 0x080f, "Write_Default_Link_Policy" },
+	{ 0x0811, "Sniff_Subrating" },
+	{ 0x0c0d, "Read_Stored_Link_Key" },
+	{ 0x0c12, "Delete_Stored_Link_Key" },
+	{ 0x0c37, "Write_Link_Supervision_Timeout" },
+	{ 0x1802, "Write_Loopback_Mode" },
+	{ 0x200d, "LE_Create_Connection" },
+	{ 0x2019, "LE_Enable_Encryption" },
+	{ 0x201a, "LE_LTK_Request_Reply" },
+	{ 0x2043, "LE_Ext_Create_Connection" },
 	{ 0x0c01, "Set_Event_Mask" },
 	{ 0x0c03, "HCI_Reset" },
 	{ 0x0c05, "Set_Event_Filter" },
@@ -1527,6 +1601,56 @@ static const struct opname k_ops[] = {
 	{ 0x2074, "LE_Set_Host_Feature" },
 	{ 0x207d, "LE_Set_Default_Subrate" },
 };
+
+/* btd 12: what a command log may show of its parameters. 2 = nothing (keys, PIN, passkey, OOB data, peer addresses of
+ * LE connections and lists), 1 = the first 6 bytes (a peer BD address) masked, 0 = as is. No address, name or key of a
+ * device around the phone goes to the journal. */
+static int par_policy(u16 op)
+{
+	if (op == 0x040b || op == 0x040d || op == 0x042e || op == 0x0430 || op == 0x0c11 || op == 0x2019 || op == 0x201a ||
+	    op == 0x200d || op == 0x2043 || op == 0x2011 || op == 0x2012 || op == 0x2027 || op == 0x2028 || op == 0x205d ||
+	    op == 0x2044 || op == 0x2045)
+		return 2;
+	if ((op >= 0x0405 && op <= 0x040a) || op == 0x040c || op == 0x040e || op == 0x0419 || op == 0x041a ||
+	    op == 0x0429 || op == 0x042a || op == 0x042b || op == 0x042c || op == 0x042d || op == 0x042f || op == 0x0433 ||
+	    op == 0x0434 || op == 0x0c0d || op == 0x0c12)
+		return op == 0x0406 ? 0 : 1; /* Disconnect = handle + reason */
+	return 0;
+}
+
+static void lpar(const u8 *par, unsigned plen, u16 op)
+{
+	int pol = par_policy(op);
+	if (pol == 2) {
+		ls(" : masque");
+		return;
+	}
+	ls(" :");
+	unsigned k = 0;
+	if (pol == 1) {
+		ls(" [adresse masquee]");
+		k = plen < 6 ? plen : 6;
+	}
+	unsigned n = plen < 12 ? plen : 12;
+	if (k < n)
+		lbytes(par + k, n - k);
+}
+
+static u16 g_pev_code[48];
+static u8 g_pev_n[48];
+static int pair_budget(u8 code)
+{
+	for (unsigned i = 0; i < 48; i++) {
+		if (g_pev_n[i] && g_pev_code[i] == code)
+			return g_pev_n[i] < 24 ? ++g_pev_n[i] : 0;
+		if (!g_pev_n[i]) {
+			g_pev_code[i] = code;
+			g_pev_n[i] = 1;
+			return 1;
+		}
+	}
+	return 0;
+}
 
 static void lop(u16 op)
 {
@@ -1894,6 +2018,190 @@ static int relay_next(unsigned *n)
 	}
 }
 
+/* btd 12: connection and pairing events, named, without the peer's address, name, key or numeric value */
+static const char *hci_err(u8 st)
+{
+	return st == 0x00 ? "ok" : st == 0x04 ? "page timeout : appareil absent ou pas en appairage" : st == 0x05 ? "echec d authentification" :
+	       st == 0x06 ? "cle absente (PIN or key missing)" : st == 0x08 ? "delai de connexion depasse" : st == 0x0b ? "connexion deja la" :
+	       st == 0x0c ? "commande refusee" : st == 0x0d ? "refus : ressources" : st == 0x0e ? "refus : securite" :
+	       st == 0x0f ? "refus : adresse" : st == 0x13 ? "fin par l autre appareil" : st == 0x16 ? "fin par l hote" :
+	       st == 0x18 ? "appairage refuse" : st == 0x1a ? "fonction distante absente" : st == 0x22 ? "delai LMP depasse" :
+	       st == 0x23 ? "transaction LMP en collision" : st == 0x25 ? "chiffrement refuse" : st == 0x29 ? "appairage avec cle d unite refuse" :
+	       st == 0x2f ? "securite insuffisante" : st == 0x3d ? "echec de controle d integrite (MIC)" : "voir la table des erreurs HCI";
+}
+
+static void pair_line(const char *what, int st, int h)
+{
+	lbegin();
+	ls(what);
+	if (h >= 0) {
+		ls(" poignee ");
+		lx((u32)h, 4);
+	}
+	if (st >= 0) {
+		ls(" statut ");
+		lx((u32)st, 2);
+		ls(" (");
+		ls(hci_err((u8)st));
+		ls(")");
+	}
+	lend();
+}
+
+/* 1 = event handled here (logged or counted), 0 = not a connection / pairing event */
+static int pair_event(const u8 *p, unsigned n)
+{
+	u8 code = p[1];
+	const u8 *e = p + 3; /* parameters */
+	unsigned el = n > 3 ? n - 3 : 0;
+	int hd = el >= 3 ? (int)((e[1] | (u32)e[2] << 8) & 0x0fff) : -1;
+	if (code == 0x13) { /* Number Of Completed Packets: counted only */
+		for (unsigned k = 0; el >= 1 && k < e[0] && 1 + 4 * k + 3 < el; k++)
+			g_n_nocp += e[1 + 4 * k + 2] | (u32)e[1 + 4 * k + 3] << 8;
+		return 1;
+	}
+	if (code != 0x03 && code != 0x04 && code != 0x05 && code != 0x06 && code != 0x07 && code != 0x08 && code != 0x0b &&
+	    code != 0x0c && code != 0x12 && code != 0x14 && code != 0x16 && code != 0x17 && code != 0x18 && code != 0x23 &&
+	    code != 0x2c && code != 0x30 && code != 0x31 && code != 0x32 && code != 0x33 && code != 0x34 && code != 0x36 &&
+	    code != 0x3d && code != 0x59 && code != 0x15 && code != 0x20 && code != 0x35 && code != 0x3b && code != 0x3c &&
+	    !(code == 0x3e && el >= 1 && (e[0] == 0x01 || e[0] == 0x0a || e[0] == 0x05)))
+		return 0;
+	g_n_pairev++;
+	if (code == 0x03 && el >= 11) {
+		g_n_conn++;
+	} else if (code == 0x05) {
+		g_n_disc++;
+	} else if ((code == 0x08 || code == 0x59) && el >= 4 && !e[0] && e[3]) {
+		g_n_encon++;
+	} else if (code == 0x36 && el >= 1 && !e[0]) {
+		g_n_spok++;
+	} else if (code == 0x18) {
+		g_n_lkey++;
+	}
+	if (!pair_budget(code))
+		return 1;
+	if (code == 0x03 && el >= 11) {
+		lbegin();
+		ls(e[0] ? "CONNEXION : connexion classique ECHOUEE" : "CONNEXION : connexion classique etablie");
+		ls(" (poignee ");
+		lx(hd, 4);
+		ls(e[9] == 1 ? ", ACL" : e[9] == 0 ? ", SCO" : ", lien ?");
+		ls(", chiffrement ");
+		ld(e[10]);
+		ls(") statut ");
+		lx(e[0], 2);
+		ls(" (");
+		ls(hci_err(e[0]));
+		ls(")");
+		lend();
+	} else if (code == 0x04 && el >= 10) {
+		lbegin();
+		ls("CONNEXION : demande entrante d un appareil (classe ");
+		lx(e[6] | (u32)e[7] << 8 | (u32)e[8] << 16, 6);
+		ls(e[9] == 1 ? ", ACL)" : ", synchrone)");
+		lend();
+	} else if (code == 0x05 && el >= 4) {
+		lbegin();
+		ls("CONNEXION : deconnexion poignee ");
+		lx(hd, 4);
+		ls(" statut ");
+		lx(e[0], 2);
+		ls(" raison ");
+		lx(e[3], 2);
+		ls(" (");
+		ls(hci_err(e[3]));
+		ls(")");
+		lend();
+	} else if (code == 0x06) {
+		pair_line("APPAIRAGE : authentification terminee", el ? e[0] : -1, hd);
+	} else if (code == 0x07) {
+		pair_line("CONNEXION : nom distant recu (non journalise)", el ? e[0] : -1, -1);
+	} else if (code == 0x08 || code == 0x59) {
+		lbegin();
+		ls("APPAIRAGE : chiffrement ");
+		ls(el >= 4 && e[3] ? "ACTIF" : "coupe");
+		ls(" poignee ");
+		lx(hd, 4);
+		ls(" statut ");
+		lx(el ? e[0] : 0xff, 2);
+		if (code == 0x59 && el >= 5) {
+			ls(" taille de cle ");
+			ld(e[4]);
+		}
+		lend();
+	} else if (code == 0x0b) {
+		pair_line("CONNEXION : fonctions distantes lues", el ? e[0] : -1, hd);
+	} else if (code == 0x0c) {
+		pair_line("CONNEXION : version distante lue", el ? e[0] : -1, hd);
+	} else if (code == 0x12 && el >= 8) {
+		lbegin();
+		ls("CONNEXION : changement de role -> ");
+		ls(e[7] ? "esclave (peripherique)" : "maitre (central)");
+		ls(" statut ");
+		lx(e[0], 2);
+		lend();
+	} else if (code == 0x14 && el >= 6) {
+		lbegin();
+		ls("CONNEXION : mode poignee ");
+		lx(hd, 4);
+		ls(e[3] == 0 ? " actif" : e[3] == 2 ? " veille (sniff)" : " autre");
+		ls(" statut ");
+		lx(e[0], 2);
+		lend();
+	} else if (code == 0x16) {
+		say("APPAIRAGE : code PIN demande (appareil sans appairage simple)");
+	} else if (code == 0x17) {
+		say("APPAIRAGE : cle de lien demandee par la puce (bluetoothd repond : cle connue ou non)");
+	} else if (code == 0x18) {
+		lbegin();
+		ls("APPAIRAGE : CLE DE LIEN RECUE (type ");
+		ld(el >= 23 ? e[22] : -1);
+		ls(", cle non journalisee) : appareil appaire");
+		lend();
+	} else if (code == 0x23) {
+		pair_line("CONNEXION : fonctions etendues distantes lues", el ? e[0] : -1, hd);
+	} else if (code == 0x2c) {
+		pair_line("CONNEXION : liaison audio synchrone (SCO/eSCO)", el ? e[0] : -1, hd);
+	} else if (code == 0x30) {
+		pair_line("APPAIRAGE : cle de chiffrement renouvelee", el ? e[0] : -1, hd);
+	} else if (code == 0x31) {
+		say("APPAIRAGE : capacites d entree/sortie demandees (appairage simple SSP commence)");
+	} else if (code == 0x32 && el >= 9) {
+		lbegin();
+		ls("APPAIRAGE : capacites de l autre appareil : E/S ");
+		ld(e[6]);
+		ls(e[6] == 0 ? " (affichage seul)" : e[6] == 1 ? " (affichage oui/non)" : e[6] == 2 ? " (clavier)" : e[6] == 3 ? " (rien : Just Works)" : "");
+		ls(", OOB ");
+		ld(e[7]);
+		ls(", exigences ");
+		lx(e[8], 2);
+		lend();
+	} else if (code == 0x33) {
+		say("APPAIRAGE : confirmation demandee (valeur a 6 chiffres non journalisee ; Just Works = acceptee par bluetoothd)");
+	} else if (code == 0x34) {
+		say("APPAIRAGE : code a saisir demande (clavier)");
+	} else if (code == 0x36) {
+		pair_line("APPAIRAGE : appairage simple termine", el ? e[0] : -1, -1);
+	} else if (code == 0x3d) {
+		say("CONNEXION : fonctions de l hote distant recues");
+	} else if (code == 0x15) {
+		say("APPAIRAGE : cles stockees renvoyees par la puce (non journalisees)");
+	} else if (code == 0x3b || code == 0x3c) {
+		say("APPAIRAGE : code a afficher / touche frappee sur l autre appareil (non journalise)");
+	} else if (code == 0x35) {
+		say("APPAIRAGE : donnees OOB demandees");
+	} else if (code == 0x20) {
+		/* page scan repetition mode change: peer address only */
+	} else if (code == 0x3e) {
+		if (e[0] == 0x05)
+			pair_line("APPAIRAGE LE : cle LTK demandee", -1, el >= 3 ? hd : -1);
+		else
+			pair_line(el >= 2 && e[1] ? "LE : connexion ECHOUEE" : "LE : connexion etablie", el >= 2 ? e[1] : -1,
+				  el >= 4 ? (int)((e[2] | (u32)e[3] << 8) & 0x0fff) : -1);
+	}
+	return 1;
+}
+
 static void chip_packet(u8 *p, unsigned n)
 {
 	int to = cli_active();
@@ -1969,18 +2277,13 @@ static void chip_packet(u8 *p, unsigned n)
 				say("SCAN : 1er resultat d inquiry (appareil classique vu)");
 		} else if (code == 0x01) {
 			say("SCAN : inquiry terminee (evenement 0x01)");
-		} else if (code == 0x3e && n >= 4) {
-			u8 sub = p[3];
-			if (sub == 0x02 || sub == 0x0d) {
-				if (!g_n_leadv++)
-					say("SCAN : 1er rapport d annonce LE (appareil BLE vu)");
-			} else if (sub == 0x01 || sub == 0x0a) {
-				g_n_conn++;
-				say("LE : connexion etablie (evenement LE 0x01/0x0a)");
-			}
-		} else if (code == 0x03) {
-			g_n_conn++;
-			say("connexion classique etablie (evenement 0x03)");
+		} else if (code == 0x3e && n >= 4 && (p[3] == 0x02 || p[3] == 0x0d)) {
+			if (!g_n_leadv++)
+				say("SCAN : 1er rapport d annonce LE (appareil BLE vu)");
+		} else if (pair_event(p, n)) {
+			/* btd 12: connection / pairing event logged without address, name, key or code */
+		} else if (code == 0x3e) {
+			/* other LE sub-events: not logged (some carry peer addresses) */
 		} else if (log_budget(0x7f00u | code)) {
 			lbegin();
 			ls("HCI -> c");
@@ -1992,6 +2295,8 @@ static void chip_packet(u8 *p, unsigned n)
 		}
 	} else {
 		g_n_aclin++;
+		if (p[0] == 0x02 && n >= 5)
+			g_b_aclin += n - 5;
 	}
 	cli_send(to, p, n);
 }
@@ -2000,7 +2305,10 @@ static void host_packet(int i, u8 *p, unsigned n)
 {
 	if (p[0] != 0x01) {
 		g_n_aclout++;
-		tx(p, n, 200);
+		if (p[0] == 0x02 && n >= 5)
+			g_b_aclout += n - 5;
+		if (tx(p, n, 200))
+			say("relais : paquet ACL/SCO non envoye a la puce");
 		return;
 	}
 	u16 op = p[1] | (u16)p[2] << 8;
@@ -2027,10 +2335,8 @@ static void host_packet(int i, u8 *p, unsigned n)
 		ls(" (");
 		ld(p[3]);
 		ls(" o");
-		if (p[3]) {
-			ls(" :");
-			lbytes(p + 4, p[3] < 12 ? p[3] : 12);
-		}
+		if (p[3])
+			lpar(p + 4, n - 4 < p[3] ? n - 4 : p[3], op);
 		ls(") -> puce");
 		lend();
 	}
@@ -2468,6 +2774,23 @@ static int relay(void)
 				ld(g_n_ifail);
 				ls(" refus/sans reponse ; journal puce ");
 				ld(g_dbg);
+				ls(" ; ACL octets ");
+				ld(g_b_aclin);
+				ls(" recus ");
+				ld(g_b_aclout);
+				ls(" emis, NOCP ");
+				ld(g_n_nocp);
+				ls(" ; appairage : ");
+				ld(g_n_pairev);
+				ls(" evenements, ");
+				ld(g_n_spok);
+				ls(" SSP reussis, ");
+				ld(g_n_lkey);
+				ls(" cles, ");
+				ld(g_n_encon);
+				ls(" chiffrements, ");
+				ld(g_n_disc);
+				ls(" deconnexions");
 				lend();
 			}
 			iq_kick(); /* btd 9: an internal command left without answer is given up after 2 s */
@@ -2490,6 +2813,155 @@ static int relay(void)
 	return 0;
 }
 
+/* ---------- btd 12: ACL data path check (before the relay) ----------
+ * bt11 never carried ACL data ("ACL 0 recus 0 emis"): pairing, L2CAP, SDP and A2DP all ride on it, through the polled
+ * GENI UART (64-byte FIFOs, RFR by hardware) at 3 Mbit/s, never tried with 1 KB packets either way. Write_Loopback_Mode
+ * (0x1802) = 1 (local loopback): the controller opens an ACL connection to itself (Connection Complete) and sends back
+ * every ACL packet the host gives it. 6 packets (4 x 1000 + 2 x 27 bytes, numbered, known pattern) one at a time, then
+ * 6 in a burst (the chip answers while btd is still sending), each compared byte for byte; Write_Loopback_Mode = 0,
+ * HCI_Reset. davincibtlb=0 skips it. Nothing reaches bluetoothd (it connects later and resets the chip itself). */
+static void lb_send(u16 h, u8 i)
+{
+	u32 len = lb_len((u8)(i % 6));
+	u8 *b = g_lbp;
+	b[0] = 0x02, b[1] = (u8)h, b[2] = (u8)((h >> 8) | 0x20), b[3] = (u8)len, b[4] = (u8)(len >> 8);
+	b[5] = i;
+	for (u32 k = 1; k < len; k++)
+		b[5 + k] = (u8)(i * 7u + k);
+	tx(b, 5 + len, 500);
+}
+
+/* events while the looped packets come back: Number Of Completed Packets counted, the rest skipped */
+static u32 g_lb_nocp;
+static void lb_wait(u32 want, long ms)
+{
+	u8 ev[260];
+	u64 end = now_us() + (u64)ms * 1000;
+	while (g_lb_rx < want && now_us() < end) {
+		if (read_event(ev, 20))
+			continue;
+		if (ev[0] == 0x13 && ev[1] >= 5)
+			g_lb_nocp += ev[5] | (u32)ev[6] << 8;
+	}
+}
+
+static void loopback_check(void)
+{
+	u8 ev[260];
+	u64 t0 = now_us();
+	if (cmd_cc(0x1002, 0, 0, ev, 1000, "commandes supportees (boucle ACL)", 0, 0) != 0 || ev[5] != 0 || ev[1] < 4 + 17) {
+		say("BOUCLE ACL : commandes supportees illisibles : essai saute");
+		return;
+	}
+	u8 oct16 = ev[6 + 16];
+	if (!(oct16 & 0x02)) {
+		lbegin();
+		ls("BOUCLE ACL : Write_Loopback_Mode absente de la puce (commandes, octet 16 = ");
+		lx(oct16, 2);
+		ls(") : essai saute");
+		lend();
+		return;
+	}
+	u8 m = 1;
+	if (cmd(0x1802, &m, 1)) {
+		say("BOUCLE ACL : Write_Loopback_Mode non envoyee");
+		return;
+	}
+	int cc = -1;
+	u16 h = 0;
+	u32 nconn = 0;
+	u64 end = now_us() + 1500000;
+	while (now_us() < end && (cc < 0 || !h)) {
+		if (read_event(ev, 50))
+			continue;
+		if (is_nop_cc(ev))
+			continue;
+		if (ev[0] == 0x0e && ev[1] >= 4 && ev[3] == 0x02 && ev[4] == 0x18)
+			cc = ev[5];
+		else if (ev[0] == 0x0f && ev[1] >= 4 && ev[4] == 0x02 && ev[5] == 0x18 && ev[2])
+			cc = ev[2];
+		else if (ev[0] == 0x03 && ev[1] >= 11) {
+			nconn++;
+			if (ev[2] == 0 && ev[11] == 1 && !h)
+				h = (u16)((ev[3] | ev[4] << 8) & 0x0fff);
+		}
+	}
+	u32 seq_ok = 0, burst_ok = 0, bad = 0;
+	u64 tseq = 0, tburst = 0;
+	if (cc == 0 && h) {
+		g_lb_h = h;
+		g_lb_rx = g_lb_bad = g_lb_bytes = g_lb_nocp = 0;
+		u64 t1 = now_us();
+		for (u8 i = 0; i < 6; i++) {
+			u32 before = g_lb_rx, bb = g_lb_bad;
+			lb_send(h, i);
+			lb_wait(before + 1, 300);
+			if (g_lb_rx > before && g_lb_bad == bb)
+				seq_ok++;
+		}
+		tseq = now_us() - t1;
+		u32 r0 = g_lb_rx, b0 = g_lb_bad;
+		t1 = now_us();
+		for (u8 i = 6; i < 12; i++)
+			lb_send(h, i);
+		lb_wait(r0 + 6, 800);
+		tburst = now_us() - t1;
+		burst_ok = g_lb_rx - r0 - (g_lb_bad - b0);
+		bad = g_lb_bad;
+	}
+	u32 rx = g_lb_rx, bytes = g_lb_bytes;
+	g_lb_h = 0;
+	m = 0;
+	u32 ndisc = 0;
+	if (cmd(0x1802, &m, 1) == 0) {
+		end = now_us() + 800000;
+		int cc0 = -1;
+		while (now_us() < end && (cc0 < 0 || ndisc < nconn)) {
+			if (read_event(ev, 50))
+				continue;
+			if (ev[0] == 0x0e && ev[1] >= 4 && ev[3] == 0x02 && ev[4] == 0x18)
+				cc0 = ev[5];
+			else if (ev[0] == 0x05)
+				ndisc++;
+		}
+	}
+	int rs = cmd_cc(0x0C03, 0, 0, ev, 2000, "HCI_Reset (apres la boucle ACL)", 0, 0) == 0 && ev[5] == 0;
+	lbegin();
+	ls("BOUCLE ACL : Write_Loopback_Mode -> statut ");
+	lx((u32)(cc < 0 ? 0xff : cc), 2);
+	ls(cc < 0 ? " (sans reponse)" : "");
+	ls(", connexion ACL ");
+	lx(h, 4);
+	ls(" (");
+	ld(nconn);
+	ls(" Connection Complete) ; un par un : ");
+	ld(seq_ok);
+	ls("/6 revenus intacts en ");
+	ld((long)(tseq / 1000));
+	ls(" ms ; rafale : ");
+	ld(burst_ok);
+	ls("/6 en ");
+	ld((long)(tburst / 1000));
+	ls(" ms ; ");
+	ld(rx);
+	ls(" paquets recus (");
+	ld(bytes);
+	ls(" o), ");
+	ld(bad);
+	ls(" abimes, NOCP ");
+	ld(g_lb_nocp);
+	ls(" ; sortie : ");
+	ld(ndisc);
+	ls(" deconnexion(s), HCI_Reset ");
+	ls(rs ? "OK" : "ECHEC");
+	ls(" ; ");
+	ld((long)((now_us() - t0) / 1000));
+	ls(" ms -> ");
+	ls(seq_ok == 6 && burst_ok == 6 ? "CHEMIN ACL OK dans les deux sens (paquets de 1000 o)"
+	   : cc == 0 && h ? "CHEMIN ACL DEFAILLANT (voir les nombres)" : "boucle non ouverte par la puce");
+	lend();
+}
+
 /* ---------- main ---------- */
 int main(int argc, char **argv)
 {
@@ -2505,7 +2977,7 @@ int main(int argc, char **argv)
 	if (baud_code((u32)obaud) < 0 || !hciflow)
 		obaud = 115200;
 	lbegin();
-	ls("btd davinci 10 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 10 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcodes renvoyes, scan LE Broadcom traduit, libbtshim dans Reglages) : davincibt=");
+	ls("btd davinci 12 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 12 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcodes renvoyes, scan LE Broadcom traduit, libbtshim dans Reglages, boucle ACL, appairage journalise sans adresse) : davincibt=");
 	ld(en);
 	ls(", debit de travail ");
 	ld(obaud);
@@ -2687,6 +3159,9 @@ int main(int argc, char **argv)
 	ld(g_baud);
 	ls(" (la puce reste allumee)");
 	lend();
+	/* 6e. btd 12: ACL data path check by controller loopback (davincibtlb=0: skipped) */
+	if (ok && arg_num("davincibtlb", 1))
+		loopback_check();
 	/* 7. btd 3: permanent relay for Apple's bluetoothd (davincibtrelay=0: stop here, as btd 2) */
 	if (!arg_num("davincibtrelay", 1))
 		return 0;
