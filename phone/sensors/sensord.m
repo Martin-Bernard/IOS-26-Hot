@@ -17,6 +17,26 @@
  *      or locationd) is logged: that is the proof that a client in backboardd's HID event system opened the stream.
  * Log: stdout (adspd points it at /var/local/sensord.log) + /dev/console lines "SENSORS: ..." (non-blocking).
  * Test mode (only if /var/local/sensord.conf exists): open an app and/or replace gravity for a while (no hands).
+ *
+ * capteurs4 (29/11/2026):
+ *   - ORIENTATION. On an iPhone the interface rotation does NOT come from the raw accelerometer stream: backboardd's
+ *     BKOrientationManager gets a classified device orientation from CoreMotion (CMDeviceOrientationManager, computed
+ *     on the always-on motion coprocessor) and publishes it as the Darwin notification
+ *     "com.apple.backboardd.rawOrientation" (notify state = BSDeviceOrientation, -[BKOrientationManager
+ *     _queue_postUpdatedRawAccelerometerDeviceOrientation:] in backboardd 23F84). Every BKSAccelerometer (SpringBoard's
+ *     SBTraitsEmbeddedDisplayPipelineManager among them) is registered on that name (notify_register_dispatch in
+ *     -[BKSAccelerometer _registerForOrientationNotifications]) and reads the state (-currentDeviceOrientation =
+ *     notify_get_state) before calling -accelerometer:didChangeDeviceOrientation:. The davinci board has no such
+ *     coprocessor, so nothing ever posts it (capteurs3: real data reached backboardd, Calculator stayed portrait).
+ *     sensord classifies the gravity itself (dead band around flat and 45 degrees, 5 stable samples) and posts the
+ *     state + notification on each change, repeated every 10 s (a SpringBoard gate opened later still gets it).
+ *     Values = UIDeviceOrientation: 1 portrait, 2 upside down, 3 landscape left (home right, gravity -x),
+ *     4 landscape right (home left, gravity +x). conf: orient=0 (off), orient_swap=1 (swap 3/4).
+ *   - PROXIMITY: near/far decided from the raw ADC with the registry thresholds of sm6150_tcs3701.json
+ *     (.prox.fac_cal near 700 / far 680, hysteresis), the driver's flag is logged next to it (capteurs3: one event
+ *     "NEAR" with ADC 0 = nothing in front). conf: prox_near=, prox_far=. Raw fields of the first events logged.
+ *   - LIGHT / PROXIMITY HID: a service terminated by the event system is logged with its property and published
+ *     again 10 s later (at most twice), to tell a one-off from a rule of the event system.
  */
 #import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
@@ -24,6 +44,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <notify.h>
 #include <objc/runtime.h>
 #include <math.h>
 #include <stdarg.h>
@@ -62,6 +83,8 @@
 #define MSGID_SENSOR_EVENT          1025u
 
 #define G_MS2                       9.80665
+#define RAWORIENT_NAME              "com.apple.backboardd.rawOrientation"
+#define ORIENTLOCK_NAME             "com.apple.backboardd.orientationlock"
 
 struct relay_hdr { uint32_t type, node, port, service, instance, len; };
 
@@ -83,6 +106,10 @@ struct sensor {
 	uint64_t report_interval_us;
 	bool     hid_enumerated;
 	uint64_t service_id;
+	unsigned hid_terminated, hid_republished;
+	int      prox_flag;            /* driver's own near flag (-1 unknown) */
+	bool     prox_have_adc;
+	uint32_t last_msg_id;
 };
 
 static struct sensor sens[S_N];
@@ -104,6 +131,16 @@ static double open_at = -1;
 static char open_app[128];
 static char hid_off[64];                 /* hid_off=light,prox : sensors read and logged but not given to iOS */
 static bool fake_active, opened;
+
+/* orientation bridge (capteurs4) */
+static int orient_on = 1, orient_swap = 0;
+static int orient_tok = -1;
+static int orient_cur, orient_cand;
+static unsigned orient_cand_n, orient_posts;
+static double orient_last_post;
+
+/* proximity thresholds (registry sm6150_tcs3701.json .prox.fac_cal) */
+static double prox_near_thr = 700, prox_far_thr = 680;
 
 static double
 uptime_s(void)
@@ -394,6 +431,46 @@ on_attr_event(int s, const uint8_t *d, size_t n)
 }
 
 static void hid_sample(int s);
+static void orient_update(void);
+
+/* raw fields of an event payload, for the log ("f1=v f2=v ..."; floats shown as floats) */
+static void
+raw_fields(const uint8_t *d, size_t n, char *out, size_t on)
+{
+	struct pbr r = { d, d + n };
+	unsigned f, wt;
+	uint64_t v;
+	const uint8_t *x;
+	size_t xn, o = 0;
+
+	out[0] = 0;
+	while (o + 40 < on && pbr_next(&r, &f, &wt, &v, &x, &xn)) {
+		if (wt == 0) o += (size_t)snprintf(out + o, on - o, " f%u=%llu", f, (unsigned long long)v);
+		else if (wt == 5) o += (size_t)snprintf(out + o, on - o, " f%u=%g", f, (double)u2f((uint32_t)v));
+		else if (wt == 2 && f == 1 && xn % 4 == 0 && xn <= 32) {
+			o += (size_t)snprintf(out + o, on - o, " f1=[");
+			for (size_t i = 0; i + 4 <= xn && o + 20 < on; i += 4) {
+				uint32_t u = (uint32_t)x[i] | (uint32_t)x[i + 1] << 8 | (uint32_t)x[i + 2] << 16 | (uint32_t)x[i + 3] << 24;
+				o += (size_t)snprintf(out + o, on - o, "%s%g", i ? "," : "", (double)u2f(u));
+			}
+			o += (size_t)snprintf(out + o, on - o, "]");
+		} else if (wt == 2) o += (size_t)snprintf(out + o, on - o, " f%u=<%zu B>", f, xn);
+		else o += (size_t)snprintf(out + o, on - o, " f%u=0x%llx", f, (unsigned long long)v);
+	}
+}
+
+/* near/far from the raw ADC (registry thresholds, hysteresis); the driver's flag only when no ADC came */
+static void
+prox_decide(struct sensor *z)
+{
+	if (z->prox_have_adc) {
+		if (z->prox_adc >= prox_near_thr) z->prox_near = 1;
+		else if (z->prox_adc <= prox_far_thr) z->prox_near = 0;
+		else if (z->prox_near < 0) z->prox_near = 0;
+	} else {
+		z->prox_near = z->prox_flag == 1 ? 1 : 0;
+	}
+}
 
 static void
 on_sensor_event(int s, uint32_t msg_id, const uint8_t *d, size_t n)
@@ -404,7 +481,10 @@ on_sensor_event(int s, uint32_t msg_id, const uint8_t *d, size_t n)
 	const uint8_t *x;
 	size_t xn;
 	struct sensor *z = &sens[s];
+	char raw[200] = "";
 
+	if (s >= S_LIGHT && z->events < 12) raw_fields(d, n, raw, sizeof(raw));
+	z->last_msg_id = msg_id;
 	if (msg_id == MSGID_SENSOR_EVENT) {
 		z->nv = 0;
 		while (pbr_next(&r, &f, &wt, &v, &x, &xn)) {
@@ -418,28 +498,35 @@ on_sensor_event(int s, uint32_t msg_id, const uint8_t *d, size_t n)
 			}
 		}
 		if (s == S_PROX && z->nv > 0) {
-			z->prox_near = z->v[0] < 1.0 ? 1 : 0;     /* std event: distance (cm) / 0 = near */
+			/* std event of a proximity sensor: data[0] = SNS_PROXIMITY_EVENT_TYPE (0 far, 1 near), data[1] = raw ADC */
+			z->prox_flag = z->v[0] >= 0.5 ? 1 : 0;
+			if (z->nv > 1) { z->prox_adc = (int)z->v[1]; z->prox_have_adc = true; }
+			prox_decide(z);
 		}
 	} else if ((msg_id == MSGID_PROX_EVENT || msg_id == MSGID_PROX_EVENT_RECURRENT) && s == S_PROX) {
 		while (pbr_next(&r, &f, &wt, &v, &x, &xn)) {
-			if (f == 1 && wt == 0) z->prox_near = (v == 1) ? 1 : 0;   /* SNS_PROXIMITY_EVENT_TYPE_NEAR = 1 */
-			if (f == 2 && wt == 0) z->prox_adc = (int)(int64_t)v;
+			if (f == 1 && wt == 0) z->prox_flag = (v == 1) ? 1 : 0;   /* SNS_PROXIMITY_EVENT_TYPE_NEAR = 1 */
+			if (f == 2 && wt == 0) { z->prox_adc = (int)(int64_t)v; z->prox_have_adc = true; }
 		}
+		prox_decide(z);
 	} else {
 		return;
 	}
 	z->events++;
 	if (z->events == 1 || (s >= S_LIGHT)) {
 		if (s == S_PROX) {
-			slog(z->events <= 20 ? 2 : 0, "prox: event #%u %s (adc %d)", z->events,
-			    z->prox_near == 1 ? "NEAR" : z->prox_near == 0 ? "FAR" : "?", z->prox_adc);
+			slog(z->events <= 20 ? 2 : 0, "prox: event #%u (msg %u) %s (adc %d%s, driver flag %s, near >= %.0f far <= %.0f)%s%s", z->events, msg_id,
+			    z->prox_near == 1 ? "NEAR" : z->prox_near == 0 ? "FAR" : "?", z->prox_adc, z->prox_have_adc ? "" : " not sent",
+			    z->prox_flag == 1 ? "near" : z->prox_flag == 0 ? "far" : "?", prox_near_thr, prox_far_thr, raw[0] ? " raw" : "", raw);
 		} else if (s == S_LIGHT) {
-			slog(z->events <= 20 ? 2 : 0, "light: event #%u %.1f lux", z->events, z->nv ? z->v[0] : -1.0);
+			slog(z->events <= 20 ? 2 : 0, "light: event #%u (msg %u) %.1f lux%s%s", z->events, msg_id, z->nv ? z->v[0] : -1.0,
+			    raw[0] ? " raw" : "", raw);
 		} else {
 			slog(2, "%s: first event %.3f %.3f %.3f", s_short[s], z->v[0], z->v[1], z->v[2]);
 		}
 	}
 	hid_sample(s);
+	if (s == S_ACCEL) orient_update();
 }
 
 static void
@@ -617,6 +704,7 @@ static const unsigned hid_usage[S_N] = { 3, 9, 4, 8 };
 static uint64_t last_dispatch_ns[S_N];
 
 static id hid_make_event(int s);
+static void hid_terminated_later(int s);
 
 @implementation SensHIDDelegate
 - (BOOL)setProperty:(id)value forKey:(NSString *)key forService:(id)service
@@ -658,8 +746,13 @@ static id hid_make_event(int s);
 {
 	int s = self.kind;
 	if (type == 10) sens[s].hid_enumerated = true;
-	slog(2, "hid %s: notification %s (service id 0x%llx)", s_short[s], type == 10 ? "ENUMERATED in the HID event system" :
-	    type == 11 ? "TERMINATED" : "other", (unsigned long long)[(id<SensVirtualService>)service serviceID]);
+	slog(2, "hid %s: notification %s (type %ld, service id 0x%llx)%s%s", s_short[s], type == 10 ? "ENUMERATED in the HID event system" :
+	    type == 11 ? "TERMINATED" : "other", (long)type, (unsigned long long)[(id<SensVirtualService>)service serviceID],
+	    property.count ? " property " : "", property.count ? [[[property description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "] UTF8String] : "");
+	if (type == 11 && service == (id)hid_svc[s]) {
+		sens[s].hid_terminated++;
+		hid_terminated_later(s);
+	}
 }
 @end
 
@@ -752,6 +845,30 @@ hid_publish_inner(int s)
 	    (unsigned long long)v.serviceID);
 }
 
+/* a service terminated by the event system: published again 10 s later, at most twice (capteurs4 diagnosis) */
+static void
+hid_terminated_later(int s)
+{
+	if (sens[s].hid_republished >= 2) {
+		slog(2, "hid %s: terminated %u time(s): not published again", s_short[s], sens[s].hid_terminated);
+		return;
+	}
+	sens[s].hid_republished++;
+	slog(2, "hid %s: terminated by the event system: published again in 10 s (#%u)", s_short[s], sens[s].hid_republished);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), q, ^{
+		id<SensVirtualService> old = hid_svc[s];
+		hid_svc[s] = nil;
+		@try {
+			[old cancel];
+			hid_publish_inner(s);
+		} @catch (NSException *e) {
+			slog(2, "hid %s: exception while publishing again: %s", s_short[s], e.reason.UTF8String ?: "");
+		}
+		if (hid_svc[s]) hid_sample(s);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), q, ^{ hid_list_services(); });
+	});
+}
+
 static void
 ios_gravity(double out[3])
 {
@@ -772,6 +889,122 @@ pose_name(const double g[3])
 	if (g[2] > 0.8) return "face down";
 	if (fabs(g[1]) >= fabs(g[0])) return g[1] < 0 ? "portrait" : "portrait upside down";
 	return g[0] < 0 ? "landscape (gravity -x, turned 90)" : "landscape (gravity +x, turned 270)";
+}
+
+
+/* ------------------------------------------------------------------ orientation bridge (capteurs4) */
+
+static const char *
+orient_name(int o)
+{
+	switch (o) {
+	case 1: return "portrait";
+	case 2: return "portrait upside down";
+	case 3: return "landscape left (home button right, gravity -x)";
+	case 4: return "landscape right (home button left, gravity +x)";
+	case 5: return "face up";
+	case 6: return "face down";
+	}
+	return "unknown";
+}
+
+/* iOS gravity (g) -> UIDeviceOrientation 1..4, 0 = no data, -1 = flat or ambiguous (keep the previous one) */
+static int
+orient_classify(const double g[3])
+{
+	double nn = sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+	if (nn < 0.3) return 0;
+	double gx = g[0] / nn, gy = g[1] / nn, gz = g[2] / nn;
+	if (fabs(gz) > 0.80) return -1;                         /* within ~37 degrees of flat */
+	if (fabs(gy) >= 1.4 * fabs(gx)) return gy < 0 ? 1 : 2;  /* more than ~55 degrees from landscape */
+	if (fabs(gx) >= 1.4 * fabs(gy)) {
+		int o = gx < 0 ? 3 : 4;
+		return orient_swap ? 7 - o : o;
+	}
+	return -1;
+}
+
+static void
+orient_post(int o, const char *why)
+{
+	uint32_t r1, r2;
+	uint64_t back = 0;
+
+	if (orient_tok < 0) {
+		uint32_t rc = notify_register_check(RAWORIENT_NAME, &orient_tok);
+		if (rc != NOTIFY_STATUS_OK) {
+			slog(2, "orient: notify_register_check(%s) -> %u: bridge off", RAWORIENT_NAME, rc);
+			orient_tok = -1;
+			orient_on = 0;
+			return;
+		}
+	}
+	r1 = notify_set_state(orient_tok, (uint64_t)o);
+	r2 = notify_post(RAWORIENT_NAME);
+	(void)notify_get_state(orient_tok, &back);
+	orient_posts++;
+	orient_last_post = uptime_s();
+	bool change = strcmp(why, "change") == 0;
+	slog(change || orient_posts <= 12 ? 2 : (orient_posts % 30 == 0 ? 1 : 0),
+	    "orient: %s -> device orientation %d = %s posted to %s (set_state %u, post %u, readback %llu, post #%u)",
+	    why, o, orient_name(o), RAWORIENT_NAME, r1, r2, (unsigned long long)back, orient_posts);
+}
+
+static void
+orient_update(void)
+{
+	double g[3];
+	int c;
+
+	if (!orient_on) return;
+	ios_gravity(g);
+	c = orient_classify(g);
+	if (c <= 0 || c == orient_cur) {
+		orient_cand = 0;
+		orient_cand_n = 0;
+		return;
+	}
+	if (c != orient_cand) {
+		orient_cand = c;
+		orient_cand_n = 0;
+	}
+	if (++orient_cand_n >= (fake_active ? 1u : 5u)) {
+		slog(2, "orient: gravity %+.2f %+.2f %+.2f g%s = %s (was %s)", g[0], g[1], g[2], fake_active ? " FAKE" : "", orient_name(c),
+		    orient_name(orient_cur));
+		orient_cur = c;
+		orient_cand = 0;
+		orient_cand_n = 0;
+		orient_post(c, "change");
+	}
+}
+
+/* what iOS keeps about rotation lock / orientation: notify states and the preference keys that mention it */
+static void
+orient_report(const char *when)
+{
+	@autoreleasepool {
+	int t1 = -1, t2 = -1;
+	uint64_t s1 = 0, s2 = 0;
+	NSMutableString *m = [NSMutableString string];
+
+	if (notify_register_check(RAWORIENT_NAME, &t1) == NOTIFY_STATUS_OK) { (void)notify_get_state(t1, &s1); notify_cancel(t1); }
+	if (notify_register_check(ORIENTLOCK_NAME, &t2) == NOTIFY_STATUS_OK) { (void)notify_get_state(t2, &s2); notify_cancel(t2); }
+	NSArray *files = @[ @"/private/var/mobile/Library/Preferences/com.apple.springboard.plist",
+	                    @"/private/var/mobile/Library/Preferences/com.apple.backboardd.plist",
+	                    @"/private/var/mobile/Library/Preferences/com.apple.UIKit.plist" ];
+	for (NSString *fp in files) {
+		NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:fp];
+		for (NSString *k in d) {
+			if (![k isKindOfClass:[NSString class]]) continue;
+			NSString *lk = k.lowercaseString;
+			if ([lk containsString:@"orientation"] || [lk containsString:@"rotation"]) {
+				[m appendFormat:@" %@:%@=%@", fp.lastPathComponent.stringByDeletingPathExtension, k, d[k]];
+			}
+		}
+	}
+	slog(2, "orient %s: notify %s = %llu, %s = %llu ; preference keys:%s", when, RAWORIENT_NAME, (unsigned long long)s1, ORIENTLOCK_NAME,
+	    (unsigned long long)s2, m.length ? m.UTF8String : " none (rotation lock never set = off)");
+	}
 }
 
 static id
@@ -835,10 +1068,15 @@ conf_load(void)
 		sscanf(l, "open_app_at=%lf", &open_at);
 		if (sscanf(l, "open_app=%127s", open_app) == 1) {}
 		if (sscanf(l, "hid_off=%63s", hid_off) == 1) {}
+		sscanf(l, "orient=%d", &orient_on);
+		sscanf(l, "orient_swap=%d", &orient_swap);
+		sscanf(l, "prox_near=%lf", &prox_near_thr);
+		sscanf(l, "prox_far=%lf", &prox_far_thr);
 	}
 	fclose(f);
-	slog(2, "conf %s: open '%s' at %.0f s, gravity (%.2f,%.2f,%.2f) g from %.0f s for %.0f s, HID off for '%s'", CONF_PATH, open_app,
-	    open_at, fake_g[0], fake_g[1], fake_g[2], fake_at, fake_for, hid_off);
+	slog(2, "conf %s: open '%s' at %.0f s, gravity (%.2f,%.2f,%.2f) g from %.0f s for %.0f s, HID off for '%s', orient %d swap %d, "
+	    "prox near >= %.0f far <= %.0f", CONF_PATH, open_app, open_at, fake_g[0], fake_g[1], fake_g[2], fake_at, fake_for, hid_off,
+	    orient_on, orient_swap, prox_near_thr, prox_far_thr);
 }
 
 static void
@@ -908,6 +1146,14 @@ tick(void)
 	if (fake_active && hid_svc[S_ACCEL]) {
 		hid_sample(S_ACCEL);                            /* keep streaming the fake pose even without SNS events */
 	}
+	if (fake_active) orient_update();
+	if (orient_on && orient_cur > 0 && t - orient_last_post >= 10) {
+		orient_post(orient_cur, "repeat");               /* a BKSAccelerometer enabled after the change still gets it */
+	}
+	static bool rep30, rep_open, rep600;
+	if (!rep30 && t >= 30) { rep30 = true; orient_report("30 s"); }
+	if (!rep_open && open_at >= 0 && t >= open_at + 3) { rep_open = true; orient_report("after the app opened"); }
+	if (!rep600 && t >= 600) { rep600 = true; orient_report("600 s"); }
 	/* on-change sensors silent 15 s after enable: retry once as a 5 Hz stream */
 	for (int s = S_LIGHT; s <= S_PROX; s++) {
 		if (sens[s].enabled && !sens[s].streaming_retry && sens[s].events == 0 && t - sens[s].enabled_at > 15) {
@@ -922,14 +1168,14 @@ tick(void)
 		ios_gravity(g);
 		slog(t < 600 ? 2 : 1,
 		    "accel %+.2f %+.2f %+.2f m/s2 (iOS g %+.2f %+.2f %+.2f%s = %s, %u ev, hid %u/%u, RI %llu us) gyro %+.3f %+.3f %+.3f rad/s (%u ev) "
-		    "light %.1f lux (%u ev) prox %s adc %d (%u ev) qmi resp %u/%u err, ind %u",
+		    "light %.1f lux (%u ev) prox %s adc %d (%u ev) qmi resp %u/%u err, ind %u, unk ev %u ; orient %d %s (%u posts)",
 		    sens[S_ACCEL].v[0], sens[S_ACCEL].v[1], sens[S_ACCEL].v[2], g[0], g[1], g[2], fake_active ? " FAKE" : "", pose_name(g),
 		    sens[S_ACCEL].events, sens[S_ACCEL].hid_dispatched, sens[S_ACCEL].hid_failed,
 		    (unsigned long long)sens[S_ACCEL].report_interval_us,
 		    sens[S_GYRO].v[0], sens[S_GYRO].v[1], sens[S_GYRO].v[2], sens[S_GYRO].events,
 		    sens[S_LIGHT].v[0], sens[S_LIGHT].events,
 		    sens[S_PROX].prox_near == 1 ? "NEAR" : sens[S_PROX].prox_near == 0 ? "FAR" : "?", sens[S_PROX].prox_adc, sens[S_PROX].events,
-		    qmi_resp, qmi_resp_err, qmi_ind);
+		    qmi_resp, qmi_resp_err, qmi_ind, unknown_events, orient_cur, orient_on ? "on" : "off", orient_posts);
 	}
 }
 
@@ -940,8 +1186,9 @@ main(int argc, char **argv)
 		struct sockaddr_un a;
 
 		setvbuf(stdout, NULL, _IOLBF, 0);
-		for (int s = 0; s < S_N; s++) sens[s].prox_near = -1;
-		slog(2, "sensord start (pid %d): SNS over %s -> HID 0xff00/3 accel, /9 gyro, /4 light, /8 prox", getpid(), RELAY_SOCK);
+		for (int s = 0; s < S_N; s++) { sens[s].prox_near = -1; sens[s].prox_flag = -1; }
+		slog(2, "sensord start (pid %d, capteurs4): SNS over %s -> HID 0xff00/3 accel, /9 gyro, /4 light, /8 prox ; orientation -> %s",
+		    getpid(), RELAY_SOCK, RAWORIENT_NAME);
 		q = dispatch_queue_create("sensord", DISPATCH_QUEUE_SERIAL);
 		conf_load();
 		hid_init();

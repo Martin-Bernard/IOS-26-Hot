@@ -5,7 +5,7 @@ name: capteurs-davinci
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-capteurs]
+    branches: [davinci-capteurs, davinci-capteurs4]
     paths:
       - "phone/sensors/**"
       - "phone/adsp/**"
@@ -46,6 +46,7 @@ jobs:
           strings phone/sensors/out/sensord | grep -F 'HIDVirtualEventService'
           strings phone/sensors/out/sensord | grep -F 'ambient_light'
           strings phone/sensors/out/sensord | grep -F 'SENSORS: '
+          strings phone/sensors/out/sensord | grep -F 'com.apple.backboardd.rawOrientation'
           shasum -a 256 phone/sensors/out/sensord | tee phone/sensors/out/sensord.sha256
 
       - name: Build adspd-davinci (with QRTR relay)
