@@ -68,6 +68,8 @@ static Timed gTimeSurfaceFlush;
 // HOT_SKIP_CYCLE=tok1,tok2,... drops, in render passes of >= 2 Mpx, the draws whose fragment function's name holds the current slot's token;
 // slot 0 drops none, then one slot per token, HOT_SKIP_SLOT_MS (default 2000) each, round and round. At each slot's end an "S" line in
 // /var/local/mtl2.log gives its commits (frames: the GPU is the bottleneck while scrolling) and dropped draws: what each family of draws costs.
+// perf7: a token written "=name" matches that fragment function's whole name only: Core Animation's plain fill "A2Xhfs" (the 9 draws of the
+// 25 ms full-screen pass while scrolling Settings) is a substring of most of its other functions' names (TimgA2Xhfs_Isrc...).
 extern "C" void sm2_logs(const char *);
 struct SkipCycle {std::vector<std::string> tokens;uint64_t slotUs=2000000;bool on=false;};
 static const SkipCycle &skipCycle() {
@@ -103,11 +105,17 @@ static void skipNote(bool commit,int draw) {
  }
  if(line[0])sm2_logs(line);
 }
+// Whether a fragment function's name answers a token: "=name" the whole name, otherwise a substring of it.
+static bool skipMatches(const char *name,const std::string &token) {
+ if(!name)return false;
+ if(token.size()>1 && token[0]=='=')return !strcmp(name,token.c_str()+1);
+ return strstr(name,token.c_str())!=nullptr;
+}
 // Whether a draw of a pass of >= 2 Mpx with this fragment function is dropped in the current slot.
 static bool skipDraw(NSString *fragment) {
  const SkipCycle &c=skipCycle();if(!c.on)return false;
  const size_t slot=skipSlotOf(skipEpochNow());
- const bool drop=slot && fragment && strstr(fragment.UTF8String,c.tokens[slot-1].c_str());
+ const bool drop=slot && fragment && skipMatches(fragment.UTF8String,c.tokens[slot-1]);
  skipNote(false,drop?1:0);
  return drop;
 }
