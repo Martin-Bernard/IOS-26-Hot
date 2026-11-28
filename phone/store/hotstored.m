@@ -39,6 +39,9 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -1623,6 +1626,24 @@ static void handle_lan_upload_client(int cfd)
 			return;
 		}
 
+		/* davinci: open an installed app from the PC: POST /open?bundleId=<id> (same openapp as 127.0.0.1:29170/open) */
+		if ([method isEqualToString:@"POST"] && [uri hasPrefix:@"/open"]) {
+			NSString *bid = lan_query_param(uri, @"bundleId");
+			if (bid.length == 0 || [bid rangeOfString:@"/"].location != NSNotFound) {
+				lan_send(cfd, 400, @"text/plain; charset=utf-8", [@"bundleId required" dataUsingEncoding:NSUTF8StringEncoding]);
+				close(cfd);
+				return;
+			}
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+				char *const argv[] = { (char *)"/var/local/bin/openapp", (char *)bid.UTF8String, NULL };
+				int rc = run_tool("/var/local/bin/openapp", argv);
+				fprintf(stderr, "hotstored: LAN open %s -> openapp rc=%d\n", bid.UTF8String, rc);
+			});
+			lan_send(cfd, 200, @"text/plain; charset=utf-8", [@"OK" dataUsingEncoding:NSUTF8StringEncoding]);
+			close(cfd);
+			return;
+		}
+
 		if ([method isEqualToString:@"GET"]) {
 			static const char *html =
 				"<!doctype html><html><head><meta charset='utf-8'>"
@@ -1852,6 +1873,38 @@ static NSArray *scan_local_ipas(void)
 	return found;
 }
 
+/* davinci: clocks for the PC (depose-essai.py) to follow the kernel gesture scenario, which starts SpringBoard + 30 s */
+static long seconds_since_boot(void)
+{
+	struct timeval bt = {0, 0};
+	size_t len = sizeof(bt);
+	int mib[2] = { CTL_KERN, KERN_BOOTTIME };
+	if (sysctl(mib, 2, &bt, &len, NULL, 0) != 0 || bt.tv_sec == 0) return -1;
+	return (long)(time(NULL) - bt.tv_sec);
+}
+
+static long springboard_seconds(void)
+{
+	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+	size_t len = 0;
+	if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) return -1;
+	len += 64 * sizeof(struct kinfo_proc);
+	struct kinfo_proc *kp = (struct kinfo_proc *)malloc(len);
+	if (!kp) return -1;
+	long best = -1;
+	if (sysctl(mib, 4, kp, &len, NULL, 0) == 0) {
+		size_t n = len / sizeof(struct kinfo_proc);
+		time_t now = time(NULL);
+		for (size_t i = 0; i < n; i++) {
+			if (strncmp(kp[i].kp_proc.p_comm, "SpringBoard", sizeof(kp[i].kp_proc.p_comm)) != 0) continue;
+			long age = (long)(now - kp[i].kp_proc.p_starttime.tv_sec);
+			if (best < 0 || age < best) best = age;
+		}
+	}
+	free(kp);
+	return best;
+}
+
 static NSDictionary *build_status_dict(void)
 {
 	pthread_mutex_lock(&g_job_lock);
@@ -1883,6 +1936,8 @@ static NSDictionary *build_status_dict(void)
 		@"wifiIP": wifiIP ?: @"",
 		@"installed": scan_installed_apps(),
 		@"localIpas": scan_local_ipas(),
+		@"uptime": @(seconds_since_boot()),
+		@"springboardSecs": @(springboard_seconds()),
 	};
 }
 

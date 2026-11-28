@@ -49,6 +49,8 @@ jobs:
           strings phone/store/out/hotstored | grep -F 'hotstored: job %s %.0f%% %s%s%s'
           strings phone/store/out/hotstored | grep -F 'hotstored: LAN webapp request'
           strings phone/store/out/hotstored | grep -F 'hotstored v2: listening on 127.0.0.1:%d'
+          strings phone/store/out/hotstored | grep -F 'hotstored: LAN open %s -> openapp rc=%d'
+          strings phone/store/out/hotstored | grep -F 'springboardSecs'
           otool -L phone/store/out/hotstored
           cd phone/store/out
           shasum -a 256 hotstored HotStore.app/HotStore HotStore.app/HotWebAppStub libhot_appfix.dylib | tee SHA256SUMS
