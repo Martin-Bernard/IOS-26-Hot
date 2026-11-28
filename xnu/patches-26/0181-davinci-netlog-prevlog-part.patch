@@ -1,0 +1,317 @@
+diff --git a/bsd/dev/sweet_files.c b/bsd/dev/sweet_files.c
+index 8417322..666c400 100644
+--- a/bsd/dev/sweet_files.c
++++ b/bsd/dev/sweet_files.c
+@@ -537,6 +537,8 @@ sweet_files_start(void)
+  *   PS\n          -> "OK <n>\n" + "pid ppid name" lines
+  *   LS <dir>\n    -> "OK <n>\n" + "<d|f|l|?> <size> <name>" lines
+  *   INFO\n        -> "OK <n>\n" + uptime, address, log size, watchdog, boot-args
++ *   PREVLOG\n     -> "OK <n>\n" + the previous boot's console log (read back from disk at this boot; 0 if none)
++ *   PART <name> [off len]\n -> "OK <n>\n" + raw bytes of a GPT partition of the root LUN (backup before a write)
+  *   FASTBOOT\n    -> "OK\n", sync, log flushed, PMIC reason bootloader + reset (SweetPlatformExpert.cpp);
+  *                    "CMD fastboot" does the same
+  *   otherwise the requests of tcp 2223 above (GET, READ, PUT, MKDIR, LINK, RM, CHMOD, DIAG, KLOG, CMD ...).
+@@ -554,6 +556,9 @@ sweet_files_start(void)
+ extern void davinci_reset_to_fastboot(const char *why);        /* SweetPlatformExpert.cpp (0180) */
+ extern const char *davinci_wdt_summary(void);                   /* SweetPlatformExpert.cpp (0180) */
+ extern void sweet_log_flush_now(void);                          /* sweet_ufs.c */
++extern uint32_t sweet_prevlog_size(void);                       /* sweet_ufs.c (0180) */
++extern uint32_t sweet_prevlog_copy(uint64_t off, char *out, uint32_t max);
++extern int sweet_ufs_read_part(const char *name, uint64_t off, uint8_t *dst, uint64_t len, uint64_t *part_bytes);
+ void davinci_netlog_start(void);
+ void davinci_netlog_band(char *buf, size_t len);
+ int davinci_proc_running(const char *name);
+@@ -752,14 +757,14 @@ static void
+ nl_log(socket_t so, const char *arg)
+ {
+ 	const uint32_t cap = 16384;
+-	uint64_t pos = (*arg == ' ') ? (uint64_t)sf_dec(arg) : 0, total = sweet_log_position();
++	uint64_t pos = (*arg == ' ') ? (uint64_t)sf_dec(arg) : 0, log_total = sweet_log_position();
+ 	char *buf = kalloc_data(cap, Z_WAITOK);
+ 	if (buf == NULL) {
+ 		sf_reply(so, ENOMEM, 0, false);
+ 		return;
+ 	}
+-	if (pos > total) {
+-		pos = total;
++	if (pos > log_total) {
++		pos = log_total;
+ 	}
+ 	(void)sweet_log_copy(&pos, buf, 0);     /* only moves pos to the oldest byte the ring still has */
+ 	char hdr[48];
+@@ -786,6 +791,70 @@ nl_log(socket_t so, const char *arg)
+ 	kfree_data(buf, cap);
+ }
+ 
++static void
++nl_prevlog(socket_t so)
++{
++	const uint32_t cap = 65536;
++	uint32_t n = sweet_prevlog_size();
++	char *buf = kalloc_data(cap, Z_WAITOK);
++	if (buf == NULL) {
++		sf_reply(so, ENOMEM, 0, false);
++		return;
++	}
++	sf_reply(so, 0, (uint64_t)n, true);
++	for (uint32_t off = 0; off < n;) {
++		uint32_t got = sweet_prevlog_copy(off, buf, cap);
++		if (got == 0 || sf_send(so, buf, got) != 0) {
++			break;
++		}
++		off += got;
++	}
++	kfree_data(buf, cap);
++}
++
++/* "PART <name> [off len]": whole partition without off/len. Under sf_lock (sweet_ufs_read_part caches the name). */
++static void
++nl_part(socket_t so, char *args)
++{
++	const uint32_t cap = 1u << 20;
++	char *sp = strchr(args, ' ');
++	uint64_t off = 0, len = 0, psize = 0;
++	if (sp != NULL) {
++		*sp = 0;
++		char *p = sp + 1;
++		off = strtoul(p, &p, 10);
++		len = sf_dec(p);
++	}
++	int err = sweet_ufs_read_part(args, 0, NULL, 0, &psize);
++	if (err == 0 && off > psize) {
++		err = EINVAL;
++	}
++	if (err != 0) {
++		sf_reply(so, err, 0, false);
++		printf("SWEET FILES: netlog PART %s -> %d\n", args, err);
++		return;
++	}
++	if (len == 0 || len > psize - off) {
++		len = psize - off;
++	}
++	uint8_t *buf = kalloc_data(cap, Z_WAITOK);
++	if (buf == NULL) {
++		sf_reply(so, ENOMEM, 0, false);
++		return;
++	}
++	sf_reply(so, 0, len, true);
++	for (uint64_t done = 0; done < len && err == 0;) {
++		uint32_t chunk = (uint32_t)MIN((uint64_t)cap, len - done);
++		err = sweet_ufs_read_part(args, off + done, buf, chunk, NULL);
++		if (err == 0) {
++			err = sf_send(so, buf, chunk);
++		}
++		done += chunk;
++	}
++	kfree_data(buf, cap);
++	printf("SWEET FILES: netlog PART %s %llu %llu (of %llu) -> %d\n", args, off, len, psize, err);
++}
++
+ static void
+ nl_info(socket_t so)
+ {
+@@ -798,9 +867,9 @@ nl_info(socket_t so)
+ 	const uint8_t *b = (const uint8_t *)&ip;
+ 	int w = snprintf(out, 4096,
+ 	    "uptime %u s\nnetlog %u.%u.%u.%u:%u en0, %u PC connections, %u open\nlog %llu bytes since boot\n"
+-	    "watchdog %s\nboot-args %s\n",
++	    "prevlog %u bytes\nwatchdog %s\nboot-args %s\n",
+ 	    nl_uptime_s(), b[0], b[1], b[2], b[3], nl_port, nl_auth, nl_live,
+-	    (unsigned long long)sweet_log_position(), davinci_wdt_summary(), PE_boot_args());
++	    (unsigned long long)sweet_log_position(), sweet_prevlog_size(), davinci_wdt_summary(), PE_boot_args());
+ 	nl_send_text(so, out, w > 0 ? MIN((uint32_t)w, 4095u) : 0u);
+ 	kfree_data(out, 4096);
+ }
+@@ -852,6 +921,12 @@ nl_conn_thread(void *arg, wait_result_t wr __unused)
+ 		nl_ls(so, line + 3);
+ 	} else if (strcmp(line, "INFO") == 0) {
+ 		nl_info(so);
++	} else if (strcmp(line, "PREVLOG") == 0) {
++		nl_prevlog(so);
++	} else if (strncmp(line, "PART ", 5) == 0) {
++		sf_lock();
++		nl_part(so, line + 5);
++		sf_unlock();
+ 	} else if (strcmp(line, "FASTBOOT") == 0 || strcmp(line, "CMD fastboot") == 0) {
+ 		nl_fastboot(so, "netlog FASTBOOT");
+ 	} else {
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 5bb5266..ef13628 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -900,6 +900,127 @@ struct sweet_log_header {
+ 	uint64_t total, seq;
+ };
+ 
++/*
++ * davinci (0180), with davincinetlog=1: the previous boot's console log, read back from the end of the partition
++ * before this boot's first flush overwrites it, and served by netlog's PREVLOG (sweet_files.c): a panic or a hang
++ * of the boot before is not lost. With davinciwdt=1 the panic path also writes the whole ring once
++ * (sweet_log_flush_panic, SweetPlatformExpert.cpp), so the panic text itself reaches the disk.
++ */
++#include <kern/kalloc.h>
++
++static char *sweet_prevlog;             /* ring order, SWEET_LOG_SIZE bytes */
++static uint64_t sweet_prevlog_start;    /* ring offset of the oldest byte kept */
++static uint32_t sweet_prevlog_len;
++static uint64_t sweet_log_base, sweet_log_seq_last;
++
++uint32_t sweet_prevlog_size(void);
++uint32_t sweet_prevlog_copy(uint64_t off, char *out, uint32_t max);
++void sweet_log_flush_panic(void);
++
++uint32_t
++sweet_prevlog_size(void)
++{
++	return sweet_prevlog != NULL ? sweet_prevlog_len : 0;
++}
++
++uint32_t
++sweet_prevlog_copy(uint64_t off, char *out, uint32_t max)
++{
++	if (sweet_prevlog == NULL || off >= sweet_prevlog_len) {
++		return 0;
++	}
++	uint32_t n = (uint32_t)MIN((uint64_t)max, sweet_prevlog_len - off);
++	for (uint32_t i = 0; i < n; i++) {
++		out[i] = sweet_prevlog[(sweet_prevlog_start + off + i) % SWEET_LOG_SIZE];
++	}
++	return n;
++}
++
++static void
++sweet_prevlog_read(uint64_t base)
++{
++	const uint8_t *bb = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	struct sweet_log_header h;
++	uint32_t on = 0;
++	int err;
++
++	PE_parse_boot_argn("davincinetlog", &on, sizeof(on));
++	if (on == 0) {
++		return;
++	}
++	bzero(&h, sizeof(h));
++	lck_mtx_lock(&sweet_ufs_lock);
++	err = ufs_read_blocks(base, 1);
++	if (err == 0) {
++		memcpy(&h, bb, sizeof(h));
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	if (err != 0 || memcmp(h.magic, "SWEETLOG", 8) != 0 || h.size != SWEET_LOG_SIZE || h.total == 0) {
++		printf("SWEET LOG: no previous boot's log at block 0x%llx (%d)\n", base, err);
++		return;
++	}
++	char *ring = kalloc_data(SWEET_LOG_SIZE, Z_WAITOK);
++	if (ring == NULL) {
++		return;
++	}
++	for (uint32_t blk = 0; err == 0 && blk < SWEET_LOG_SIZE / UFS_BLOCK;) {
++		uint32_t n = MIN(SWEET_LOG_SIZE / UFS_BLOCK - blk, BOUNCE_SIZE / UFS_BLOCK);
++		lck_mtx_lock(&sweet_ufs_lock);
++		err = ufs_read_blocks(base + 1 + blk, n);
++		if (err == 0) {
++			memcpy(ring + (uint64_t)blk * UFS_BLOCK, bb, (size_t)n * UFS_BLOCK);
++		}
++		lck_mtx_unlock(&sweet_ufs_lock);
++		blk += n;
++	}
++	if (err != 0) {
++		kfree_data(ring, SWEET_LOG_SIZE);
++		printf("SWEET LOG: previous boot's log unreadable (%d)\n", err);
++		return;
++	}
++	uint32_t len = (uint32_t)MIN(h.total, (uint64_t)SWEET_LOG_SIZE);
++	sweet_prevlog_start = (h.total - len) % SWEET_LOG_SIZE;
++	sweet_prevlog_len = len;
++	sweet_prevlog = ring;
++	printf("SWEET LOG: previous boot's log kept for netlog PREVLOG: %u bytes (%llu written, flush %llu)\n",
++	    len, h.total, h.seq);
++}
++
++/* Panic path only (interrupts off, other CPUs stopped): ring + header to disk, once; skipped if a transfer was on. */
++void
++sweet_log_flush_panic(void)
++{
++	static uint32_t once;
++	void *bounce = (void *)(su.dma + DMA_BOUNCE);
++	if (sweet_log_base == 0 || !su.ready || __atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL) != 0u) {
++		return;
++	}
++	if (!lck_mtx_try_lock(&sweet_ufs_lock)) {
++		return;
++	}
++	uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
++	int error = 0;
++	for (uint32_t blk = 0; error == 0 && blk < SWEET_LOG_SIZE / UFS_BLOCK;) {
++		uint32_t n = MIN(SWEET_LOG_SIZE / UFS_BLOCK - blk, BOUNCE_SIZE / UFS_BLOCK);
++		memcpy(bounce, sweet_log_ring + (uint64_t)blk * UFS_BLOCK, (size_t)n * UFS_BLOCK);
++		error = ufs_write_blocks(sweet_log_base + 1 + blk, n);
++		blk += n;
++	}
++	if (error == 0) {
++		struct sweet_log_header h = {
++			.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
++			.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = sweet_log_seq_last + 1,
++		};
++		bzero(bounce, UFS_BLOCK);
++		memcpy(bounce, &h, sizeof(h));
++		error = ufs_write_blocks(sweet_log_base, 1);
++	}
++	if (error == 0) {
++		error = ufs_sync_cache();
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++}
++
+ static void
+ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -909,6 +1030,8 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 
+ 	printf("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
+ 	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, base);
++	sweet_prevlog_read(base);       /* davinci (0180): before the first flush overwrites it */
++	sweet_log_base = base;
+ 	for (bool first = true;; first = false) {
+ 		if (!first) {
+ 			(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (int)sweet_log_secs);
+@@ -949,6 +1072,7 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 			return;
+ 		}
+ 		flushed = total;
++		sweet_log_seq_last = seq;
+ 	}
+ }
+ 
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index fa3ebbd..ee2102d 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -158,14 +158,16 @@ SweetPlatformExpert::setGMTTimeOfDay(long secs)
+  *    davinciwdtbite (120) s bite and pet every 10 s by a kernel thread; if no SpringBoard runs davinciwdtboot
+  *    (600) s after boot (0 = no limit), petting stops and the bite resets the phone into fastboot (proven on
+  *    davinci with the GPU shims: ~55 s for a 30 s bite). A panic waits 10 s (the screen keeps what it shows)
+- *    then resets into fastboot (PE_halt_restart), with a 30 s bite behind it if the panic path hangs; a
+- *    reboot or shutdown asked by iOS goes to fastboot too.
++ *    then resets into fastboot (PE_halt_restart), with a 30 s bite behind it if the panic path hangs, after
++ *    writing the console ring to disk once (netlog PREVLOG at the next boot); a reboot or shutdown asked by
++ *    iOS goes to fastboot too.
+  */
+ #include <kern/clock.h>
+ 
+ extern "C" int davinci_proc_running(const char *name);	/* bsd/dev/sweet_files.c (0180) */
+ extern "C" void davinci_netlog_start(void);		/* bsd/dev/sweet_files.c (0180) */
+ extern "C" void sweet_log_flush_now(void);		/* bsd/dev/sweet_ufs.c */
++extern "C" void sweet_log_flush_panic(void);		/* bsd/dev/sweet_ufs.c (0180): ring to disk, once */
+ 
+ #define DV_SPMI_CORE            0x0c440000UL
+ #define DV_SPMI_CFG             0x0c40a000UL
+@@ -381,6 +383,7 @@ dv_halt_restart(unsigned int type)
+ 		if (dv_wdt != NULL) {
+ 			dv_wdt_arm(30);
+ 		}
++		sweet_log_flush_panic();        /* the panic text to disk: netlog PREVLOG at the next boot */
+ 		uint64_t end = mach_absolute_time() + dv_abs_10s;      /* the screen keeps the panic 10 s */
+ 		while (mach_absolute_time() < end) {
+ 			__asm__ volatile ("yield");
