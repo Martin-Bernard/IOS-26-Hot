@@ -2,6 +2,7 @@ name: ssh-davinci
 
 # davinci (Mi 9T, 0195 usb): only the SSH shell tools of userland.yml (same recipes, same ios-cc):
 # dash (/bin/sh), dropbearmulti (root, public key only) and toybox, for the cust partition.
+# -std=gnu17: dash 0.5.12 keeps K&R definitions (commandcmd(argc, argv)) that Xcode 26's default C23 refuses.
 # USB networking itself (CDC-NCM, 192.168.7.2, TCP 2223 file server) is in the kernel (xnu.yml).
 on:
   workflow_dispatch:
@@ -46,7 +47,7 @@ jobs:
             git clone --depth 1 --branch v0.5.12 https://git.kernel.org/pub/scm/utils/dash/dash.git work/userland/src/dash-0.5.12
             cd work/userland/src/dash-0.5.12
             ./autogen.sh
-            CC="$CC_IOS" CC_FOR_BUILD=/usr/bin/clang ac_cv_func_strchrnul=no ac_cv_func_stat64=no ac_cv_func_open64=no \
+            CC="$CC_IOS" CFLAGS="-O2 -std=gnu17" CC_FOR_BUILD=/usr/bin/clang ac_cv_func_strchrnul=no ac_cv_func_stat64=no ac_cv_func_open64=no \
               ./configure --host=aarch64-apple-darwin
             make -j4
             strip -x src/dash
@@ -74,7 +75,7 @@ jobs:
           open("src/svr-auth.c", "w").write(sa)
           PY
             autoconf && autoheader
-            CC="$CC_IOS" ac_cv_func_strchrnul=no ac_cv_func_getpass=yes ac_cv_func_utmpname=no ac_cv_func_utmpxname=no \
+            CC="$CC_IOS" CFLAGS="-O2 -std=gnu17" ac_cv_func_strchrnul=no ac_cv_func_getpass=yes ac_cv_func_utmpname=no ac_cv_func_utmpxname=no \
               ./configure --host=aarch64-apple-darwin --disable-zlib --disable-syslog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx --disable-pututline --disable-pututxline --disable-lastlog
             make -j4 PROGRAMS="dropbear dbclient dropbearkey scp" MULTI=1
             strip -x dropbearmulti
