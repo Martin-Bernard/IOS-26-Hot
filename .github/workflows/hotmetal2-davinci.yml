@@ -54,6 +54,12 @@ jobs:
           fi
           chmod +x work/userland/bin/ios-cc tools/*.sh
 
+      - name: Host test of the exact-repeat elision (perf8, M2V_ELIDE)
+        run: |
+          clang++ -std=c++17 -O1 -Wall -Wextra -o elide_test phone/metal2/elide_test.cpp
+          ./elide_test | tee elide_test.log
+          grep -q ELIDE_TEST_OK elide_test.log
+
       - name: Build metal2vulkan bridge (libnative_metal_bridge.a)
         run: |
           rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
@@ -95,6 +101,8 @@ jobs:
           cmp rel/Extensions/HotMetal2.bundle/Info.plist "$B/Info.plist"
           strings -a "$B/HotMetal2" | grep -c "PASS %016llx" || { echo "pass inventory missing"; exit 1; }
           strings -a "$B/HotMetal2" | grep -c "M2V_RENDER_AREA" || { echo "render area switch missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "M2V_ELIDE" || { echo "elision switch missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "E elide%d elided%llu" || { echo "elision telemetry missing"; exit 1; }
           if cmp -s rel/Extensions/HotMetal2.bundle/_CodeSignature/CodeResources "$B/_CodeSignature/CodeResources"; then echo "CodeResources: same as the release"; else echo "CodeResources: changed"; fi
           ls -la "$B" "$B/_CodeSignature"
           (cd dist && shasum -a 256 HotMetal2.bundle/HotMetal2 HotMetal2.bundle/Info.plist HotMetal2.bundle/libvulkan_freedreno.dylib HotMetal2.bundle/_CodeSignature/CodeResources | tee SHA256SUMS)

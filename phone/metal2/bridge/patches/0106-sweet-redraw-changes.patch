@@ -1,0 +1,55 @@
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/render.rs b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+index c687980..701e5d8 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/render.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+@@ -712,6 +712,50 @@ impl RenderPipelineState {
+         }
+     }
+ 
++    /// IOS-26-Hot davinci 0106: why a draw of this state, repeated with every input the same and
++    /// nothing recorded between, could leave an attachment or memory other than the first left
++    /// them; 0 where it cannot (an idempotent redraw, which a consumer may leave out). Bits:
++    /// 1 the fragment function reads a color it draws into (input attachment, rasterization-order
++    /// access, interlocked storage attachment, imageblock, shader-side stencil); 2 a stage writes
++    /// memory; 4 the state has a depth or stencil format (its operations may count); 8 a color is
++    /// blended; 16 tessellation, vertex amplification or no rasterization; 32 a tile state. With
++    /// none of them, each fragment of the second draw computes, from the same inputs, the value
++    /// the first wrote at the same sample, and writes it under the same mask: the attachments are
++    /// unchanged, and no memory is written.
++    pub fn redraw_changes(&self) -> u32 {
++        match &self.0 {
++            Kind::Graphics(state) => {
++                let g = &state.base().graphics;
++                let mut why = 0;
++                if !g.input_attachments.is_empty()
++                    || g.rasterization_order_attachment_access
++                    || !g.storage_attachments.is_empty()
++                    || g.fragment_imageblock.is_some()
++                    || g.shadow_stencil.is_some()
++                {
++                    why |= 1;
++                }
++                if g.vertex_writes_memory || g.fragment_writes_memory {
++                    why |= 2;
++                }
++                if g.depth_format.is_some() || g.stencil_format.is_some() {
++                    why |= 4;
++                }
++                if g.color_attachments.iter().flatten().any(|c| c.blend.is_some()) {
++                    why |= 8;
++                }
++                if g.tessellation.is_some()
++                    || g.max_vertex_amplification_count > 1
++                    || g.rasterizer_discard
++                {
++                    why |= 16;
++                }
++                why
++            }
++            Kind::Tile(_) => 32,
++        }
++    }
++
+     /// Whether the state's vertex function writes `[[point_size]]`: a runtime extension, with no
+     /// Metal counterpart (`MTLRenderPipelineReflection` does not state it). It is the compiled
+     /// pipeline's `GraphicsState::writes_point_size`, from the translated vertex stage's

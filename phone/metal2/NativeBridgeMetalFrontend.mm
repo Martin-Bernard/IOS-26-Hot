@@ -11,6 +11,9 @@
 #import <IOSurface/IOSurfaceRef.h>
 #import <objc/runtime.h>
 #include <algorithm>
+#include <memory>
+#include <set>
+#include "Elide.h"
 #include <atomic>
 #include <initializer_list>
 #include <mutex>
@@ -803,7 +806,11 @@ static std::string quartzCoreCallers();
 - (NSUInteger)resourceIndex {return 0;}
 - (NSUInteger)uniqueIdentifier {return (NSUInteger)(uintptr_t)_handle;}
 @end
-@interface NBRenderPipeline : NBObject
+@interface NBRenderPipeline : NBObject {
+@public
+ elide::Layout _elideLayouts[elide::kSlots];  // perf8: its vertex descriptor's buffers (M2V_ELIDE)
+ bool _elideHasLayouts,_elideIdempotent;      // a vertex descriptor; metal2vulkan's redraw_changes() is 0
+}
 @property(nonatomic) NmbRenderPipeline *handle;
 @property(nonatomic,copy) NSString *inventoryName;   // its fragment function's name (perf5 pass inventory)
 @property(nonatomic,copy) NSString *inventoryBlend;  // perf7: "{<writeMask hex>o|b<src>.<dst>,...}" per colour attachment (PASS lines)
@@ -925,7 +932,10 @@ static void notified(void *context,uint64_t value) {
 @property(nonatomic,strong) NSMutableDictionary *userDict;
 - (void)refuse:(NSString *)what;
 @end
-@interface NBEncoder : NBObject
+@interface NBEncoder : NBObject {
+@public
+ std::unique_ptr<elide::Track> _elide;  // perf8: a render encoder's state for leaving out exact repeats (M2V_ELIDE)
+}
 @property(nonatomic) NmbEncoder *handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
 @property(nonatomic) BOOL refused;
@@ -971,6 +981,7 @@ static void waitForResource(id resource) {
   [_commandBuffer.resourceOwners addObject:buffer];
   if([(NBBuffer *)buffer surfaceOwner]){[_commandBuffer.surfaces addObject:buffer];[_commandBuffer.writtenSurfaces addObject:buffer];}
  }
+ if(_elide)_elide->setBuffer(stage,index,(__bridge const void *)buffer,buffer?(const uint8_t *)[(NBBuffer *)buffer contents]:nullptr,buffer?[(NBBuffer *)buffer length]:0,offset);
  [self check:nmb_encoder_set_buffer(_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"];
 }
 - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
@@ -983,16 +994,19 @@ static void waitForResource(id resource) {
   const MTLTextureUsage u=t.usage;
   if(!u || (u&MTLTextureUsageShaderWrite))[_commandBuffer.writtenSurfaces addObject:t];
  }
+ if(_elide)_elide->setTexture(stage,index,(__bridge const void *)texture);
  [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
 }
 - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
  if(_refused)return;
  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
  if(sampler)[_commandBuffer.resourceOwners addObject:sampler];
+ if(_elide)_elide->setSampler(stage,index,(__bridge const void *)sampler);
  [self check:nmb_encoder_set_sampler(_handle,stage,sampler?[(NBSampler *)sampler handle]:nullptr,(uint32_t)index) what:"setSamplerState"];
 }
 - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
  if(_refused)return;
+ if(_elide)_elide->setBytes(stage,index,bytes,length);
  [self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];
 }
 - (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
@@ -1000,6 +1014,7 @@ static void waitForResource(id resource) {
  if(![(id)fence isKindOfClass:[NBFence class]]){[_commandBuffer refuse:@"foreign fence"];return;}
  [_commandBuffer.resourceOwners addObject:fence];
  NmbFence *handle=[(NBFence *)fence handle];
+ if(_elide)_elide->changed();
  [self check:update?nmb_encoder_update_fence(_handle,handle,stages):nmb_encoder_wait_fence(_handle,handle,stages) what:update?"updateFence":"waitForFence"];
 }
 - (void)retainUsedResource:(id)r usage:(MTLResourceUsage)u {
@@ -1015,6 +1030,7 @@ static void waitForResource(id resource) {
 - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
 - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
  if(_refused)return;
+ if(_elide)_elide->setOffset(stage,index,offset);
  [self check:nmb_encoder_set_buffer_offset(_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"];
 }
 @end
@@ -1137,6 +1153,7 @@ static void waitForResource(id resource) {
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
  if(_inventory || (_full && skipCycle().on)){_inventoryFragment=[(NBRenderPipeline *)state inventoryName];_inventoryBlend=[(NBRenderPipeline *)state inventoryBlend];}
  [self.commandBuffer.resourceOwners addObject:state];
+ if(_elide){NBRenderPipeline *p=(NBRenderPipeline *)state;_elide->setPipeline((__bridge const void *)p,p->_elideHasLayouts?p->_elideLayouts:nullptr,p->_elideIdempotent);}
  [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
@@ -1183,11 +1200,13 @@ static void waitForResource(id resource) {
  if(self.refused)return;
  if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
  if(state)[self.commandBuffer.resourceOwners addObject:state];
+ if(_elide)_elide->changed();
  [self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"];
 }
 - (void)setViewport:(MTLViewport)v {
  if(self.refused)return;
  const double values[6]={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
+ if(_elide)_elide->setValues(0,values,6);
  [self check:nmb_render_set_viewport(self.handle,values) what:"setViewport"];
 }
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)c {if(v && c)[self setViewport:v[0]];}
@@ -1195,6 +1214,7 @@ static void waitForResource(id resource) {
  if(self.refused)return;
  if(_inventory)snprintf(_inventoryScissor,sizeof _inventoryScissor,"@%lu,%lu,%lux%lu",(unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height);
  const uint64_t values[4]={r.x,r.y,r.width,r.height};
+ if(_elide){const double d[4]={(double)r.x,(double)r.y,(double)r.width,(double)r.height};_elide->setValues(1,d,4);}
  [self check:nmb_render_set_scissor(self.handle,values) what:"setScissorRect"];
 }
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)c {if(r && c)[self setScissorRect:r[0]];}
@@ -1205,6 +1225,7 @@ static void waitForResource(id resource) {
 // The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
 - (void)raster {
  if(self.refused)return;
+ if(_elide)_elide->changed();
  NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
  [self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"];
 }
@@ -1213,11 +1234,13 @@ static void waitForResource(id resource) {
 - (void)setTriangleFillMode:(MTLTriangleFillMode)f {objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];}
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
  if(self.refused)return;
+ if(_elide)_elide->changed();
  [self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"];
 }
-- (void)setLineWidth:(float)width {if(self.refused)return;[self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"];}
+- (void)setLineWidth:(float)width {if(self.refused)return;if(_elide)_elide->changed();[self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"];}
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
  if(self.refused)return;
+ if(_elide)_elide->setVisibility(mode!=MTLVisibilityResultModeDisabled);
  [self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"];
 }
 - (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si {
@@ -1231,13 +1254,15 @@ static void waitForResource(id resource) {
 - (void)setTileBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {(void)p;(void)n;(void)i;if(self.refused)return;[self.commandBuffer refuse:@"tile shaders are not supported"];}
 - (void)dispatchThreadsPerTile:(MTLSize)size {(void)size;if(self.refused)return;[self.commandBuffer refuse:@"tile shaders are not supported"];}
 - (void)dispatchThreadsPerTile:(MTLSize)size inRegion:(MTLRegion)region {(void)size;(void)region;if(self.refused)return;[self.commandBuffer refuse:@"tile shaders are not supported"];}
-- (void)setStencilReferenceValue:(uint32_t)v {if(self.refused)return;[self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"];}
+- (void)setStencilReferenceValue:(uint32_t)v {if(self.refused)return;if(_elide)_elide->changed();[self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"];}
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
  if(self.refused)return;
+ if(_elide)_elide->changed();
  [self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"];
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
  if(self.refused)return;
+ if(_elide)_elide->changed();
  const float c[4]={r,g,b,a};[self check:nmb_render_set_blend_color(self.handle,c) what:"setBlendColor"];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
@@ -1245,6 +1270,10 @@ static void waitForResource(id resource) {
  gDraws++;self.commandBuffer->encodedWork.draws++;
  [self inventoryDraw:n instances:i indexed:false];
  if(_full && skipDraw(_inventoryFragment))return;
+ if(_elide) {
+  elide::Call call;call.type=t;call.count=n;call.instances=i;call.baseInstance=b;call.first=s;
+  if(_elide->draw(call,nullptr,0))return;
+ }
  [self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
@@ -1261,6 +1290,13 @@ static void waitForResource(id resource) {
  gDraws++;self.commandBuffer->encodedWork.draws++;
  [self inventoryDraw:n instances:i indexed:true];
  if(_full && skipDraw(_inventoryFragment))return;
+ if(_elide) {
+  elide::Call call;call.indexed=1;call.type=t;call.count=n;call.instances=i;call.baseInstance=bi;call.baseVertex=v;call.indexType=k;
+  const uint8_t *contents=(const uint8_t *)[(NBBuffer *)b contents];const uint64_t length=[(NBBuffer *)b length];
+  // As metal2vulkan's draw_indexed_primitives reads them: from the offset's low 32 bits, rounded down to an index.
+  const uint64_t size=k==MTLIndexTypeUInt16?2:4,low=(uint64_t)(uint32_t)o,at=low-low%size;
+  if(_elide->draw(call,contents && at<=length?contents+at:nullptr,contents && at<=length?length-at:0))return;
+ }
  [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
@@ -1548,6 +1584,7 @@ static void scheduled(void *context);
  NBRenderEncoder *renderEncoder=[NBRenderEncoder new];
  if(passPixels>=2000000 && inventoryOn())renderEncoder->_inventory=true;
  if(passPixels>=2000000)renderEncoder->_full=true;
+ if(elide::enabled())renderEncoder->_elide.reset(new elide::Track());
  return [self encoder:renderEncoder handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
@@ -2476,6 +2513,35 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
  if(logJournal)journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),NBCost::now().since(costBegan));
  if(!handle)return failWith<id<MTLRenderPipelineState>>(error,@"render pipeline",nil);
  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.inventoryName=d.fragmentFunction?d.fragmentFunction.name:@"-";
+ {
+  // perf8 (M2V_ELIDE): whether an exact repeat of a draw of this pipeline changes nothing (metal2vulkan 0106), and the vertex
+  // descriptor's buffers, whose bytes a repeat must fetch the same.
+  const uint32_t why=nmb_render_pipeline_redraw_changes(handle);
+  bool known=true;
+  MTLVertexDescriptor *vd=d.vertexDescriptor;
+  if(vd) {
+   for(NSUInteger a=0;a<31;a++) {
+    MTLVertexAttributeDescriptor *at=vd.attributes[a];if(at.format==MTLVertexFormatInvalid)continue;
+    if(at.bufferIndex>=elide::kSlots){known=false;break;}
+    elide::Layout &l=state->_elideLayouts[at.bufferIndex];l.used=true;
+    const uint32_t end=(uint32_t)at.offset+16;if(end>l.extent)l.extent=end;
+   }
+   for(NSUInteger b=0;b<elide::kSlots && known;b++) {
+    elide::Layout &l=state->_elideLayouts[b];if(!l.used)continue;
+    MTLVertexBufferLayoutDescriptor *ld=vd.layouts[b];
+    l.stride=(uint32_t)ld.stride;l.step=(uint32_t)ld.stepFunction;l.rate=(uint32_t)ld.stepRate;
+    if(l.step>2)known=false;
+   }
+   state->_elideHasLayouts=true;
+  }
+  state->_elideIdempotent=known && why==0 && d.vertexFunction!=nil;
+  if(inventoryOn()) {
+   static std::mutex lock;static std::set<std::string> seen;
+   const std::string name=d.fragmentFunction?d.fragmentFunction.name.UTF8String:"-";
+   bool first=false;{std::lock_guard<std::mutex> g(lock);if(seen.size()<512)first=seen.insert(name).second;}
+   if(first){char line[200];snprintf(line,sizeof line,"P redraw%x%s %s",why,known?"":"v",name.c_str());sm2_logs(line);}
+  }
+ }
  if(inventoryOn()) {
   // perf7: what each draw does to the pass's colours, for the PASS lines: write mask (hex) and opaque (o) or blended (b src.dst factors).
   std::string tag="{";
@@ -2872,6 +2938,12 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   uint64_t area[5]={};
   if(nmb_render_area_stats(area))row("A area on%llu n%llu narrowed%llu wholekpx%llu keptkpx%llu",(unsigned long long)area[4],
    (unsigned long long)area[0],(unsigned long long)area[1],(unsigned long long)(area[2]>>10),(unsigned long long)(area[3]>>10));
+  {
+   // perf8: exact repeats left out (M2V_ELIDE): draws seen by the tracker, those it could compare, those left out.
+   elide::Counters &e=elide::counters();
+   row("E elide%d elided%llu cleared0 eligible%llu draws%llu",elide::enabled()?1:0,(unsigned long long)e.elided.load(),
+    (unsigned long long)e.eligible.load(),(unsigned long long)e.draws.load());
+  }
   uint64_t order[3]={};
   if(nmb_raster_order_stats(order))row("O order fetchonly%llu ordered%llu plain%llu",(unsigned long long)order[2],(unsigned long long)order[0],
    (unsigned long long)order[1]);

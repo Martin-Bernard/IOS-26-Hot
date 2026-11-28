@@ -1495,6 +1495,18 @@ pub extern "C" fn nmb_render_pipeline_release(pipeline: *mut NmbRenderPipeline) 
     release(pipeline)
 }
 
+/// davinci perf8 (metal2vulkan 0106): why a draw of the pipeline, repeated with every input the same and nothing
+/// recorded between, could change what the first left (`RenderPipelineState::redraw_changes`; 0: an idempotent
+/// redraw, which the plugin may leave out under `M2V_ELIDE`); `u32::MAX` for no pipeline.
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_pipeline_redraw_changes(pipeline: *mut NmbRenderPipeline) -> u32 {
+    if pipeline.is_null() {
+        return u32::MAX;
+    }
+    // SAFETY: a live handle the plugin made with nmb_render_pipeline_new*.
+    unsafe { &*pipeline }.0.redraw_changes()
+}
+
 // ---- binary archives ----
 
 pub struct NmbBinaryArchive(BinaryArchive);
