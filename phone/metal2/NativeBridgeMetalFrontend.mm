@@ -1923,9 +1923,39 @@ static void scheduled(void *context);
  return [self blitCommandEncoder];
 }
 // Present after the GPU work completes (no cross-process fence wait between an app's CAMetalLayer draw and backboardd's import).
-- (void)presentDrawable:(id<MTLDrawable>)drawable {if(drawable)[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable present];}];}
-- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t {if(drawable)[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAtTime:t];}];}
-- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)d {if(drawable)[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:d];}];}
+// davinci rendu2: Maps' drawable read 0 everywhere (black, alpha included) in backboardd's composite (journal 20261128-220728,
+// captures 0692/0693), with the GPU work done in 20 ms. For the first 4 presents of each process (HOT_MTL2_PROBE=0 in its
+// environment: none), the drawable's IOSurface is read by the CPU once the work completed (after finish cleaned the written
+// surfaces): 5 texels (centre, 4 corners inset by 16) and a sparse grid (every 64th texel of every 64th row) counted non-zero.
+// A = 0 everywhere: the GPU writes never reached the surface pages; A = 0xff, RGB 0: the app drew black; grid colours: the app
+// drew, look at backboardd's import. Then -present as before.
+static void nbProbeDrawable(id<MTLDrawable> drawable) {
+ static std::atomic<int> probes{0};
+ static int on=-1;
+ if(on<0){const char *v=getenv("HOT_MTL2_PROBE");on=(v && v[0]=='0')?0:1;}
+ if(!on || !drawable)return;
+ int k=probes.fetch_add(1,std::memory_order_relaxed);
+ if(k>=4)return;
+ char line[400];
+ id tex=[(id)drawable respondsToSelector:@selector(texture)]?((id(*)(id,SEL))objc_msgSend)((id)drawable,@selector(texture)):nil;
+ IOSurfaceRef s=(tex && [tex respondsToSelector:@selector(iosurface)])?[(id<MTLTexture>)tex iosurface]:NULL;
+ if(!s){snprintf(line,sizeof line,"probe present %d: drawable without an IOSurface texture",k+1);sm2_logs(line);return;}
+ const uint8_t *b=(const uint8_t *)IOSurfaceGetBaseAddress(s);
+ size_t bpr=IOSurfaceGetBytesPerRow(s),w=IOSurfaceGetWidth(s),h=IOSurfaceGetHeight(s),bpe=IOSurfaceGetBytesPerElement(s);
+ if(!b || bpe!=4 || w<64 || h<64 || bpr<w*4){
+  snprintf(line,sizeof line,"probe surface %u present %d: base %p %zux%zu bpe %zu bpr %zu, not read",IOSurfaceGetID(s),k+1,(const void *)b,w,h,bpe,bpr);
+  sm2_logs(line);return;
+ }
+ auto px=[&](size_t x,size_t y)->uint32_t{uint32_t v;memcpy(&v,b+y*bpr+x*4,4);return v;};
+ unsigned nz=0,tot=0;uint32_t orAll=0;
+ for(size_t y=0;y<h;y+=64)for(size_t x=0;x<w;x+=64){uint32_t v=px(x,y);tot++;if(v)nz++;orAll|=v;}
+ snprintf(line,sizeof line,"probe surface %u present %d %zux%zu bpr %zu fmt %08x: centre %08x corners %08x %08x %08x %08x ; grid %u/%u texels non-zero, OR %08x (BGRA read as a little-endian word: alpha in the top byte)",
+  IOSurfaceGetID(s),k+1,w,h,bpr,(unsigned)IOSurfaceGetPixelFormat(s),px(w/2,h/2),px(16,16),px(w-17,16),px(16,h-17),px(w-17,h-17),nz,tot,orAll);
+ sm2_logs(line);
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable {if(drawable)[self addCompletedHandler:^(id<MTLCommandBuffer>){nbProbeDrawable(drawable);[drawable present];}];}
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t {if(drawable)[self addCompletedHandler:^(id<MTLCommandBuffer>){nbProbeDrawable(drawable);[drawable presentAtTime:t];}];}
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)d {if(drawable)[self addCompletedHandler:^(id<MTLCommandBuffer>){nbProbeDrawable(drawable);[drawable presentAfterMinimumDuration:d];}];}
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
  NmbRenderPassDescriptor pass={};
  uint64_t passPixels=0;
