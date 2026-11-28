@@ -1,5 +1,5 @@
 /*
- * btd — Bluetooth on the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990), userland, like wland. Version 2.
+ * btd — Bluetooth on the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990), userland, like wland. Version 3.
  *
  * What it does, once per boot (launchd job org.iosonpixel.btd, KeepAlive false), every step logged as a
  * "BT: ..." line on /dev/console (kernel journal, disk journal, netlog) and on stdout (/var/local/btd.log):
@@ -25,7 +25,11 @@
  *
  * Imports NOTHING from libSystem (raw syscalls, no writable initialised data, no pointer tables); delivered in the
  * cust partition (SWEETPOV overlay, kernel 0162) with the firmware; the boot image only adds the launchd job.
+ *   7. (version 3) stays alive as the HCI relay for Apple's bluetoothd: real BD_ADDR by 0xFC14, H4 served on
+ *      /private/var/run/btd-hci.sock, libbtshim inserted into bluetoothd and BlueTool through kern.exec_inject
+ *      (see "7. relay" below and phone/bt/btshim.c).
  * Boot-args: davincibt=0 (do nothing), davincibtdelay=N (seconds before starting, default 30),
+ * davincibtrelay=0 (stop after stage 1, as btd 2), davincibtaddr=aa:bb:cc:dd:ee:ff (BD_ADDR to set),
  * davincibtfw=0 (never download the firmware), davincibtflow=0 (CTS ignored, stays at 115200),
  * davincibtbaud=N (operating speed: 115200, 921600, 1000000, 2000000, 3000000 = default, 3200000).
  */
@@ -1395,6 +1399,736 @@ static int send_nvm(const char *path)
 	return 0;
 }
 
+/* ---------- 7. relay for Apple's bluetoothd (btd 3) ----------
+ * bluetoothd (and BlueTool's built-in "boot") talk H4 through a PF_SYSTEM kernel control ("com.apple.uart.bluetooth"
+ * with BT_HCI_TRANSPORT=H4:POSIX:...), which our kernel does not publish and a user process cannot register. btd 3
+ * serves the H4 stream on the UNIX socket /private/var/run/btd-hci.sock (0666: bluetoothd and BlueTool run as mobile)
+ * and appends "libbtshim.dylib bluetoothd BlueTool" to kern.exec_inject: the kernel inserts the library at their next
+ * exec, and it turns their kernel-control socket into a connection here (phone/bt/btshim.c).
+ * Chip -> host: every H4 packet (events, ACL, SCO, ISO) goes to the client that sent the matching command (Command
+ * Complete / Status) or else to the newest client; the chip's debug log (ACL 0x2EDC) is dropped.
+ * Host -> chip: commands are forwarded, except vendor ones (OGF 0x3F: Broadcom's Write_BD_ADDR, firmware download,
+ * baud rate, sleep... meaningless to a WCN3990), answered here with Command Complete status 0. "Unknown HCI command"
+ * (0x01) for status-only commands newer than the chip (Bluetooth 5.2+) is rewritten to status 0.
+ * Every command and answer is logged (6 per opcode, then a 10 s summary): "BT: HCI <- c1 ..." / "BT: HCI -> c1 ...". */
+#define SYS_unlink 10
+#define SYS_chmod 15
+#define SYS_accept 30
+#define SYS_socket 97
+#define SYS_bind 104
+#define SYS_listen 106
+#define SYS_getsockopt 118
+
+#define RELAY_SOCK "/private/var/run/btd-hci.sock"
+#define RELAY_ADDRFILE "/private/var/run/btd-hci.addr"
+#define SHIM_LIB "/private/var/local/lib/libbtshim.dylib"
+#define NCLI 4
+
+static long g_lfd;                 /* listening socket */
+static long g_cfd[NCLI];           /* client fd + 1, 0 = free */
+static u32 g_cseq[NCLI], g_seq;    /* connection order: the newest open client gets the unsolicited traffic */
+static u32 g_cpid[NCLI];
+static u8 g_cb[NCLI][1100];        /* partial H4 packet from each client */
+static unsigned g_cbn[NCLI];
+static u16 g_pop[16];              /* commands forwarded to the chip, waiting for their answer */
+static u8 g_pcli[16];
+static unsigned g_pn;
+static u8 g_pkt[4200];
+static u16 g_seen_op[96];          /* per-opcode log budget */
+static u8 g_seen_n[96];
+static u32 g_n_cmd, g_n_fake, g_n_fwd, g_n_evt, g_n_aclin, g_n_aclout, g_n_drop, g_n_rew;
+static u32 g_n_inq, g_n_inqres, g_n_lescan, g_n_leadv, g_n_conn;
+static u8 g_scan_on;
+
+static int log_budget(u16 op)
+{
+	for (unsigned i = 0; i < 96; i++) {
+		if (g_seen_n[i] && g_seen_op[i] == op)
+			return g_seen_n[i] < 6 ? ++g_seen_n[i] : 0;
+		if (!g_seen_n[i]) {
+			g_seen_op[i] = op;
+			g_seen_n[i] = 1;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+struct opname {
+	u16 op;
+	char n[32];
+};
+static const struct opname k_ops[] = {
+	{ 0x0401, "Inquiry" },
+	{ 0x0402, "Inquiry_Cancel" },
+	{ 0x0405, "Create_Connection" },
+	{ 0x0419, "Remote_Name_Request" },
+	{ 0x0c01, "Set_Event_Mask" },
+	{ 0x0c03, "HCI_Reset" },
+	{ 0x0c05, "Set_Event_Filter" },
+	{ 0x0c13, "Write_Local_Name" },
+	{ 0x0c14, "Read_Local_Name" },
+	{ 0x0c18, "Write_Page_Timeout" },
+	{ 0x0c1a, "Write_Scan_Enable" },
+	{ 0x0c1e, "Write_Inquiry_Scan_Activity" },
+	{ 0x0c24, "Write_Class_Of_Device" },
+	{ 0x0c31, "Set_Ctrl_To_Host_Flow_Control" },
+	{ 0x0c33, "Host_Buffer_Size" },
+	{ 0x0c45, "Write_Inquiry_Mode" },
+	{ 0x0c52, "Write_Extended_Inquiry_Response" },
+	{ 0x0c56, "Write_Simple_Pairing_Mode" },
+	{ 0x0c5b, "Write_Default_Errn_Data_Report" },
+	{ 0x0c63, "Set_Event_Mask_Page_2" },
+	{ 0x0c6d, "Write_LE_Host_Supported" },
+	{ 0x0c7a, "Write_Secure_Connections_Host" },
+	{ 0x1001, "Read_Local_Version" },
+	{ 0x1002, "Read_Local_Supported_Commands" },
+	{ 0x1003, "Read_Local_Supported_Features" },
+	{ 0x1004, "Read_Local_Extended_Features" },
+	{ 0x1005, "Read_Buffer_Size" },
+	{ 0x1009, "Read_BD_ADDR" },
+	{ 0x2001, "LE_Set_Event_Mask" },
+	{ 0x2002, "LE_Read_Buffer_Size" },
+	{ 0x2003, "LE_Read_Local_Features" },
+	{ 0x2005, "LE_Set_Random_Address" },
+	{ 0x2006, "LE_Set_Adv_Parameters" },
+	{ 0x200a, "LE_Set_Adv_Enable" },
+	{ 0x200b, "LE_Set_Scan_Parameters" },
+	{ 0x200c, "LE_Set_Scan_Enable" },
+	{ 0x200f, "LE_Read_Accept_List_Size" },
+	{ 0x2018, "LE_Rand" },
+	{ 0x201c, "LE_Read_Supported_States" },
+	{ 0x202f, "LE_Read_Maximum_Data_Length" },
+	{ 0x2041, "LE_Set_Ext_Scan_Parameters" },
+	{ 0x2042, "LE_Set_Ext_Scan_Enable" },
+	{ 0x204a, "LE_Read_Periodic_Adv_List_Size" },
+	{ 0x2060, "LE_Read_Buffer_Size_v2" },
+	{ 0x2074, "LE_Set_Host_Feature" },
+	{ 0x207d, "LE_Set_Default_Subrate" },
+};
+
+static void lop(u16 op)
+{
+	lx(op, 4);
+	for (unsigned i = 0; i < sizeof(k_ops) / sizeof(k_ops[0]); i++)
+		if (k_ops[i].op == op) {
+			ls(" ");
+			ls(k_ops[i].n);
+			return;
+		}
+	if ((op >> 10) == 0x3f)
+		ls(" (fabricant)");
+}
+
+/* status-only commands newer than the WCN3990 (HCI 10 = 5.1): "unknown command" rewritten to success */
+static int status_only_new(u16 op)
+{
+	return op == 0x2074 || op == 0x207d || op == 0x0c5b || op == 0x0c63 || op == 0x0c31 || op == 0x0c33 ||
+	       op == 0x2079 || op == 0x2085 || op == 0x2086;
+}
+
+static void cli_close(int i, const char *why)
+{
+	lbegin();
+	ls("client c");
+	ld(i + 1);
+	ls(" (pid ");
+	ld(g_cpid[i]);
+	ls(") ferme : ");
+	ls(why);
+	lend();
+	sc6(SYS_close, g_cfd[i] - 1, 0, 0, 0, 0, 0);
+	g_cfd[i] = 0;
+	g_cbn[i] = 0;
+}
+
+static int cli_active(void)
+{
+	int best = -1;
+	for (int i = 0; i < NCLI; i++)
+		if (g_cfd[i] && (best < 0 || g_cseq[i] > g_cseq[best]))
+			best = i;
+	return best;
+}
+
+static void cli_send(int i, const u8 *b, unsigned n)
+{
+	if (i < 0 || !g_cfd[i]) {
+		g_n_drop++;
+		return;
+	}
+	unsigned off = 0;
+	u64 end = now_us() + 2000000;
+	while (off < n) {
+		long w = sc6(SYS_write, g_cfd[i] - 1, (long)(b + off), n - off, 0, 0, 0);
+		if (w > 0) {
+			off += (unsigned)w;
+			continue;
+		}
+		if (w == -35 /* EAGAIN */ && now_us() < end) {
+			yield();
+			continue;
+		}
+		cli_close(i, w == 0 ? "ecriture nulle" : "ecriture refusee");
+		return;
+	}
+}
+
+/* chip -> host framer: 1 = one complete packet (H4 type byte first) in g_pkt, *n = its length */
+static int relay_next(unsigned *n)
+{
+	for (;;) {
+		if (!g_rxn)
+			return 0;
+		u8 t = g_rx[0];
+		unsigned need;
+		if (t == 0x04) {
+			if (g_rxn < 3)
+				return 0;
+			need = 3u + g_rx[2];
+		} else if (t == 0x02 || t == 0x05) {
+			if (g_rxn < 5)
+				return 0;
+			u32 len = g_rx[3] | (u32)g_rx[4] << 8;
+			if (t == 0x05)
+				len &= 0x3fff;
+			need = 5u + len;
+			if (need > sizeof(g_pkt)) {
+				g_noise++;
+				rx_drop(1);
+				continue;
+			}
+			if (t == 0x02 && ((g_rx[1] | (u32)g_rx[2] << 8) & 0x0fff) == 0x0edc) {
+				if (g_rxn < need)
+					return 0;
+				g_dbg++;
+				rx_drop(need);
+				continue;
+			}
+		} else if (t == 0x03) {
+			if (g_rxn < 4)
+				return 0;
+			need = 4u + g_rx[3];
+		} else if (t == 0xfd || t == 0xfe || t == 0xfc) {
+			g_ibs++;
+			rx_drop(1);
+			if (t == 0xfd) {
+				u8 ack = 0xfc;
+				tx(&ack, 1, 50);
+			}
+			continue;
+		} else {
+			if (g_noise++ < 8) {
+				lbegin();
+				ls("relais : octet hors paquet ");
+				lx(t, 2);
+				lend();
+			}
+			rx_drop(1);
+			continue;
+		}
+		if (g_rxn < need)
+			return 0;
+		memcpy(g_pkt, g_rx, need);
+		*n = need;
+		rx_drop(need);
+		return 1;
+	}
+}
+
+static void chip_packet(u8 *p, unsigned n)
+{
+	int to = cli_active();
+	if (p[0] == 0x04) {
+		g_n_evt++;
+		u8 code = p[1];
+		u16 op = 0;
+		int is_ans = 0;
+		if (code == 0x0e && n >= 6) {
+			op = p[4] | (u16)p[5] << 8;
+			is_ans = 1;
+		} else if (code == 0x0f && n >= 7) {
+			op = p[5] | (u16)p[6] << 8;
+			is_ans = 1;
+		}
+		if (is_ans && op) {
+			for (unsigned k = 0; k < g_pn; k++)
+				if (g_pop[k] == op) {
+					if (g_cfd[g_pcli[k]])
+						to = g_pcli[k];
+					for (unsigned j = k + 1; j < g_pn; j++)
+						g_pop[j - 1] = g_pop[j], g_pcli[j - 1] = g_pcli[j];
+					g_pn--;
+					break;
+				}
+			u8 *st = code == 0x0e ? (n >= 7 ? &p[6] : 0) : &p[3];
+			int rew = 0;
+			if (st && *st == 0x01 && status_only_new(op)) {
+				*st = 0x00;
+				rew = 1;
+				g_n_rew++;
+			}
+			if (log_budget(op | 0x8000u) || rew || (st && *st)) {
+				lbegin();
+				ls("HCI -> c");
+				ld(to + 1);
+				ls(code == 0x0e ? " : CC " : " : CS ");
+				lop(op);
+				ls(" statut ");
+				lx(st ? *st : 0, 2);
+				if (rew)
+					ls(" (0x01 commande inconnue de la puce, reecrit en 0x00)");
+				if (code == 0x0e && n > 7) {
+					ls(" :");
+					lbytes(p + 7, n - 7 < 16 ? n - 7 : 16);
+				}
+				lend();
+			}
+		} else if (code == 0x02 || code == 0x22 || code == 0x2f) {
+			if (!g_n_inqres++)
+				say("SCAN : 1er resultat d inquiry (appareil classique vu)");
+		} else if (code == 0x01) {
+			say("SCAN : inquiry terminee (evenement 0x01)");
+		} else if (code == 0x3e && n >= 4) {
+			u8 sub = p[3];
+			if (sub == 0x02 || sub == 0x0d) {
+				if (!g_n_leadv++)
+					say("SCAN : 1er rapport d annonce LE (appareil BLE vu)");
+			} else if (sub == 0x01 || sub == 0x0a) {
+				g_n_conn++;
+				say("LE : connexion etablie (evenement LE 0x01/0x0a)");
+			}
+		} else if (code == 0x03) {
+			g_n_conn++;
+			say("connexion classique etablie (evenement 0x03)");
+		} else if (log_budget(0x7f00u | code)) {
+			lbegin();
+			ls("HCI -> c");
+			ld(to + 1);
+			ls(" : evenement ");
+			lx(code, 2);
+			lbytes(p + 3, n - 3 < 16 ? n - 3 : 16);
+			lend();
+		}
+	} else {
+		g_n_aclin++;
+	}
+	cli_send(to, p, n);
+}
+
+static void host_packet(int i, u8 *p, unsigned n)
+{
+	if (p[0] != 0x01) {
+		g_n_aclout++;
+		tx(p, n, 200);
+		return;
+	}
+	u16 op = p[1] | (u16)p[2] << 8;
+	g_n_cmd++;
+	int vendor = (op >> 10) == 0x3f;
+	if (op == 0x200c || op == 0x2042) {
+		u8 on = n > 4 ? p[4] : 0;
+		if (on != g_scan_on) {
+			g_scan_on = on;
+			g_n_lescan += on;
+			say(on ? "SCAN : scan LE ACTIVE par bluetoothd" : "SCAN : scan LE arrete par bluetoothd");
+		}
+	}
+	if (op == 0x0401) {
+		g_n_inq++;
+		say("SCAN : INQUIRY demandee par bluetoothd (recherche d appareils classiques)");
+	}
+	if (log_budget(op) || vendor) {
+		lbegin();
+		ls("HCI <- c");
+		ld(i + 1);
+		ls(" : ");
+		lop(op);
+		ls(" (");
+		ld(p[3]);
+		ls(" o");
+		if (p[3]) {
+			ls(" :");
+			lbytes(p + 4, p[3] < 12 ? p[3] : 12);
+		}
+		ls(vendor ? ") -> SIMULE ici (CC statut 0, rien envoye a la puce)" : ") -> puce");
+		lend();
+	}
+	if (vendor) {
+		u8 cc[7] = { 0x04, 0x0e, 0x04, 0x01, (u8)op, (u8)(op >> 8), 0x00 };
+		g_n_fake++;
+		cli_send(i, cc, 7);
+		return;
+	}
+	if (g_pn == 16) { /* answers lost: forget the oldest */
+		for (unsigned j = 1; j < 16; j++)
+			g_pop[j - 1] = g_pop[j], g_pcli[j - 1] = g_pcli[j];
+		g_pn--;
+	}
+	g_pop[g_pn] = op, g_pcli[g_pn] = (u8)i, g_pn++;
+	g_n_fwd++;
+	if (tx(p, n, 500))
+		say("relais : commande non envoyee a la puce");
+}
+
+/* bytes from client i: complete H4 packets go to host_packet */
+static void host_bytes(int i)
+{
+	long r = sc6(SYS_read, g_cfd[i] - 1, (long)(g_cb[i] + g_cbn[i]), sizeof(g_cb[i]) - g_cbn[i], 0, 0, 0);
+	if (r <= 0) {
+		if (r != -35)
+			cli_close(i, r == 0 ? "fin de connexion (processus termine ?)" : "lecture refusee");
+		return;
+	}
+	g_cbn[i] += (unsigned)r;
+	for (;;) {
+		u8 *b = g_cb[i];
+		unsigned have = g_cbn[i], need;
+		if (!have)
+			return;
+		if (b[0] == 0x01) {
+			if (have < 4)
+				return;
+			need = 4u + b[3];
+		} else if (b[0] == 0x02 || b[0] == 0x05) {
+			if (have < 5)
+				return;
+			need = 5u + ((b[3] | (u32)b[4] << 8) & (b[0] == 0x05 ? 0x3fff : 0xffff));
+		} else if (b[0] == 0x03) {
+			if (have < 4)
+				return;
+			need = 4u + b[3];
+		} else {
+			lbegin();
+			ls("relais : octet inattendu de c");
+			ld(i + 1);
+			ls(" ");
+			lx(b[0], 2);
+			lend();
+			need = 1;
+			g_cbn[i]--;
+			for (unsigned k = 0; k < g_cbn[i]; k++)
+				b[k] = b[k + 1];
+			continue;
+		}
+		if (need > sizeof(g_cb[i])) {
+			cli_close(i, "paquet trop long");
+			return;
+		}
+		if (have < need)
+			return;
+		host_packet(i, b, need);
+		if (!g_cfd[i])
+			return;
+		g_cbn[i] -= need;
+		for (unsigned k = 0; k < g_cbn[i]; k++)
+			b[k] = b[k + need];
+	}
+}
+
+/* kern.exec_inject += "libbtshim bluetoothd BlueTool" (kernel 0138: DYLD_INSERT_LIBRARIES at their next exec) */
+static void inject_shim(void)
+{
+	char cur[640];
+	size_t l = sizeof(cur) - 1;
+	long r = sc6(SYS_sysctlbyname, (long)"kern.exec_inject", 16, (long)cur, (long)&l, 0, 0);
+	if (r < 0) {
+		lbegin();
+		ls("injection : lecture de kern.exec_inject -> erreur ");
+		ld(-r);
+		ls(" (noyau sans 0138 ?) : bluetoothd ne viendra pas");
+		lend();
+		return;
+	}
+	if (l >= sizeof(cur))
+		l = sizeof(cur) - 1;
+	cur[l] = 0;
+	unsigned n = (unsigned)slen(cur);
+	for (unsigned k = 0; k + 9 <= n; k++)
+		if (same(cur + k, "libbtshim", 9)) {
+			say("injection : libbtshim deja dans kern.exec_inject");
+			return;
+		}
+	const char *add = SHIM_LIB " bluetoothd BlueTool";
+	unsigned al = (unsigned)slen(add);
+	if (n + 3 + al + 1 > 512) {
+		lbegin();
+		ls("injection : kern.exec_inject trop plein (");
+		ld(n);
+		ls(" car.) : bluetoothd ne viendra pas");
+		lend();
+		return;
+	}
+	if (n) {
+		cur[n++] = ' ', cur[n++] = ';', cur[n++] = ' ';
+	}
+	for (unsigned k = 0; k < al; k++)
+		cur[n++] = add[k];
+	cur[n] = 0;
+	r = sc6(SYS_sysctlbyname, (long)"kern.exec_inject", 16, 0, 0, (long)cur, n + 1);
+	lbegin();
+	ls("injection : kern.exec_inject += \"");
+	ls(add);
+	ls("\" -> ");
+	ld(r);
+	ls(" (");
+	ld(n);
+	ls(" car. sur 511) : la librairie entre dans bluetoothd a sa prochaine relance (~10 s)");
+	lend();
+}
+
+static int hexv(char c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+/* "aa:bb:cc:dd:ee:ff" -> a[0..5] in display order (a[0] = aa); 0 = ok */
+static int parse_addr(const char *s, u8 *a)
+{
+	for (int k = 0; k < 6; k++) {
+		int h = hexv(s[3 * k]), l = hexv(s[3 * k + 1]);
+		if (h < 0 || l < 0 || (k < 5 && s[3 * k + 2] != ':'))
+			return -1;
+		a[k] = (u8)(h << 4 | l);
+	}
+	return 0;
+}
+
+/* the real address: boot-arg davincibtaddr=aa:bb:..., else the 17 first bytes of /private/var/local/fw/bt/bdaddr (cust),
+ * else 02:50:49:58:45:4d = our ADT's mac-address-bluetooth0 (what MobileGestalt reports). Set by 0xFC14 (WCN3990:
+ * qca_set_bdaddr, bytes MSB first), checked by Read_BD_ADDR, written to RELAY_ADDRFILE for btshim. */
+static void set_bdaddr(void)
+{
+	u8 a[6] = { 0x02, 0x50, 0x49, 0x58, 0x45, 0x4d };
+	const char *src = "defaut = mac-address-bluetooth0 de l ADT (aucune sauvegarde de persist sur le PC)";
+	for (size_t i = 0; g_args[i]; i++)
+		if ((i == 0 || g_args[i - 1] == ' ') && same(g_args + i, "davincibtaddr=", 14)) {
+			if (parse_addr(g_args + i + 14, a) == 0)
+				src = "boot-arg davincibtaddr";
+			break;
+		}
+	if (src[0] == 'd' && src[1] == 'e') {
+		char b[24];
+		long fd = sc6(SYS_open, (long)"/private/var/local/fw/bt/bdaddr", O_RDONLY, 0, 0, 0, 0);
+		if (fd >= 0) {
+			long n = sc6(SYS_read, fd, (long)b, 17, 0, 0, 0);
+			sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+			if (n == 17 && parse_addr(b, a) == 0)
+				src = "/private/var/local/fw/bt/bdaddr";
+		}
+	}
+	u8 ev[260];
+	int ok = 0;
+	for (int pass = 0; pass < 2 && !ok; pass++) {
+		u8 p[6];
+		for (int k = 0; k < 6; k++)
+			p[k] = pass ? a[5 - k] : a[k];
+		int r = cmd_cc(0xFC14, p, 6, ev, 1000, "adresse BD 0xFC14", 1, 0);
+		spin_us(20000);
+		if (cmd_cc(0x1009, 0, 0, ev, 1000, "adresse BD relue", 0, 0) == 0 && ev[1] >= 10 && ev[5] == 0) {
+			ok = 1;
+			for (int k = 0; k < 6; k++)
+				if (ev[6 + k] != a[5 - k])
+					ok = 0;
+			lbegin();
+			ls("BD_ADDR posee par 0xFC14 (");
+			ls(pass ? "octets LSB d abord" : "octets MSB d abord");
+			ls(", reponse ");
+			ld(r);
+			ls(") : relue ");
+			for (int i = 5; i >= 0; i--) {
+				lh(ev[6 + i], 2);
+				if (i)
+					ls(":");
+			}
+			ls(ok ? " = demandee, source : " : " != demandee ");
+			if (ok)
+				ls(src);
+			lend();
+		}
+	}
+	char s[18];
+	for (int k = 0; k < 6; k++) {
+		s[3 * k] = "0123456789abcdef"[a[k] >> 4];
+		s[3 * k + 1] = "0123456789abcdef"[a[k] & 15];
+		if (k < 5)
+			s[3 * k + 2] = ':';
+	}
+	s[17] = '\n';
+	sc6(SYS_unlink, (long)RELAY_ADDRFILE, 0, 0, 0, 0, 0);
+	long fd = sc6(SYS_open, (long)RELAY_ADDRFILE, O_WRONLY | O_CREAT | O_TRUNC, 0644, 0, 0, 0);
+	if (fd >= 0) {
+		sc6(SYS_write, fd, (long)s, 18, 0, 0, 0);
+		sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+		sc6(SYS_chmod, (long)RELAY_ADDRFILE, 0644, 0, 0, 0, 0);
+	}
+	if (!ok)
+		say("BD_ADDR : la puce garde son adresse (0xFC14 sans effet visible) ; bluetoothd recoit quand meme celle du fichier");
+}
+
+struct sun_addr {
+	u8 len, family;
+	char path[104];
+};
+
+static int relay(void)
+{
+	set_bdaddr();
+	g_lfd = sc6(SYS_socket, 1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0, 0, 0, 0);
+	if (g_lfd < 0) {
+		lbegin();
+		ls("relais : socket -> erreur ");
+		ld(-g_lfd);
+		lend();
+		return 1;
+	}
+	struct sun_addr sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.family = 1;
+	const char *path = RELAY_SOCK;
+	unsigned pl = (unsigned)slen(path);
+	for (unsigned k = 0; k < pl; k++)
+		sa.path[k] = path[k];
+	sa.len = (u8)(2 + pl + 1);
+	sc6(SYS_unlink, (long)path, 0, 0, 0, 0, 0);
+	long r = sc6(SYS_bind, g_lfd, (long)&sa, sizeof(sa), 0, 0, 0);
+	if (r >= 0)
+		r = sc6(SYS_chmod, (long)path, 0666, 0, 0, 0, 0);
+	if (r >= 0)
+		r = sc6(SYS_listen, g_lfd, 4, 0, 0, 0, 0);
+	if (r < 0) {
+		lbegin();
+		ls("relais : bind/chmod/listen ");
+		ls(path);
+		ls(" -> erreur ");
+		ld(-r);
+		lend();
+		return 1;
+	}
+	lbegin();
+	ls("RELAIS PRET : H4 servi sur ");
+	ls(path);
+	ls(" (0666) @");
+	ld(g_baud);
+	ls(" ; commandes fabricant 0xFCxx simulees, le reste vers la puce");
+	lend();
+	inject_shim();
+
+	u64 tsum = now_us() + 10000000;
+	u32 last = 0;
+	for (;;) {
+		int busy = 0;
+		unsigned n;
+		if (rx_poll())
+			busy = 1;
+		while (relay_next(&n)) {
+			chip_packet(g_pkt, n);
+			busy = 1;
+		}
+		u32 fds[32];
+		memset(fds, 0, sizeof(fds));
+		long maxfd = g_lfd;
+		fds[g_lfd >> 5] |= 1u << (g_lfd & 31);
+		for (int i = 0; i < NCLI; i++)
+			if (g_cfd[i]) {
+				long f = g_cfd[i] - 1;
+				if (f < 1024) {
+					fds[f >> 5] |= 1u << (f & 31);
+					if (f > maxfd)
+						maxfd = f;
+				}
+			}
+		struct timeval tv;
+		tv.tv_sec = 0;
+		tv.tv_usec = busy ? 0 : 2000;
+		long sr = sc6(SYS_select, maxfd + 1, (long)fds, 0, 0, (long)&tv, 0);
+		if (sr > 0) {
+			if (fds[g_lfd >> 5] & (1u << (g_lfd & 31))) {
+				long c = sc6(SYS_accept, g_lfd, 0, 0, 0, 0, 0);
+				if (c >= 0) {
+					int slot = -1;
+					for (int i = 0; i < NCLI; i++)
+						if (!g_cfd[i]) {
+							slot = i;
+							break;
+						}
+					if (slot < 0) { /* full: the oldest goes */
+						slot = 0;
+						for (int i = 1; i < NCLI; i++)
+							if (g_cseq[i] < g_cseq[slot])
+								slot = i;
+						cli_close(slot, "remplace (4 clients deja)");
+					}
+					g_cfd[slot] = c + 1;
+					g_cseq[slot] = ++g_seq;
+					g_cbn[slot] = 0;
+					u32 pid = 0;
+					u32 pl2 = sizeof(pid);
+					sc6(SYS_getsockopt, c, 0 /* SOL_LOCAL */, 2 /* LOCAL_PEERPID */, (long)&pid, (long)&pl2, 0);
+					g_cpid[slot] = pid;
+					lbegin();
+					ls("CLIENT c");
+					ld(slot + 1);
+					ls(" connecte (pid ");
+					ld(pid);
+					ls(", fd ");
+					ld(c);
+					ls(") : bluetoothd/BlueTool parle a la puce par btshim");
+					lend();
+				}
+			}
+			for (int i = 0; i < NCLI; i++)
+				if (g_cfd[i] && g_cfd[i] - 1 < 1024) {
+					long f = g_cfd[i] - 1;
+					if (fds[f >> 5] & (1u << (f & 31))) {
+						host_bytes(i);
+						busy = 1;
+					}
+				}
+		}
+		u64 t = now_us();
+		if (t > tsum) {
+			tsum = t + 10000000;
+			u32 tot = g_n_cmd + g_n_evt + g_n_aclin + g_n_aclout;
+			if (tot != last) {
+				last = tot;
+				lbegin();
+				ls("relais 10 s : ");
+				ld(g_n_cmd);
+				ls(" commandes (");
+				ld(g_n_fwd);
+				ls(" vers la puce, ");
+				ld(g_n_fake);
+				ls(" simulees), ");
+				ld(g_n_evt);
+				ls(" evenements (");
+				ld(g_n_rew);
+				ls(" reecrits), ACL ");
+				ld(g_n_aclin);
+				ls(" recus ");
+				ld(g_n_aclout);
+				ls(" emis, ");
+				ld(g_n_drop);
+				ls(" sans client ; scan : ");
+				ld(g_n_inq);
+				ls(" inquiry, ");
+				ld(g_n_inqres);
+				ls(" resultats, LE scan ");
+				ls(g_scan_on ? "actif" : "arrete");
+				ls(", ");
+				ld(g_n_leadv);
+				ls(" annonces LE, ");
+				ld(g_n_conn);
+				ls(" connexions ; journal puce ");
+				ld(g_dbg);
+				lend();
+			}
+		}
+		if (busy)
+			yield();
+	}
+	return 0;
+}
+
 /* ---------- main ---------- */
 int main(int argc, char **argv)
 {
@@ -1410,7 +2144,7 @@ int main(int argc, char **argv)
 	if (baud_code((u32)obaud) < 0 || !hciflow)
 		obaud = 115200;
 	lbegin();
-	ls("btd davinci 2 (WCN3990 par UART QUP0 SE3) : davincibt=");
+	ls("btd davinci 3 (WCN3990 par UART QUP0 SE3, relais bluetoothd) : davincibt=");
 	ld(en);
 	ls(", debit de travail ");
 	ld(obaud);
@@ -1592,5 +2326,8 @@ int main(int argc, char **argv)
 	ld(g_baud);
 	ls(" (la puce reste allumee)");
 	lend();
-	return 0;
+	/* 7. btd 3: permanent relay for Apple's bluetoothd (davincibtrelay=0: stop here, as btd 2) */
+	if (!arg_num("davincibtrelay", 1))
+		return 0;
+	return relay();
 }

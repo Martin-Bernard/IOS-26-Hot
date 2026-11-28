@@ -10,3 +10,10 @@ mkdir -p out
 	-fno-unwind-tables -fno-asynchronous-unwind-tables -o out/btd btd.c
 codesign -f -s - out/btd 2>/dev/null
 ls -la out/btd
+# btd 3: libbtshim.dylib, inserted by the kernel (kern.exec_inject, appended by btd) into bluetoothd and BlueTool:
+# their kernel-control HCI socket becomes a connection to btd's /private/var/run/btd-hci.sock (see btshim.c).
+../../work/userland/bin/ios-cc -O2 -Wall -Wextra -Wno-unused-parameter -dynamiclib \
+	-install_name /private/var/local/lib/libbtshim.dylib -Wl,-dead_strip -o out/libbtshim.dylib btshim.c
+strip -x out/libbtshim.dylib
+codesign -f -s - out/libbtshim.dylib 2>/dev/null
+ls -la out/libbtshim.dylib
