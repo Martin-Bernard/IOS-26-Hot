@@ -766,6 +766,15 @@ hot_try_hook_backdrop_layer(const char *who)
 		return;
 	}
 	cabd_hooked = true;
+	{
+		/* HOT_LIVE_GLASS=1 (e.g. from /var/local/mtl2-env-<process>): this process keeps live backdrops */
+		const char *keep = getenv("HOT_LIVE_GLASS");
+
+		if (keep != NULL && strcmp(keep, "1") == 0) {
+			say("hot: %s: live CABackdropLayer kept (HOT_LIVE_GLASS=1)\n", who);
+			return;
+		}
+	}
 	sel_cabd_set_enabled = sel_registerName("setEnabled:");
 	m = class_getInstanceMethod(cls, sel_registerName("isEnabled"));
 	if (m != NULL) {
@@ -1481,6 +1490,42 @@ cdp_image_added(__unused const struct mach_header *header, __unused intptr_t sli
 	}
 }
 
+/*
+ * Per-process environment (davinci perf3 diagnostics): KEY=VALUE lines of /private/var/local/mtl2-env-<process>
+ * go into this process's environment before its main(), so before HotMetal2 opens the Metal device. One process
+ * can then trace Turnip (MESA_GPU_TRACES + MESA_GPU_TRACEFILE) or log the bridge (SWEET_M2V_MESSAGES) without
+ * every other Metal client writing the same file (the shared /var/local/mtl2-env reaches all of them).
+ * HotMetal2 sets the keys of /var/local/mtl2-env afterwards (overwrite) and TU_DEBUG=nocb only when unset.
+ */
+static void
+hot_proc_env(const char *name)
+{
+	char path[160];
+	char line[256];
+	FILE *f;
+	int n = 0;
+
+	(void)snprintf(path, sizeof(path), "/private/var/local/mtl2-env-%s", name);
+	if ((f = fopen(path, "r")) == NULL) {
+		return;
+	}
+	while (fgets(line, sizeof(line), f) != NULL) {
+		char *eq;
+
+		line[strcspn(line, "\r\n")] = '\0';
+		eq = strchr(line, '=');
+		if (line[0] == '#' || eq == NULL || eq == line) {
+			continue;
+		}
+		*eq = '\0';
+		if (setenv(line, eq + 1, 1) == 0) {
+			n++;
+		}
+	}
+	(void)fclose(f);
+	say("hot: %s: %d env var(s) from %s\n", name, n, path);
+}
+
 __attribute__((constructor))
 static void
 hot_sysfix_init(void)
@@ -1490,6 +1535,7 @@ hot_sysfix_init(void)
 	if (name == NULL) {
 		return;
 	}
+	hot_proc_env(name);
 	if (strcmp(name, "containermanagerd") == 0 ||
 	    strcmp(name, "containermanagerd_system") == 0) {
 		_dyld_register_func_for_add_image(cm_image_added);

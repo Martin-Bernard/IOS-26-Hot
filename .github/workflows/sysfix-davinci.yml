@@ -42,6 +42,8 @@ jobs:
           file phone/media/out/libhot_sysfix.dylib
           strings phone/media/out/libhot_sysfix.dylib | grep -F 'CABackdropLayer live capture bypass active'
           strings phone/media/out/libhot_sysfix.dylib | grep -xF 'Preferences'
+          strings phone/media/out/libhot_sysfix.dylib | grep -F '/private/var/local/mtl2-env-%s'
+          strings phone/media/out/libhot_sysfix.dylib | grep -xF 'HOT_LIVE_GLASS'
           otool -l phone/media/out/libhot_sysfix.dylib | grep -A4 LC_BUILD_VERSION || true
           shasum -a 256 phone/media/out/libhot_sysfix.dylib | tee phone/media/out/libhot_sysfix.dylib.sha256
 
