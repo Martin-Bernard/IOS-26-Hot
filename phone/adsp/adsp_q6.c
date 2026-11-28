@@ -1785,10 +1785,14 @@ adsp_q6_davinci_hot_report(void)
 		return;
 	}
 	adsp_log_level(2, "davinci step 3: %s, frames from iOS %llu (%llu ms), peak after ceiling %d/32767, underruns %llu, "
-	    "periods %llu, amp %s (switches %u)", hot_running ? "running" : "stopped",
+	    "periods %llu, amp %s (switches %u); shm write_frames %u speaker_running %u volume_q16 %u",
+	    hot_running ? "running" : "stopped",
 	    (unsigned long long)hot_frames_ios, (unsigned long long)(hot_frames_ios * 1000ULL / HAKIOS_AUDIO_RATE),
 	    (int)hot_peak, (unsigned long long)g_status.underruns, (unsigned long long)g_status.periods_written,
-	    g_status.amp_enabled ? "ON" : (hot_amp_allowed ? "armed" : "unavailable"), hot_amp_switches);
+	    g_status.amp_enabled ? "ON" : (hot_amp_allowed ? "armed" : "unavailable"), hot_amp_switches,
+	    g_shm != NULL ? __atomic_load_n(&g_shm->write_frames, __ATOMIC_ACQUIRE) : 0u,
+	    g_shm != NULL ? __atomic_load_n(&g_shm->speaker_running, __ATOMIC_ACQUIRE) : 0u,
+	    g_shm != NULL ? __atomic_load_n(&g_shm->volume_q16, __ATOMIC_ACQUIRE) : 0u);
 	hot_peak = 0;
 }
 #endif

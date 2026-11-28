@@ -399,14 +399,27 @@ tfa9874_status(const char *tag, bool *fault)
 	}
 	temp = (int)(r16 & 0x1ffu);
 	if (temp >= 256) temp -= 512;
-	/* sticky alarms (clear on read): VDDS b0, DCOCPOK b1, OTDS b2, OCDS b3, UVDS b4, MANALARM b5, NOCLK b7; OVDS 0x13 b8 */
-	alarm = (r10 & ((1u << 2) | (1u << 3) | (1u << 4) | (1u << 5))) != 0 || (r13 & (1u << 8)) != 0;
-	adsp_log("tfa9874 [%s]: MANSTATE=%u PWDN=%u AMPE=%u CLKS=%u PLLS=%u AMPS=%u SWS=%u NOCLK=%u TDMERR=%u TDMSTAT=%u "
-	    "OTP=%u OCP=%u UVP=%u OVP=%u ALARM=%u CLIP=%u DCIL=%u temp=%d C vbat_raw=%u vddp=%u mV",
-	    tag, (r14 >> 3) & 15u, r00 & 1u, (r00 >> 3) & 1u, (r11 >> 7) & 1u, (r11 >> 6) & 1u, (r11 >> 14) & 1u,
-	    (r11 >> 13) & 1u, (r10 >> 7) & 1u, (r10 >> 6) & 1u, (r11 >> 9) & 7u, (r10 >> 2) & 1u, (r10 >> 3) & 1u,
-	    (r10 >> 4) & 1u, (r13 >> 8) & 1u, (r10 >> 5) & 1u, (r13 >> 9) & 1u, r11 & 1u, temp, r15 & 0x3ffu,
-	    (unsigned)((r17 & 0x3ffu) * 13000u / 1023u));
+	/*
+	 * son4: polarity of the TFA2 status flags (tfa9874_tfafieldnames.h bit names, LineageOS sm6150 lineage-20
+	 * techpack/audio/asoc/codecs/tfa98xx/inc): reg 0x10 b0 VDDS = flag_por, b1 DCOCPOK = flag_bst_ocpok,
+	 * b2 OTDS = flag_otpok, b3 OCDS = flag_ocp_alarm, b4 UVDS = flag_uvpok, b5 MANALARM = flag_man_alarm_state,
+	 * b7 NOCLK = flag_lost_clk; reg 0x13 b8 OVDS = flag_ovpok; reg 0x14 MANSTATE 8 = alarm_state.
+	 * OTDS/UVDS/OVDS are "OK" flags: 1 = fine, 0 = alarm (NXP tfa_dsp.c tfa_status: "!UVDS || !OVDS || !OTDS"
+	 * = misc errors). son3 read them as active-high and refused a healthy chip. Same bits are checked as
+	 * in son3, with the right polarity, plus the manager's own alarm state.
+	 */
+	{
+		unsigned otpok = (r10 >> 2) & 1u, ocp = (r10 >> 3) & 1u, uvpok = (r10 >> 4) & 1u, manalarm = (r10 >> 5) & 1u;
+		unsigned ovpok = (r13 >> 8) & 1u, manstate = (r14 >> 3) & 15u;
+
+		alarm = otpok == 0 || uvpok == 0 || ovpok == 0 || ocp != 0 || manalarm != 0 || manstate == 8u;
+		adsp_log("tfa9874 [%s]: MANSTATE=%u PWDN=%u AMPE=%u CLKS=%u PLLS=%u AMPS=%u SWS=%u NOCLK=%u TDMERR=%u TDMSTAT=%u "
+		    "OTPOK=%u OCP=%u UVPOK=%u OVPOK=%u MANALARM=%u BSTOCPOK=%u POR=%u CLIP=%u DCIL=%u temp=%d C vbat_raw=%u vddp=%u mV -> %s",
+		    tag, manstate, r00 & 1u, (r00 >> 3) & 1u, (r11 >> 7) & 1u, (r11 >> 6) & 1u, (r11 >> 14) & 1u,
+		    (r11 >> 13) & 1u, (r10 >> 7) & 1u, (r10 >> 6) & 1u, (r11 >> 9) & 7u, otpok, ocp, uvpok, ovpok, manalarm,
+		    (r10 >> 1) & 1u, r10 & 1u, (r13 >> 9) & 1u, r11 & 1u, temp, r15 & 0x3ffu,
+		    (unsigned)((r17 & 0x3ffu) * 13000u / 1023u), alarm ? "ALARM" : "ok (no alarm)");
+	}
 	if (fault) *fault = alarm;
 	return 0;
 }
@@ -486,6 +499,15 @@ tfa9874_configure(void)
 	/* stay powered down with the amplifier off until the I2S clocks run */
 	err |= bf_set(BF_AMPE, 0);
 	err |= bf_set(BF_PWDN, 1);
+	/*
+	 * son4: BSSBY (0x50f0, bit name bypass_clipper, "Bypass battery safeguard") reads 1 after the I2C reset: it is
+	 * the chip's own default, neither the NXP optimal settings of REV 0x0c74 nor the Xiaomi cnt write it. We turn
+	 * the battery safeguard ON (BSSBY=0): one more protection than stock, never one less. AMPE stays refused
+	 * unless BYPOCP, TSTOCP and BSSBY all read 0 (unchanged rule).
+	 */
+	err |= bf_set(BF_BSSBY, 0);
+	adsp_log("tfa9874: battery safeguard enabled (BSSBY write 0 -> reads %d; BSSCR=%d BSST=%d BSSRL=%d BSSRR=%d BSSHY=%d)",
+	    bf_val(BF_BSSBY), bf_val(0x5001u), bf_val(0x5023u), bf_val(0x5061u), bf_val(0x5091u), bf_val(0x50b1u));
 	adsp_log("tfa9874: configured REV 0x%04x: %u optimal-setting writes, %u cnt device items, %u profile items; AUDFS=%d (8 = 48 kHz) DCA=%d TDMSPKG=%d AMPGAIN=%d CLIPCTRL=%d HPFBYP=%d MTPOTC=%d MTPEX=%d%s",
 	    tfa_rev, n_opt, n_dev, n_prof, bf_val(BF_AUDFS), bf_val(BF_DCA), bf_val(BF_TDMSPKG), bf_val(BF_AMPGAIN),
 	    bf_val(BF_CLIPCTRL), bf_val(BF_HPFBYP), bf_val(BF_MTPOTC), bf_val(BF_MTPEX), err ? " (I2C ERRORS)" : "");
@@ -520,6 +542,13 @@ tfa9874_power_up(unsigned wait_ms)
 	}
 	adsp_log("tfa9874: PWDN=0 MANSCONF=1: clocks %s after %llu ms", clks ? "STABLE" : "NOT stable",
 	    (unsigned long long)(now_ms() - t0));
+	/* son4: son3 read AMPE=1 AMPS=1 right after power-up although AMPE=0 was written: write it again and say it */
+	if (bf_val(BF_AMPE) != 0) {
+		int e = bf_set(BF_AMPE, 0);
+		adsp_log("tfa9874: AMPE read 1 after power-up: AMPE=0 written again (%s, now %d)", e == 0 ? "ok" : "I2C error",
+		    bf_val(BF_AMPE));
+	}
+	tfa_amp_on = false;
 	(void)tfa9874_status("power-up", NULL);
 	return clks ? 0 : -1;
 }
@@ -558,6 +587,7 @@ tfa9874_amp_enable(bool on)
 		return -1;
 	}
 	tfa_amp_on = true;
+	adsp_log("tfa9874: AMPE=1 accepted (no alarm, BYPOCP=0 TSTOCP=0 BSSBY=0)");
 	delay_ms(30);
 	(void)tfa9874_status("amp on", NULL);
 	return 0;

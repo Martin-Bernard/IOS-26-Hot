@@ -50,6 +50,10 @@ jobs:
           strings phone/adsp/out/adspd-davinci | grep -F 'davinci step 3: HotAudio stream running'
           strings phone/adsp/out/adspd-davinci | grep -F 'davinci alive'
           strings phone/adsp/out/adspd-davinci | grep -F 'TFA9874 ID read OK'
+          strings phone/adsp/out/adspd-davinci | grep -F 'AMPE=1 accepted'
+          strings phone/adsp/out/adspd-davinci | grep -F 'OTPOK=%u'
+          strings phone/adsp/out/adspd-davinci | grep -F 'battery safeguard enabled'
+          strings phone/adsp/out/adspd-davinci | grep -F 'speaker_running %u'
           shasum -a 256 phone/adsp/out/adspd-davinci | tee phone/adsp/out/adspd-davinci.sha256
 
       - uses: actions/upload-artifact@v4
