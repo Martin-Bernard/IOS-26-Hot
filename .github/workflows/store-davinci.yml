@@ -52,6 +52,11 @@ jobs:
           strings phone/store/out/hotstored | grep -F 'hotstored: LAN open %s -> openapp rc=%d'
           strings phone/store/out/hotstored | grep -F 'springboardSecs'
           otool -L phone/store/out/hotstored
+          # davinci: no repo of decrypted App Store copies in HotStore's default sources
+          if strings phone/store/out/HotStore.app/HotStore | grep -E 'TrollStore-IPAs|wuxu|cypwn'; then echo 'ERROR: piracy repo in HotStore'; exit 1; fi
+          strings phone/store/out/HotStore.app/HotStore | grep -F 'https://cdn.altstore.io/file/altstore/apps.json'
+          strings phone/store/out/HotStore.app/HotStore | grep -F 'SSRepoSources_davinci1'
+          codesign -d --entitlements - phone/store/out/HotStore.app
           cd phone/store/out
           shasum -a 256 hotstored HotStore.app/HotStore HotStore.app/HotWebAppStub libhot_appfix.dylib | tee SHA256SUMS
 

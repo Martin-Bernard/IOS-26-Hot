@@ -20,7 +20,7 @@
 #include <sys/stat.h>
 
 static NSString *const kDaemonBaseURL = @"http://127.0.0.1:29170";
-static NSString *const kSourcesDefaultsKey = @"SSRepoSources_v2";
+static NSString *const kSourcesDefaultsKey = @"SSRepoSources_davinci1";   /* davinci: new key = cleaned default list */
 static NSString *const kLocalIpaStageDir = @"/private/var/local/ipa";
 
 static NSNotificationName const SSStateDidChangeNotification = @"SSStateDidChangeNotification";
@@ -397,11 +397,10 @@ static NSDictionary *SSResolveWebAppSpec(NSString *bundleId, NSString *name, NSS
 - (NSArray<NSString *> *)defaultSourceURLs
 {
 	return @[
-		@"https://community-apps.sidestore.io/sidecommunity.json",
+		/* davinci (Mi 9T): only sources of apps published by their own authors (open source / free).
+		 * The upstream list also carried repos of decrypted App Store .ipa copies: removed, not shipped. */
 		@"https://cdn.altstore.io/file/altstore/apps.json",
-		@"https://raw.githubusercontent.com/swaggyP36000/TrollStore-IPAs/main/apps_esign.json",
-		@"https://wuxu1.github.io/wuxu-complete-plus.json",
-		@"https://ipa.cypwn.xyz/cypwn.json",
+		@"https://community-apps.sidestore.io/sidecommunity.json",
 	];
 }
 
@@ -1324,7 +1323,7 @@ didFinishDownloadingToURL:(NSURL *)location
 	/* Enrich RSS chart entries with full iTunes Lookup screenshots & description */
 	if (self.item.screenshotURLs.count == 0 && self.item.bundleId.length > 0) {
 		NSString *enc = [self.item.bundleId stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]] ?: @"";
-		NSURL *lu = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?bundleId=%@&country=in", enc]];
+		NSURL *lu = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?bundleId=%@&country=fr", enc]];
 		if (lu) {
 			[[[NSURLSession sharedSession] dataTaskWithURL:lu completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
 				(void)resp;
@@ -1703,7 +1702,7 @@ didFinishDownloadingToURL:(NSURL *)location
 	self.statusText = @"Loading Apple App Store Top Free Charts...";
 	[self updateBanner];
 
-	NSURL *u = [NSURL URLWithString:@"https://itunes.apple.com/in/rss/topfreeapplications/limit=40/json"];
+	NSURL *u = [NSURL URLWithString:@"https://itunes.apple.com/fr/rss/topfreeapplications/limit=40/json"];
 	[[[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
 		(void)resp;
 		NSMutableArray<SSStoreCatalogItem *> *items = [NSMutableArray array];
@@ -1769,7 +1768,7 @@ didFinishDownloadingToURL:(NSURL *)location
 	self.statusText = [NSString stringWithFormat:@"Searching App Store for \"%@\"...", query];
 	[self updateBanner];
 	NSString *enc = [query stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]] ?: @"";
-	NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/search?country=in&entity=software&limit=35&term=%@", enc]];
+	NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/search?country=fr&entity=software&limit=35&term=%@", enc]];
 	if (!u) return;
 
 	[[[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
