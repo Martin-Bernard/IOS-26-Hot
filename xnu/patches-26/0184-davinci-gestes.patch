@@ -1,0 +1,480 @@
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 4d31eb0..202b9f3 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -14,6 +14,8 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>	/* davinci (0184): /chosen/davinci-gestes */
++#include <libkern/libkern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ /* Mach MIG declaration is not included by BSD's exported thread.h. */
+@@ -807,6 +809,336 @@ out:
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/*
++ * davinci (0184), davincigestes=1: a scripted finger, to test the iOS UI with nobody at the phone.
++ * tools put a text scenario (<= 2 KiB) in the ADT as /chosen/davinci-gestes; a kernel thread waits until
++ * SpringBoard runs, 30 s more, then plays it through the GT9886's own path (sweet_hid_touch -> SweetHIDTouch ->
++ * backboardd), one finger (id 0). One command per line or between ';', '#' starts a comment:
++ *   attendre <s>                         pause, seconds (decimals allowed: 1.5)
++ *   jusqua <s>                           wait until <s> seconds after the scenario started
++ *   tap <x> <y>                          down, 80 ms, up
++ *   glisser <x1> <y1> <x2> <y2> <ms>     began at 1, moved every 8 ms along the line for <ms>, ended at 2
++ *   appui <x> <y> <ms>                   long press
++ *   capture <label>                      screenshot now into the 0183 slots (davinciscreens=1), reason = label
++ *                                        (davinciscreensecs=0 keeps the 8 slots for the scenario and DAVINCI END)
++ *   fps                                  log the current "SWEET FB: 5s: ..." line
++ * Coordinates are panel pixels, 1080x2340, as seen on the screen (x 0..1079, y 0..2339). With the GPU present the
++ * touch service maps panel pixels through the GPU's fit (sweet_display_fit_*): injected as they are. On the CPU
++ * crop mapping, the same y correction as the GT9886 (davincitouchyoff) is added so the touch lands on that pixel.
++ * Console: "GESTE n: <command>" before each step, "GESTE n -> ..." for results, "GESTES: ..." for the rest.
++ */
++#define GEST_MAX        2048u
++#define GEST_FINGER     0
++#define GEST_STEP_MS    8u
++#define GEST_TAP_MS     80u
++#define GEST_START_S    30u     /* after SpringBoard is seen */
++#define GEST_WAIT_SB_S  600u    /* gives up when no SpringBoard after this long */
++#define GEST_W          1080
++#define GEST_H          2340
++
++extern int davinci_proc_running(const char *name);              /* bsd/dev/sweet_files.c (0180) */
++extern int davinci_shot_now(const char *why);                   /* bsd/dev/sweet_ufs.c (0184) */
++extern void davinci_fb_line(char *buf, size_t len);              /* iokit/Kernel/arm/SweetFramebuffer.cpp (0184) */
++extern int sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h;  /* bsd/dev/sweet_gpu.c */
++
++static char gest_script[GEST_MAX + 1];
++static int gest_chan;
++static uint64_t gest_t0;
++static int gest_mapping = -1;   /* last mapping logged: 1 GPU fit, 0 crop + yoff */
++
++static uint64_t
++gest_abs(uint64_t ms)
++{
++	uint64_t a = 0;
++	nanoseconds_to_absolutetime(ms * NSEC_PER_MSEC, &a);
++	return a;
++}
++
++static uint64_t
++gest_ms(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - gest_t0, &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++static void
++gest_until(uint64_t deadline)
++{
++	while (mach_absolute_time() < deadline) {
++		(void)assert_wait_deadline(&gest_chan, THREAD_UNINT, deadline);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++static void
++gest_touch(int down, int x, int y)
++{
++	int fit = sweet_display_fit_w > 0 && sweet_display_fit_h > 0;
++	if (fit != gest_mapping) {
++		gest_mapping = fit;
++		if (fit) {
++			printf("GESTES: touch mapping = GPU fit %d,%d %dx%d of the panel, coordinates injected as they are\n",
++			    sweet_display_fit_x, sweet_display_fit_y, sweet_display_fit_w, sweet_display_fit_h);
++		} else {
++			printf("GESTES: touch mapping = CPU crop, y + %u (davincitouchyoff) like the GT9886\n", touch_yoff);
++		}
++	}
++	sweet_hid_touch(GEST_FINGER, down, x, fit ? y : y + (int)touch_yoff);
++}
++
++/* Next number of the line; ms != 0: seconds with up to 3 decimals, returned in ms. false at end of line / junk. */
++static bool
++gest_num(const char **p, const char *end, uint64_t *out, bool ms)
++{
++	const char *s = *p;
++	uint64_t v = 0, frac = 0, scale = 1000;
++	bool digits = false;
++	while (s < end && (*s == ' ' || *s == '\t')) {
++		s++;
++	}
++	while (s < end && *s >= '0' && *s <= '9' && v < 100000000ULL) {
++		v = v * 10 + (uint64_t)(*s++ - '0');
++		digits = true;
++	}
++	if (ms && s < end && (*s == '.' || *s == ',')) {
++		s++;
++		while (s < end && *s >= '0' && *s <= '9') {
++			if (scale > 1) {
++				scale /= 10;
++				frac += (uint64_t)(*s - '0') * scale;
++			}
++			s++;
++			digits = true;
++		}
++	}
++	if (!digits || (s < end && *s != ' ' && *s != '\t')) {
++		return false;
++	}
++	*out = ms ? v * 1000 + frac : v;
++	*p = s;
++	return true;
++}
++
++static bool
++gest_word(const char **p, const char *end, const char *w)
++{
++	size_t n = strlen(w);
++	if ((size_t)(end - *p) < n || strncmp(*p, w, n) != 0 || (*p + n < end && p[0][n] != ' ' && p[0][n] != '\t')) {
++		return false;
++	}
++	*p += n;
++	return true;
++}
++
++/* n numbers then the end of the line, each within [0, max[i]]. */
++static bool
++gest_args(const char *s, const char *end, uint64_t *v, unsigned n, const uint64_t *max)
++{
++	for (unsigned i = 0; i < n; i++) {
++		if (!gest_num(&s, end, &v[i], false) || v[i] > max[i]) {
++			return false;
++		}
++	}
++	while (s < end && (*s == ' ' || *s == '\t')) {
++		s++;
++	}
++	return s == end;
++}
++
++static void
++gest_swipe(int x1, int y1, int x2, int y2, unsigned ms)
++{
++	unsigned n = ms / GEST_STEP_MS;
++	if (n == 0) {
++		n = 1;
++	}
++	uint64_t t = mach_absolute_time(), step = gest_abs(GEST_STEP_MS);
++	gest_touch(1, x1, y1);                          /* began */
++	for (unsigned k = 1; k <= n; k++) {
++		gest_until(t + step * k);
++		gest_touch(1, x1 + (int)((int64_t)(x2 - x1) * k / n), y1 + (int)((int64_t)(y2 - y1) * k / n));
++	}
++	gest_until(t + step * (n + 1));
++	gest_touch(0, x2, y2);                          /* ended where the last move was */
++}
++
++/* One step (a line without its comment, trimmed). Returns false for a line it does not know. */
++static bool
++gest_step(unsigned n, const char *s, const char *end)
++{
++	static const uint64_t mx_xy[] = { GEST_W - 1, GEST_H - 1 };
++	static const uint64_t mx_swipe[] = { GEST_W - 1, GEST_H - 1, GEST_W - 1, GEST_H - 1, 10000 };
++	static const uint64_t mx_press[] = { GEST_W - 1, GEST_H - 1, 30000 };
++	uint64_t v[5];
++	const char *a = s;
++	if (gest_word(&a, end, "attendre") || gest_word(&a, end, "jusqua")) {
++		bool absolute = s[0] == 'j';
++		uint64_t ms = 0;
++		const char *b = a;
++		if (!gest_num(&b, end, &ms, true) || ms > 600000) {
++			return false;
++		}
++		while (b < end && (*b == ' ' || *b == '\t')) {
++			b++;
++		}
++		if (b != end) {
++			return false;
++		}
++		gest_until(absolute ? gest_t0 + gest_abs(ms) : mach_absolute_time() + gest_abs(ms));
++		return true;
++	}
++	if (gest_word(&a, end, "tap")) {
++		if (!gest_args(a, end, v, 2, mx_xy)) {
++			return false;
++		}
++		gest_touch(1, (int)v[0], (int)v[1]);
++		gest_until(mach_absolute_time() + gest_abs(GEST_TAP_MS));
++		gest_touch(0, (int)v[0], (int)v[1]);
++		return true;
++	}
++	if (gest_word(&a, end, "glisser")) {
++		if (!gest_args(a, end, v, 5, mx_swipe)) {
++			return false;
++		}
++		gest_swipe((int)v[0], (int)v[1], (int)v[2], (int)v[3], (unsigned)v[4]);
++		return true;
++	}
++	if (gest_word(&a, end, "appui")) {
++		if (!gest_args(a, end, v, 3, mx_press)) {
++			return false;
++		}
++		gest_touch(1, (int)v[0], (int)v[1]);
++		gest_until(mach_absolute_time() + gest_abs(v[2]));
++		gest_touch(0, (int)v[0], (int)v[1]);
++		return true;
++	}
++	if (gest_word(&a, end, "capture")) {
++		char why[96];
++		while (a < end && (*a == ' ' || *a == '\t')) {
++			a++;
++		}
++		snprintf(why, sizeof(why), "%.*s", (int)(end - a), a);   /* the screenshot's reason = the label */
++		uint64_t t = gest_ms();
++		int err = davinci_shot_now(why);
++		printf("GESTE %u -> capture %s (%d), %llu ms\n", n, err == 0 ? "written" : "NOT WRITTEN", err,
++		    (unsigned long long)(gest_ms() - t));
++		return true;
++	}
++	if (gest_word(&a, end, "fps")) {
++		char line[224];
++		while (a < end && (*a == ' ' || *a == '\t')) {
++			a++;
++		}
++		if (a != end) {
++			return false;
++		}
++		davinci_fb_line(line, sizeof(line));
++		printf("GESTE %u -> %s\n", n, line);
++		return true;
++	}
++	return false;
++}
++
++static void
++gest_run(const char *script, size_t len)
++{
++	unsigned n = 0, bad = 0;
++	const char *p = script, *end = script + len;
++	while (p < end) {
++		const char *e = p, *c = NULL;
++		/* a step ends at a newline, or at ';' outside a comment ('#' runs to the end of the line) */
++		while (e < end && *e != '\n' && *e != 0 && (c != NULL || *e != ';')) {
++			if (*e == '#' && c == NULL) {
++				c = e;
++			}
++			e++;
++		}
++		if (c == NULL) {
++			c = e;
++		}
++		const char *s = p;
++		while (s < c && (*s == ' ' || *s == '\t' || *s == '\r')) {
++			s++;
++		}
++		while (c > s && (c[-1] == ' ' || c[-1] == '\t' || c[-1] == '\r')) {
++			c--;
++		}
++		if (c > s) {
++			n++;
++			printf("GESTE %u: %.*s\n", n, (int)(c - s), s);
++			if (!gest_step(n, s, c)) {
++				bad++;
++				printf("GESTE %u -> not understood, skipped\n", n);
++			}
++		}
++		if (e < end && *e == 0) {
++			break;
++		}
++		p = e + 1;
++	}
++	printf("GESTES: scenario done, %u steps (%u skipped), %llu ms\n", n, bad, (unsigned long long)gest_ms());
++}
++
++static void
++gest_thread(void *arg, wait_result_t result)
++{
++	unsigned waited = 0;
++	(void)arg;
++	(void)result;
++	while (!davinci_proc_running("SpringBoard")) {
++		if (waited >= GEST_WAIT_SB_S) {
++			printf("GESTES: no SpringBoard after %u s: scenario not played\n", waited);
++			goto out;
++		}
++		gest_t0 = mach_absolute_time();
++		gest_until(gest_t0 + gest_abs(1000));
++		waited++;
++	}
++	printf("GESTES: SpringBoard runs (waited %u s): scenario in %u s\n", waited, GEST_START_S);
++	gest_t0 = mach_absolute_time();
++	gest_until(gest_t0 + gest_abs(GEST_START_S * 1000ULL));
++	gest_t0 = mach_absolute_time();
++	printf("GESTES: start\n");
++	gest_run(gest_script, strlen(gest_script));
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++davinci_gestes_start(void)
++{
++	uint32_t on = 0;
++	DTEntry chosen;
++	void const *prop = NULL;
++	unsigned int size = 0;
++	thread_t thread;
++
++	(void)PE_parse_boot_argn("davincigestes", &on, sizeof(on));
++	if (on == 0) {
++		return;
++	}
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "davinci-gestes", &prop, &size) != kSuccess || prop == NULL || size == 0) {
++		printf("GESTES: davincigestes=%u but no /chosen/davinci-gestes in the ADT: nothing to play\n", on);
++		return;
++	}
++	if (size > GEST_MAX + 1) {
++		printf("GESTES: scenario of %u bytes > %u: refused\n", size, GEST_MAX);
++		return;
++	}
++	memcpy(gest_script, prop, size);
++	gest_script[size < sizeof(gest_script) ? size : sizeof(gest_script) - 1] = 0;
++	printf("GESTES: scenario of %lu bytes from /chosen/davinci-gestes: played %u s after SpringBoard appears "
++	    "(davincigestes=%u)\n", (unsigned long)strlen(gest_script), GEST_START_S, on);
++	if (kernel_thread_start(gest_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("GESTES: kernel_thread_start failed\n");
++	}
++}
++
+ void
+ sweet_touch_init(void)
+ {
+@@ -820,6 +1152,7 @@ sweet_touch_init(void)
+ 		return;
+ 	}
+ 	st.started = true;
++	davinci_gestes_start();         /* davinci (0184): davincigestes=1, with or without the touch driver */
+ 	(void)PE_parse_boot_argn("sweettouch", &enabled, sizeof(enabled));
+ 	(void)PE_parse_boot_argn("sweettouchirq", &st.irq_hint, sizeof(st.irq_hint));
+ 	(void)PE_parse_boot_argn("sweettouchbrd", &touch_board, sizeof(touch_board));
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 83e99c2..04b3e6c 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1198,6 +1198,7 @@ extern int davinci_screen_source(uintptr_t *kva, uint32_t *w, uint32_t *h, uint3
+ #define SWEET_SHOT_F_OFF        0x2u    /* panel powered off */
+ #define SWEET_SHOT_F_END        0x4u    /* taken for a DAVINCI END line */
+ #define SWEET_SHOT_F_PANIC      0x8u    /* taken on the panic path, straight from the panel */
++#define SWEET_SHOT_F_GESTE      0x10u   /* asked by the gesture scenario (0184, sweet_touch.c davincigestes=1) */
+ 
+ struct sweet_shot_header {              /* little-endian, start of slot block 0 */
+ 	char magic[8];                  /* "SWEETSHT" */
+@@ -1224,6 +1225,10 @@ static uint64_t sweet_shot_period, sweet_shot_next;    /* absolute time */
+ static uint8_t *sweet_shot_buf;         /* one snapshot of the panel (NULL: straight from the panel) */
+ static uint64_t _Atomic sweet_shot_end_req, sweet_shot_end_done;
+ static char sweet_shot_end_why[160];
++/* davinci (0184): captures asked by the gesture scenario (davinci_shot_now), served by the log thread like the end one */
++static uint64_t _Atomic sweet_shot_now_req, sweet_shot_now_done;
++static int _Atomic sweet_shot_now_err;
++static char sweet_shot_now_why[160];
+ 
+ static uint32_t
+ sweet_shot_fnv(uint32_t h, const uint8_t *p, uint64_t n)
+@@ -1338,7 +1343,8 @@ sweet_shot_init(void)
+ 		return;
+ 	}
+ 	PE_parse_boot_argn("davinciscreensecs", &sweet_shot_secs, sizeof(sweet_shot_secs));
+-	if (sweet_shot_secs < 10 || sweet_shot_secs > 3600) {
++	/* 0184: davinciscreensecs=0 = no periodic capture (the 8 slots stay for a gesture scenario and DAVINCI END) */
++	if (sweet_shot_secs != 0 && (sweet_shot_secs < 10 || sweet_shot_secs > 3600)) {
+ 		sweet_shot_secs = SWEET_SHOT_SECS;
+ 	}
+ 	if (su.nblocks < (uint64_t)SWEET_SHOT_TAIL + SWEET_SHOT_AREA + 2) {
+@@ -1385,12 +1391,15 @@ sweet_shot_init(void)
+ 	sweet_shot_boot = maxboot + 1;
+ 	sweet_shot_buf = kalloc_data(SWEET_SHOT_MAX_BYTES, Z_WAITOK);
+ 	nanoseconds_to_absolutetime((uint64_t)sweet_shot_secs * NSEC_PER_SEC, &sweet_shot_period);
+-	sweet_shot_next = mach_absolute_time() + sweet_shot_period;
++	sweet_shot_next = sweet_shot_secs != 0 ? mach_absolute_time() + sweet_shot_period : ~0ULL;
+ 	sweet_shot_on = true;
+ 	printf("DAVINCI SHOT: on, every %u s and at each DAVINCI END: 8 slots x %u blocks from block %llu of %llu "
+ 	    "(root volume ends at block %llu), boot %u, %u earlier captures (last #%llu)%s\n", sweet_shot_secs,
+ 	    SWEET_SHOT_SLOT_BLOCKS, rel, su.nblocks, vend, sweet_shot_boot, found, maxseq,
+ 	    sweet_shot_buf != NULL ? "" : ", no snapshot buffer");
++	if (sweet_shot_secs == 0) {
++		printf("DAVINCI SHOT: periodic captures off (davinciscreensecs=0): only DAVINCI END and gesture scenario ones\n");
++	}
+ }
+ 
+ /* Log thread: a capture when one is due. Returns the end request it served (0 if none): sweet_shot_served after. */
+@@ -1407,6 +1416,13 @@ sweet_shot_tick(void)
+ 		(void)sweet_shot_take(why, SWEET_SHOT_F_END, false);
+ 		return req;
+ 	}
++	uint64_t nreq = os_atomic_load(&sweet_shot_now_req, acquire);  /* 0184: a capture asked by the scenario */
++	if (nreq > os_atomic_load(&sweet_shot_now_done, acquire)) {
++		char nwhy[sizeof(sweet_shot_now_why)];
++		strlcpy(nwhy, sweet_shot_now_why, sizeof(nwhy));
++		os_atomic_store(&sweet_shot_now_err, sweet_shot_take(nwhy, SWEET_SHOT_F_GESTE, false), relaxed);
++		os_atomic_store(&sweet_shot_now_done, nreq, release);
++	}
+ 	uint64_t now = mach_absolute_time();
+ 	if (now >= sweet_shot_next) {
+ 		sweet_shot_next = now + sweet_shot_period;
+@@ -1454,6 +1470,35 @@ sweet_shot_panic(void)
+ 	sweet_shot_served(req);
+ }
+ 
++/*
++ * davinci (0184): a screenshot now, for the gesture scenario (sweet_touch.c, davincigestes=1): asked to the log thread
++ * (same slots, reason = why, flag SWEET_SHOT_F_GESTE), waited for at most 10 s. 0 = written, else the error.
++ */
++int davinci_shot_now(const char *why);
++
++int
++davinci_shot_now(const char *why)
++{
++	if (!sweet_shot_on) {
++		return ENXIO;
++	}
++	if (!ml_get_interrupts_enabled() || ml_at_interrupt_context() || get_preemption_level() != 0) {
++		return EBUSY;
++	}
++	strlcpy(sweet_shot_now_why, why != NULL ? why : "?", sizeof(sweet_shot_now_why));
++	uint64_t req = os_atomic_inc(&sweet_shot_now_req, release);
++	for (uint32_t ms = 0; ms < 10000; ms += 20) {
++		if (ms % 1000 == 0) {
++			wakeup(&sweet_log_chan);
++		}
++		delay(20 * 1000);
++		if (os_atomic_load(&sweet_shot_now_done, acquire) >= req) {
++			return os_atomic_load(&sweet_shot_now_err, relaxed);
++		}
++	}
++	return ETIMEDOUT;
++}
++
+ static void
+ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 268193f..ab5aa13 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1655,4 +1655,17 @@ davinci_screen_source(uintptr_t *kva, uint32_t *w, uint32_t *h, uint32_t *pitch,
+ 	*flags = (fb->fGPU ? 1u : 0u) | (fb->fPowerOff ? 2u : 0u);
+ 	return 0;
+ }
++
++/* davinci (0184): the latest "SWEET FB: 5s: ..." line (the status band's), for the gesture scenario's "fps" step. */
++extern "C" void davinci_fb_line(char *buf, size_t len);
++
++extern "C" void
++davinci_fb_line(char *buf, size_t len)
++{
++	AppleCLCD *fb = gMainFB;
++	if (buf == NULL || len == 0) {
++		return;
++	}
++	strlcpy(buf, fb != NULL ? fb->fBandText : "SWEET FB: no panel yet", len);
++}
+ #endif /* SWEET */
