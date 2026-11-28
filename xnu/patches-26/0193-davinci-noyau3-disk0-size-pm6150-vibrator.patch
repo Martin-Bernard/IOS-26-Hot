@@ -1,0 +1,468 @@
+diff --git a/bsd/dev/rmx1931_haptic.c b/bsd/dev/rmx1931_haptic.c
+index 917b496..431f055 100644
+--- a/bsd/dev/rmx1931_haptic.c
++++ b/bsd/dev/rmx1931_haptic.c
+@@ -40,6 +40,7 @@
+ #include <pexpert/pexpert.h>
+ #include <libkern/libkern.h>
+ #include <sweet_diag.h>
++#include "sweet_spmi.h"             /* 0193: davinci PM6150 vibrator */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t thread_terminate(thread_t);
+@@ -665,16 +666,322 @@ out:
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/*
++ * davinci (Xiaomi Mi 9T, SM7150) vibrator, patch 0193, boot-arg davincihaptics=1
++ * (default 0: nothing changes). ROM DT: pm6150 vibrator@5300 = "qcom,qpnp-vibrator-ldo"
++ * on SPMI SID 1, qcom,vib-ldo-volt-uv = 3000000, qcom,disable-overdrive: an LDO that
++ * powers a plain on/off motor. Registers (Linux leds-qpnp-vibrator-ldo.c): STATUS1 0x08
++ * [7] VREG_READY, VSET_LB/UB 0x40/0x41 (mV), EN_CTL 0x46 [7]. Arbiter v5 access exactly
++ * as SweetPlatformExpert.cpp's PON writes (observer channel reads, owner channel
++ * EXT_WRITEL, under sweet_spmi_bus_acquire). Same /dev/hakios-haptic as RMX1931:
++ * HotAudio.driver's "Actuator" int16 PCM (peak detection) or a short "tap".
++ * Safety: refuses unless the APID is owned by the apps EE (0) and the peripheral
++ * answers; on at most 1000 ms then 1000 ms off; VREG_READY within 2 ms or off; any
++ * failed write = EN_CTL 0 (retried) and the driver stops. One 150 ms pulse at start
++ * proves the motor (davincihapticsboot=<ms>, 0 = none, at most 500).
++ */
++#define DV_VIB_SPMI_CORE        0x0c440000UL
++#define DV_VIB_SPMI_CFG         0x0c40a000UL
++#define DV_VIB_SPMI_OBS         0x0e600000UL
++#define DV_VIB_SPMI_CHNLS       0x0c600000UL
++#define DV_VIB_PPID             0x153u          /* SID 1, peripheral 0x53 */
++#define DV_VIB_TYPE             0x04u
++#define DV_VIB_SUBTYPE          0x05u
++#define DV_VIB_STATUS1          0x08u
++#define DV_VIB_VSET_LB          0x40u
++#define DV_VIB_VSET_UB          0x41u
++#define DV_VIB_EN_CTL           0x46u
++#define DV_VIB_EN               0x80u
++#define DV_VIB_READY            0x80u
++#define DV_VIB_MV               3000u
++#define DV_VIB_TAP_US           30000ull        /* a motor needs ~30 ms to be felt */
++#define DV_VIB_MAX_US           1000000ull
++#define DV_VIB_BOOT_MS          150u
++
++static vm_offset_t dv_vib_core, dv_vib_cfg, dv_vib_obs, dv_vib_ch;
++static uint32_t dv_vib_apid = 0xffffu, dv_vib_owner = 7u;
++static bool dv_vib_on, dv_vib_ready, dv_vib_broken;
++
++static uint32_t
++dv_vib_rd(vm_offset_t base, unsigned off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++dv_vib_wr(vm_offset_t base, unsigned off, uint32_t v)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static int
++dv_vib_poll(vm_offset_t ch)
++{
++	for (unsigned i = 0; i < 1000; i++) {
++		uint32_t st = dv_vib_rd(ch, 0x08);
++		if (st & 1u) {
++			return (st & 0x0eu) ? -5 : 0;
++		}
++		delay(1);
++	}
++	return -6;
++}
++
++/* One byte of peripheral 0x53 only (addr = register offset 0x00..0xff). */
++static int
++dv_vib_read(unsigned reg, uint8_t *out)
++{
++	vm_offset_t ch = dv_vib_obs + 0x80u * dv_vib_apid;
++	bool intrs = sweet_spmi_bus_acquire();
++	dv_vib_wr(ch, 0x00, (1u << 27) | ((reg & 0xffu) << 4));        /* EXT_READL, 1 byte */
++	int rc = dv_vib_poll(ch);
++	if (rc == 0) {
++		*out = (uint8_t)dv_vib_rd(ch, 0x18);
++	}
++	sweet_spmi_bus_release(intrs);
++	return rc;
++}
++
++static int
++dv_vib_write(unsigned reg, uint8_t val)
++{
++	if (dv_vib_owner != 0 || dv_vib_ch == 0) {
++		return -7;
++	}
++	bool intrs = sweet_spmi_bus_acquire();
++	dv_vib_wr(dv_vib_ch, 0x10, val);
++	dv_vib_wr(dv_vib_ch, 0x00, (reg & 0xffu) << 4);                 /* EXT_WRITEL, 1 byte */
++	int rc = dv_vib_poll(dv_vib_ch);
++	sweet_spmi_bus_release(intrs);
++	return rc;
++}
++
++static int
++dv_vib_map(void)
++{
++	dv_vib_core = ml_io_map(DV_VIB_SPMI_CORE, 0x2000);
++	dv_vib_cfg = ml_io_map(DV_VIB_SPMI_CFG, 0x1000);
++	dv_vib_obs = ml_io_map(DV_VIB_SPMI_OBS, 0x10000);
++	if (dv_vib_core == 0 || dv_vib_cfg == 0 || dv_vib_obs == 0) {
++		return -1;
++	}
++	uint32_t ver = dv_vib_rd(dv_vib_core, 0), n = dv_vib_rd(dv_vib_core, 4) & 0x7ffu;
++	if (ver < 0x50000000u || ver >= 0x70000000u || n == 0 || n > 512) {
++		return -2;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t map = dv_vib_rd(dv_vib_core, 0x900u + 4u * i);
++		if (map == 0 || ((map >> 8) & 0xfffu) != DV_VIB_PPID) {
++			continue;
++		}
++		uint32_t own = dv_vib_rd(dv_vib_cfg, 0x700u + 4u * i) & 7u;
++		if (dv_vib_apid == 0xffffu || own == 0) {
++			dv_vib_apid = i;
++			dv_vib_owner = own;
++		}
++	}
++	if (dv_vib_apid == 0xffffu) {
++		return -3;
++	}
++	if (dv_vib_owner != 0) {
++		return -4;
++	}
++	dv_vib_ch = ml_io_map(DV_VIB_SPMI_CHNLS + 0x10000UL * dv_vib_apid, 0x1000);
++	return dv_vib_ch != 0 ? 0 : -8;
++}
++
++/* Off, retried: the one write that must not be lost. */
++static bool
++dv_vib_off(void)
++{
++	for (unsigned k = 0; k < 5; k++) {
++		if (dv_vib_write(DV_VIB_EN_CTL, 0x00) == 0) {
++			dv_vib_on = false;
++			return true;
++		}
++		delay(500);
++	}
++	dv_vib_broken = true;
++	printf("HAPTICS: EN_CTL off write FAILED 5 times; driver stopped\n");
++	return false;
++}
++
++/* On, then VREG_READY within 2 ms (Linux waits 1 ms) or off. Returns us to ready, < 0 on failure. */
++static int
++dv_vib_start(void)
++{
++	uint8_t st = 0;
++	int rc = dv_vib_write(DV_VIB_EN_CTL, DV_VIB_EN);
++	if (rc != 0) {
++		printf("HAPTICS: EN_CTL on write failed (%d)\n", rc);
++		(void)dv_vib_off();
++		dv_vib_broken = true;
++		return -1;
++	}
++	dv_vib_on = true;
++	for (unsigned us = 0; us <= 2000; us += 100) {
++		if (dv_vib_read(DV_VIB_STATUS1, &st) == 0 && (st & DV_VIB_READY)) {
++			return (int)us;
++		}
++		delay(100);
++	}
++	printf("HAPTICS: no VREG_READY in 2 ms (STATUS1 %#x): off\n", st);
++	(void)dv_vib_off();
++	dv_vib_broken = true;
++	return -1;
++}
++
++static void
++dv_vib_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	uint8_t type = 0xff, sub = 0xff, lb = 0xff, ub = 0xff, en = 0xff, st = 0xff;
++	uint32_t boot_ms = DV_VIB_BOOT_MS;
++	int rc;
++
++	aw_wait_ms(1000);
++	(void)PE_parse_boot_argn("davincihapticsboot", &boot_ms, sizeof(boot_ms));
++	if (boot_ms > 500) {
++		boot_ms = 500;
++	}
++	rc = dv_vib_map();
++	if (rc != 0) {
++		printf("HAPTICS: davinci PM6150 vibrator not used: SPMI map/APID %d (apid %u owner %u)\n",
++		    rc, dv_vib_apid, dv_vib_owner);
++		goto out;
++	}
++	if (dv_vib_read(DV_VIB_TYPE, &type) != 0 || dv_vib_read(DV_VIB_SUBTYPE, &sub) != 0 ||
++	    dv_vib_read(DV_VIB_VSET_LB, &lb) != 0 || dv_vib_read(DV_VIB_VSET_UB, &ub) != 0 ||
++	    dv_vib_read(DV_VIB_EN_CTL, &en) != 0 || dv_vib_read(DV_VIB_STATUS1, &st) != 0 ||
++	    type == 0x00 || type == 0xff) {
++		printf("HAPTICS: davinci PM6150 SID1 0x5300 does not answer (type %#x subtype %#x); nothing written\n",
++		    type, sub);
++		goto out;
++	}
++	printf("HAPTICS: davinci PM6150 SID1 0x5300 vibrator LDO: APID %u owner %u type %#x subtype %#x, "
++	    "before: VSET %u mV EN_CTL %#x STATUS1 %#x\n", dv_vib_apid, dv_vib_owner, type, sub,
++	    (unsigned)ub << 8 | lb, en, st);
++	if ((en & DV_VIB_EN) && !dv_vib_off()) {
++		goto out;
++	}
++	if (((unsigned)ub << 8 | lb) != DV_VIB_MV &&
++	    (dv_vib_write(DV_VIB_VSET_LB, DV_VIB_MV & 0xffu) != 0 ||
++	    dv_vib_write(DV_VIB_VSET_UB, DV_VIB_MV >> 8) != 0)) {
++		printf("HAPTICS: VSET write failed; nothing switched on\n");
++		goto out;
++	}
++	(void)dv_vib_read(DV_VIB_VSET_LB, &lb);
++	(void)dv_vib_read(DV_VIB_VSET_UB, &ub);
++	if (((unsigned)ub << 8 | lb) != DV_VIB_MV) {
++		printf("HAPTICS: VSET reads %u mV after writing %u; nothing switched on\n", (unsigned)ub << 8 | lb, DV_VIB_MV);
++		goto out;
++	}
++	if (boot_ms != 0) {
++		uint64_t t0 = aw_now_us();
++		int ready = dv_vib_start();
++		if (ready < 0) {
++			goto out;
++		}
++		aw_wait_ms(boot_ms);
++		uint64_t t1 = aw_now_us();
++		if (!dv_vib_off()) {
++			goto out;
++		}
++		(void)dv_vib_read(DV_VIB_EN_CTL, &en);
++		printf("HAPTICS: boot pulse %u ms at %u mV: VREG_READY after %d us, on for %llu us, off (EN_CTL %#x)\n",
++		    boot_ms, DV_VIB_MV, ready, (unsigned long long)(t1 - t0), en);
++	}
++
++	int major = cdevsw_add(-1, &rmx_haptic_cdevsw);
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT,
++	    GID_WHEEL, 0666, "hakios-haptic") == NULL) {
++		printf("HAPTICS: failed to create /dev/hakios-haptic\n");
++		goto out;
++	}
++	dv_vib_ready = true;
++	printf("HAPTICS: /dev/hakios-haptic ready (davincihaptics=1): HotAudio.driver Actuator PCM or \"tap\" -> "
++	    "PM6150 vibrator, >= %llu ms per event, at most %llu ms then as long off\n",
++	    DV_VIB_TAP_US / 1000, DV_VIB_MAX_US / 1000);
++
++	enum { V_IDLE, V_PLAYING, V_COOLDOWN } state = V_IDLE;
++	uint64_t play_since = 0, cooldown_until = 0, played_onset = 0;
++
++	while (!dv_vib_broken) {
++		uint64_t now = aw_now_us();
++		uint64_t heard = aw_heard_us, quiet = aw_quiet_us, onset = aw_onset_us;
++		uint32_t peak = aw_heard_peak;
++		bool active = heard != 0 && quiet <= heard && (now - heard) < AW_ACTIVE_US;
++
++		switch (state) {
++		case V_IDLE:
++			if ((active || (onset > played_onset && (now - onset) < 100000ull)) && peak > AW_SILENT_PEAK) {
++				played_onset = onset;
++				if (dv_vib_start() >= 0) {
++					state = V_PLAYING;
++					play_since = now;
++					sys_haptic_events++;
++					if (sys_haptic_events <= 16) {
++						printf("HAPTICS: event #%d peak=%u: on\n", sys_haptic_events, peak);
++					}
++				}
++			}
++			break;
++		case V_PLAYING: {
++			uint64_t elapsed = now - play_since;
++			if (elapsed >= DV_VIB_MAX_US) {
++				(void)dv_vib_off();
++				cooldown_until = now + DV_VIB_MAX_US;
++				state = V_COOLDOWN;
++				printf("HAPTICS: capped at 1000 ms; 1000 ms off\n");
++			} else if (!active && elapsed >= DV_VIB_TAP_US) {
++				(void)dv_vib_off();
++				state = V_IDLE;
++			}
++			break;
++		}
++		case V_COOLDOWN:
++			if (now >= cooldown_until) {
++				state = V_IDLE;
++			}
++			break;
++		}
++		/* Idle: sleep until haptic_write() wakes aw_sleep_chan (or 1 s). */
++		aw_wait_ms(state == V_PLAYING ? 4u : (state == V_COOLDOWN ? 50u : 1000u));
++	}
++	if (dv_vib_on) {
++		(void)dv_vib_off();
++	}
++	printf("HAPTICS: driver stopped after %d events\n", sys_haptic_events);
++
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
+ void
+ rmx1931_haptic_init(void)
+ {
+ 	int enabled = 1;
++	uint32_t dv = 0;
+ 	thread_t thread;
+ 
+ 	if (aw_started) {
+ 		return;
+ 	}
+ 	aw_started = true;
++	(void)PE_parse_boot_argn("davincihaptics", &dv, sizeof(dv));
++	if (dv != 0) {
++		if (kernel_thread_start(dv_vib_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++			printf("HAPTICS: davincihaptics=1: PM6150 vibrator driver starting\n");
++		} else {
++			printf("HAPTICS: kernel_thread_start failed\n");
++		}
++		return;
++	}
+ 	(void)PE_parse_boot_argn("rmxhaptic", &enabled, sizeof(enabled));
+ 	if (!enabled) {
+ 		printf("RMX HAPTIC: disabled (rmxhaptic=0)\n");
+@@ -693,8 +1000,8 @@ rmx1931_haptic_diag_snapshot(struct sweet_diag_peripherals *out)
+ 	if (out == NULL) {
+ 		return;
+ 	}
+-	out->haptic_ready = (aw_gpio != 0 && !aw_broken);
++	out->haptic_ready = (aw_gpio != 0 && !aw_broken) || (dv_vib_ready && !dv_vib_broken);
+ 	out->haptic_events = (uint32_t)sys_haptic_events;
+-	out->haptic_faults = aw_broken ? 1u : 0u;
++	out->haptic_faults = (aw_broken || dv_vib_broken) ? 1u : 0u;
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 04b3e6c..f2530c5 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -65,6 +65,7 @@ extern void sweet_pmem_init(void);
+ extern void flame_wlan_init(void);
+ extern void sweet_gpu_init(void);
+ extern void sweet_usb_probe(void);
++extern void sweet_publish_disk0(uint64_t bytes);       /* SweetPlatformExpert.cpp (0193) */
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -678,6 +679,40 @@ sweet_davinci_wifi(void)
+ 	return wifi;
+ }
+ 
++/*
++ * 0193: bytes of the HFS+/HFSX volume at the start of the partition (0 if none),
++ * from its header (same read as sweet_shot_init). Published as the IOKit "disk0"
++ * "Size" (sweet_publish_disk0): libMobileGestalt NANDSize() reads it for
++ * DiskUsage/TotalDiskCapacity = Settings > General > iPhone Storage capacity
++ * (without it: -1, shown "-7.02 GB of Zero KB used").
++ */
++static uint64_t
++sweet_ufs_fs_bytes(void)
++{
++	const uint8_t *bb = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	uint8_t vh[48];
++	int err;
++
++	if (!su.ready) {
++		return 0;
++	}
++	bzero(vh, sizeof(vh));
++	lck_mtx_lock(&sweet_ufs_lock);
++	err = ufs_read_blocks(su.first_block, 1);
++	if (err == 0) {
++		memcpy(vh, bb + 1024, sizeof(vh));      /* HFS+/HFSX volume header */
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	uint32_t sig = (uint32_t)vh[0] << 8 | vh[1];
++	uint32_t bsz = (uint32_t)vh[40] << 24 | (uint32_t)vh[41] << 16 | (uint32_t)vh[42] << 8 | vh[43];
++	uint32_t tot = (uint32_t)vh[44] << 24 | (uint32_t)vh[45] << 16 | (uint32_t)vh[46] << 8 | vh[47];
++	if (err != 0 || (sig != 0x482b && sig != 0x4858) || bsz < 512 || (bsz & (bsz - 1)) != 0 || tot == 0) {
++		printf("SWEET UFS: no HFS+ volume header for the disk0 Size (sig 0x%04x, %u x %u, %d)\n", sig, tot, bsz, err);
++		return 0;
++	}
++	return MIN((uint64_t)bsz * tot, su.nblocks * UFS_BLOCK);
++}
++
+ static int
+ sweet_ufs_init(void)
+ {
+@@ -750,6 +785,7 @@ sweet_ufs_init(void)
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
++	sweet_publish_disk0(sweet_ufs_fs_bytes());     /* 0193: Settings > iPhone Storage capacity */
+ 	(void)sweet_davinci_wifi();
+ 	sweet_log_start();
+ 	sweet_sample_start();
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index d5a9709..a8fb875 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -553,4 +553,56 @@ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
+  * "compatible" string and "model" (D22AP / iPhone10,3 in the ADT), which
+  * is what the iPhone userland (MobileGestalt) expects.
+  */
++
++/*
++ * 0193, Settings > General > iPhone Storage ("-7.02 GB of Zero KB used"): the
++ * capacity is MGCopyAnswer("DiskUsage")["TotalDiskCapacity"], which
++ * libMobileGestalt's NANDSize() reads as the "Size" (SInt64) of the service
++ * matched by IOBSDNameMatching("disk0") (a lone {"BSD Name": "disk0"}, any
++ * class); -1 when there is none. SWEET has no IOStorageFamily, so no IOMedia
++ * disk0. Publish a plain IOService (NOT an IOMedia: DiskArbitration and the
++ * media hiding only look at IOMedia; no BSD Major/Minor, so tools that look the
++ * root media up by dev_t keep their behaviour) carrying the HFS+ volume size
++ * read by bsd/dev/sweet_ufs.c (the volume, not the partition: "used" = this
++ * capacity - the volume's free space).
++ */
++extern "C" void sweet_publish_disk0(uint64_t bytes);
++
++extern "C" void
++sweet_publish_disk0(uint64_t bytes)
++{
++	static bool done;
++	IOService *media;
++
++	if (done) {
++		return;
++	}
++	done = true;
++	if (bytes == 0) {
++		IOLog("SWEET UFS: disk0 not published (no volume size)\n");
++		return;
++	}
++	media = OSTypeAlloc(IOService);
++	if (media == NULL || !media->init()) {
++		OSSafeReleaseNULL(media);
++		IOLog("SWEET UFS: disk0 not published (no IOService)\n");
++		return;
++	}
++	media->setName("SweetUFSMedia");
++	media->setProperty("BSD Name", "disk0");                               /* kIOBSDNameKey */
++	media->setProperty("Size", (unsigned long long)bytes, 64);             /* kIOMediaSizeKey */
++	media->setProperty("Preferred Block Size", 4096ULL, 64);
++	media->setProperty("Whole", true);
++	media->setProperty("Writable", true);
++	media->setProperty("Removable", false);
++	media->setProperty("Ejectable", false);
++	if (media->attach(IOService::getResourceService())) {
++		media->registerService();
++		IOLog("SWEET UFS: disk0 published for MobileGestalt, Size %llu bytes (%llu MiB)\n",
++		    bytes, bytes >> 20);
++	} else {
++		IOLog("SWEET UFS: disk0 not published (attach failed)\n");
++	}
++	media->release();
++}
+ #endif /* SWEET */
