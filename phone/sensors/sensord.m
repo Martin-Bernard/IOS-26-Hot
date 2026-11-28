@@ -601,6 +601,11 @@ relay_read(void)
 - (void)openApplication:(NSString *)bundleID withOptions:(id)options completion:(void (^)(id process, NSError *error))completion;
 @end
 
+@protocol SensLSWorkspace <NSObject>
++ (id)defaultWorkspace;
+- (BOOL)openApplicationWithBundleID:(NSString *)bundleID;
+@end
+
 @interface SensHIDDelegate : NSObject <HIDVirtualEventServiceDelegate>
 @property (nonatomic) int kind;
 @end
@@ -674,8 +679,55 @@ hid_init(void)
 	    (c_event && [c_event respondsToSelector:@selector(accelerometerEvent:x:y:z:options:)]) ? "ok" : "MISSING");
 }
 
+static void hid_publish_inner(int s);
+
+/* what backboardd's HID event system lists with usage page 0xff00 (IOKit IOHIDEventSystemClient, resolved at run time) */
+static void
+hid_list_services(void)
+{
+	void *iok = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+	void *(*mk)(CFAllocatorRef) = iok ? (void *(*)(CFAllocatorRef))dlsym(iok, "IOHIDEventSystemClientCreateSimpleClient") : NULL;
+	CFArrayRef (*copy)(void *) = iok ? (CFArrayRef (*)(void *))dlsym(iok, "IOHIDEventSystemClientCopyServices") : NULL;
+	CFTypeRef (*prop)(void *, CFStringRef) = iok ? (CFTypeRef (*)(void *, CFStringRef))dlsym(iok, "IOHIDServiceClientCopyProperty") : NULL;
+	if (!mk || !copy || !prop) {
+		slog(2, "hid: IOHIDEventSystemClient API not found (listing skipped)");
+		return;
+	}
+	void *cl = mk(kCFAllocatorDefault);
+	NSArray *svcs = cl ? CFBridgingRelease(copy(cl)) : nil;
+	unsigned n = 0;
+	NSMutableString *m = [NSMutableString string];
+	for (id sv in svcs) {
+		NSNumber *up = CFBridgingRelease(prop((__bridge void *)sv, CFSTR("PrimaryUsagePage")));
+		NSNumber *u = CFBridgingRelease(prop((__bridge void *)sv, CFSTR("PrimaryUsage")));
+		NSString *p = CFBridgingRelease(prop((__bridge void *)sv, CFSTR("Product")));
+		if (up.unsignedIntValue == 0xff00 && (u.unsignedIntValue == 3 || u.unsignedIntValue == 4 || u.unsignedIntValue == 8 || u.unsignedIntValue == 9)) {
+			n++;
+			[m appendFormat:@" [0xff00/%u %@]", u.unsignedIntValue, p ?: @"?"];
+		}
+	}
+	slog(2, "hid: the event system lists %lu services, %u sensor-type (0xff00/3,4,8,9):%s", (unsigned long)svcs.count, n, m.UTF8String);
+	if (cl) CFRelease(cl);
+}
+
 static void
 hid_publish(int s)
+{
+	@try {
+		hid_publish_inner(s);
+	} @catch (NSException *e) {
+		slog(2, "hid %s: exception %s: %s", s_short[s], e.name.UTF8String, e.reason.UTF8String ?: "");
+	}
+	static bool listed;
+	if (!listed && hid_svc[s]) {
+		listed = true;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), q, ^{ hid_list_services(); });
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_SEC), q, ^{ hid_list_services(); });
+	}
+}
+
+static void
+hid_publish_inner(int s)
 {
 	if (!c_virt || hid_svc[s]) return;
 	if (hid_off[0] && strstr(hid_off, s_short[s])) {
@@ -790,6 +842,27 @@ conf_load(void)
 }
 
 static void
+open_application_fallback(NSString *b)
+{
+	void *sbs = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
+	int (*launch)(CFStringRef, Boolean) = sbs ? (int (*)(CFStringRef, Boolean))dlsym(sbs, "SBSLaunchApplicationWithIdentifier") : NULL;
+	if (launch) {
+		int rc = launch((__bridge CFStringRef)b, false);
+		slog(2, "test: SBSLaunchApplicationWithIdentifier(%s) -> %d", b.UTF8String, rc);
+		if (rc == 0) return;
+	}
+	dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW);
+	Class W = NSClassFromString(@"LSApplicationWorkspace");
+	if (W && [W respondsToSelector:@selector(defaultWorkspace)]) {
+		id<SensLSWorkspace> ws = [(Class<SensLSWorkspace>)W defaultWorkspace];
+		BOOL ok = [ws respondsToSelector:@selector(openApplicationWithBundleID:)] ? [ws openApplicationWithBundleID:b] : NO;
+		slog(2, "test: LSApplicationWorkspace openApplicationWithBundleID(%s) -> %s", b.UTF8String, ok ? "YES" : "NO");
+	} else {
+		slog(2, "test: no LSApplicationWorkspace either: %s not opened", b.UTF8String);
+	}
+}
+
+static void
 open_application(const char *bid)
 {
 	NSString *b = [NSString stringWithUTF8String:bid];
@@ -806,18 +879,12 @@ open_application(const char *bid)
 		if (svc && [svc respondsToSelector:@selector(openApplication:withOptions:completion:)]) {
 			[svc openApplication:b withOptions:opts completion:^(id proc, NSError *err) {
 				slog(2, "test: FBSOpenApplicationService %s -> %s", b.UTF8String, err ? [[err description] UTF8String] : "OPENED");
+				if (err) dispatch_async(q, ^{ open_application_fallback(b); });
 			}];
 			return;
 		}
 	}
-	void *sbs = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_NOW);
-	int (*launch)(CFStringRef, Boolean) = sbs ? (int (*)(CFStringRef, Boolean))dlsym(sbs, "SBSLaunchApplicationWithIdentifier") : NULL;
-	if (launch) {
-		int rc = launch((__bridge CFStringRef)b, false);
-		slog(2, "test: SBSLaunchApplicationWithIdentifier(%s) -> %d", bid, rc);
-	} else {
-		slog(2, "test: no way to open %s", bid);
-	}
+	open_application_fallback(b);
 }
 
 static void
