@@ -1,0 +1,620 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index e96a6c1..3bc8603 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1403,4 +1403,601 @@ sweet_wifi_efs_seed(void)
+ 	printf("SWEET WIFI: efs: %u copies, %u gardees, %u echecs (%s, dir %d)\n", copied, kept, failed,
+ 	    EFS_DIR, derr);
+ }
++
++/* ---- begin fw_fat_core.c (shared word for word with wifi/noyau/test-fat) ---- */
++/*
++ * davinciwifi=1 (patch 0161): the modem firmware wland loads (modem.mdt + modem.bNN,
++ * wlanmdsp.mbn, bdwlan.*, modemr.jsn, modemuw.jsn), read from the FAT16 of the phone's own
++ * "modem" partition (directory IMAGE) instead of the boot payload, which the ABL limits to
++ * ~84 MB. Shared word for word with the offline test (wifi/noyau/test-fat): the includer
++ * provides the fwh_* functions (partition reads, files in the firmware directory).
++ * Clusters are followed through the FAT (files are not assumed contiguous); runs of
++ * consecutive clusters are read up to FW_RUN_MAX bytes at a time. A file that exists with
++ * the size of its directory entry is never touched; modem.mdt is written last (it says
++ * "all there"), only if every other file is in place, and the ".modem.seeding" marker is
++ * removed after it: with the marker still there, a file of the wrong size is ours, cut
++ * short, and is written again.
++ */
++#define FW_MAX_FILES    128u
++#define FW_RUN_MAX      (256u << 10)            /* bytes per read and per write */
++#define FW_FAT_MAX      (65536u * 2u)           /* a FAT16 never needs more */
++#define FW_DIR_MAX      (1u << 20)              /* IMAGE directory, bytes */
++#define FW_MARK         ".modem.seeding"
++#define FW_WITNESS      "modem.mdt"
++
++struct fw_fat {
++	uint32_t bps, spc, clus;                /* bytes per sector, sectors per cluster, bytes per cluster */
++	uint32_t nclus;                         /* data clusters: 2 .. nclus + 1 */
++	uint32_t root_ents, fat_bytes;
++	uint64_t fat_off, root_off, data_off;   /* bytes from the start of the partition */
++	uint8_t *fat;                           /* the first FAT, fat_bytes */
++};
++
++struct fw_file {
++	char name[13];                          /* 8.3, lower case */
++	uint32_t first;                         /* first cluster */
++	uint32_t size;                          /* bytes, from the directory entry */
++};
++
++static int fwh_read(uint64_t off, uint32_t len, uint8_t *dst);
++static int fwh_size(const char *name, uint64_t *size);
++static int fwh_create(const char *name, void **h);
++static int fwh_write(void *h, uint64_t off, uint8_t *buf, uint32_t len);
++static void fwh_close(void *h);
++static int fwh_unlink(const char *name);
++static void *fwh_alloc(uint32_t len);
++static void fwh_free(void *p, uint32_t len);
++
++static uint32_t
++fw_le16(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
++}
++
++static uint32_t
++fw_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static bool
++fw_clus_ok(const struct fw_fat *f, uint32_t c)
++{
++	return c >= 2 && c < f->nclus + 2;
++}
++
++static uint32_t
++fw_next(const struct fw_fat *f, uint32_t c)
++{
++	return fw_le16(f->fat + 2 * c);
++}
++
++/* Boot sector and FAT. 0 or an errno; f->fat allocated on success. */
++static int
++fw_mount(struct fw_fat *f, uint64_t part_bytes)
++{
++	uint8_t bs[512];
++	int err = fwh_read(0, sizeof(bs), bs);
++	if (err) {
++		return err;
++	}
++	uint32_t bps = fw_le16(bs + 11), spc = bs[13], rsv = fw_le16(bs + 14), nfat = bs[16];
++	uint32_t rootent = fw_le16(bs + 17), tot = fw_le16(bs + 19), fatsz = fw_le16(bs + 22);
++	if (tot == 0) {
++		tot = fw_le32(bs + 32);
++	}
++	if (bs[510] != 0x55 || bs[511] != 0xaa || (bps != 512 && bps != 1024 && bps != 2048 && bps != 4096) ||
++	    spc == 0 || (spc & (spc - 1)) != 0 || bps * spc > FW_RUN_MAX || rsv == 0 || nfat == 0 || nfat > 2 ||
++	    rootent == 0 || fatsz == 0 || tot == 0) {
++		printf("SWEET WIFI: fw: no FAT boot sector (bps %u spc %u rsv %u fats %u root %u)\n", bps, spc, rsv,
++		    nfat, rootent);
++		return EINVAL;
++	}
++	uint64_t root_secs = ((uint64_t)rootent * 32 + bps - 1) / bps;
++	uint64_t meta = (uint64_t)rsv + (uint64_t)nfat * fatsz + root_secs;
++	if ((uint64_t)tot * bps > part_bytes || meta >= tot) {
++		printf("SWEET WIFI: fw: FAT of %u sectors does not fit the partition (%llu bytes)\n", tot,
++		    (unsigned long long)part_bytes);
++		return EINVAL;
++	}
++	uint64_t nclus = (tot - meta) / spc;
++	if (nclus < 4085 || nclus >= 65525 || ((nclus + 2) * 2 > (uint64_t)fatsz * bps)) {
++		printf("SWEET WIFI: fw: %llu clusters: not a FAT16\n", (unsigned long long)nclus);
++		return EINVAL;
++	}
++	f->bps = bps;
++	f->spc = spc;
++	f->clus = bps * spc;
++	f->nclus = (uint32_t)nclus;
++	f->root_ents = rootent;
++	f->fat_off = (uint64_t)rsv * bps;
++	f->root_off = ((uint64_t)rsv + (uint64_t)nfat * fatsz) * bps;
++	f->data_off = meta * bps;
++	f->fat_bytes = (uint32_t)((nclus + 2) * 2);
++	if (f->fat_bytes > FW_FAT_MAX) {
++		return EINVAL;
++	}
++	f->fat = fwh_alloc(f->fat_bytes);
++	if (f->fat == NULL) {
++		return ENOMEM;
++	}
++	err = fwh_read(f->fat_off, f->fat_bytes, f->fat);
++	if (err) {
++		fwh_free(f->fat, f->fat_bytes);
++		f->fat = NULL;
++	}
++	return err;
++}
++
++/* A directory into a new buffer: the root (first = 0) or a cluster chain. */
++static int
++fw_dir_load(const struct fw_fat *f, uint32_t first, uint8_t **out, uint32_t *len)
++{
++	uint32_t bytes = 0;
++	if (first == 0) {
++		bytes = f->root_ents * 32;
++	} else {
++		uint32_t c = first;
++		while (fw_clus_ok(f, c) && bytes + f->clus <= FW_DIR_MAX) {
++			bytes += f->clus;
++			c = fw_next(f, c);
++		}
++		if (bytes == 0) {
++			return EINVAL;
++		}
++	}
++	uint8_t *d = fwh_alloc(bytes);
++	if (d == NULL) {
++		return ENOMEM;
++	}
++	int err = 0;
++	if (first == 0) {
++		err = fwh_read(f->root_off, bytes, d);
++	} else {
++		uint32_t c = first;
++		for (uint32_t at = 0; at < bytes && !err; at += f->clus) {
++			err = fwh_read(f->data_off + (uint64_t)(c - 2) * f->clus, f->clus, d + at);
++			c = fw_next(f, c);
++		}
++	}
++	if (err) {
++		fwh_free(d, bytes);
++		return err;
++	}
++	*out = d;
++	*len = bytes;
++	return 0;
++}
++
++/* "NAME.EXT" of a short entry, lower case, without padding. */
++static void
++fw_name83(const uint8_t *e, char out[13])
++{
++	unsigned n = 0;
++	for (unsigned i = 0; i < 8 && e[i] != ' '; i++) {
++		out[n++] = (char)((e[i] >= 'A' && e[i] <= 'Z') ? e[i] + 32 : e[i]);
++	}
++	if (e[8] != ' ') {
++		out[n++] = '.';
++		for (unsigned i = 8; i < 11 && e[i] != ' '; i++) {
++			out[n++] = (char)((e[i] >= 'A' && e[i] <= 'Z') ? e[i] + 32 : e[i]);
++		}
++	}
++	out[n] = 0;
++}
++
++static bool
++fw_wanted(const char *n)
++{
++	if (strcmp(n, "modem.mdt") == 0 || strcmp(n, "wlanmdsp.mbn") == 0 || strcmp(n, "modemr.jsn") == 0 ||
++	    strcmp(n, "modemuw.jsn") == 0) {
++		return true;
++	}
++	if (strncmp(n, "bdwlan.", 7) == 0 && n[7] != 0) {
++		return true;
++	}
++	return strncmp(n, "modem.b", 7) == 0 && n[7] >= '0' && n[7] <= '9' && n[8] >= '0' && n[8] <= '9' &&
++	       n[9] == 0;
++}
++
++/* Copy one file along its cluster chain. 0 or an errno. */
++static int
++fw_copy(const struct fw_fat *f, const struct fw_file *w, uint8_t *buf, uint32_t *fnv)
++{
++	void *h = NULL;
++	uint32_t hv = 0x811c9dc5u;            /* FNV-1a 32 */
++	uint32_t c = w->first;
++	uint64_t done = 0;
++	int err = fwh_create(w->name, &h);
++	if (!err && w->size > 0 && !fw_clus_ok(f, c)) {
++		err = EIO;
++	}
++	while (!err && done < w->size) {
++		uint32_t start = c, n = 1;
++		uint64_t left = w->size - done;
++		/* Extend over consecutive clusters, up to FW_RUN_MAX bytes and the end of the file. */
++		while ((uint64_t)n * f->clus < left && (n + 1) * f->clus <= FW_RUN_MAX &&
++		    fw_next(f, c) == c + 1 && fw_clus_ok(f, c + 1)) {
++			c++;
++			n++;
++		}
++		uint32_t len = (uint32_t)((uint64_t)n * f->clus < left ? (uint64_t)n * f->clus : left);
++		err = fwh_read(f->data_off + (uint64_t)(start - 2) * f->clus, len, buf);
++		if (!err) {
++			for (uint32_t i = 0; i < len; i++) {
++				hv = (hv ^ buf[i]) * 0x01000193u;
++			}
++			err = fwh_write(h, done, buf, len);
++		}
++		done += len;
++		if (!err && done < w->size) {
++			c = fw_next(f, c);
++			if (!fw_clus_ok(f, c)) {
++				err = EIO;              /* the chain ends before the file does */
++			}
++		}
++	}
++	if (h != NULL) {
++		fwh_close(h);
++	}
++	*fnv = hv;
++	return err;
++}
++
++/* 1 when the firmware directory still needs files (no modem.mdt, or our marker left over). */
++static int
++fw_seed_needed(void)
++{
++	uint64_t sz = 0;
++	if (fwh_size(FW_MARK, &sz) == 0) {
++		return 1;
++	}
++	return fwh_size(FW_WITNESS, &sz) == 0 ? 0 : 1;
++}
++
++/*
++ * The partition (part_bytes) through fwh_read; lun and lba only for the console.
++ * *bytes: bytes copied. Returns the number of failures (0 = all there).
++ */
++static unsigned
++fw_seed(uint64_t part_bytes, unsigned lun, uint64_t lba, uint64_t *bytes)
++{
++	struct fw_fat f;
++	struct fw_file *files = NULL;
++	uint8_t *rdir = NULL, *dir = NULL, *buf = NULL;
++	uint32_t rdir_len = 0, dir_len = 0, image = 0;
++	unsigned nfiles = 0, copied = 0, kept = 0, failed = 0;
++	uint64_t sz = 0;
++	void *mh = NULL;
++	bool redo = fwh_size(FW_MARK, &sz) == 0;
++
++	*bytes = 0;
++	memset(&f, 0, sizeof(f));
++	int err = fw_mount(&f, part_bytes);
++	if (!err) {
++		err = fw_dir_load(&f, 0, &rdir, &rdir_len);
++	}
++	for (uint32_t i = 0; !err && i + 32 <= rdir_len && rdir[i] != 0; i += 32) {
++		if (memcmp(rdir + i, "IMAGE      ", 11) == 0 && (rdir[i + 11] & 0x10) != 0) {
++			image = fw_le16(rdir + i + 26);
++			break;
++		}
++	}
++	if (!err && !fw_clus_ok(&f, image)) {
++		printf("SWEET WIFI: fw: no IMAGE directory\n");
++		err = ENOENT;
++	}
++	printf("SWEET WIFI: fw modem LUN %u lba 0x%llx : FAT16 bps %u spc %u ; IMAGE @cluster %u (%d)\n", lun,
++	    (unsigned long long)lba, f.bps, f.spc, image, err);
++	if (!err) {
++		err = fw_dir_load(&f, image, &dir, &dir_len);
++	}
++	if (!err) {
++		files = fwh_alloc(FW_MAX_FILES * (uint32_t)sizeof(*files));
++		buf = fwh_alloc(FW_RUN_MAX);
++		if (files == NULL || buf == NULL) {
++			err = ENOMEM;
++		}
++	}
++	for (uint32_t i = 0; !err && i + 32 <= dir_len && dir[i] != 0; i += 32) {
++		const uint8_t *e = dir + i;
++		if (e[0] == 0xe5 || e[0] == '.' || e[11] == 0x0f || (e[11] & 0x18) != 0) {
++			continue;                       /* deleted, dot, long name, volume label or directory */
++		}
++		char name[13];
++		fw_name83(e, name);
++		if (!fw_wanted(name)) {
++			continue;
++		}
++		if (nfiles == FW_MAX_FILES) {
++			printf("SWEET WIFI: fw: more than %u files, %s and the rest left out\n", FW_MAX_FILES, name);
++			failed++;
++			break;
++		}
++		memcpy(files[nfiles].name, name, sizeof(name));
++		files[nfiles].first = fw_le16(e + 26);
++		files[nfiles].size = fw_le32(e + 28);
++		nfiles++;
++	}
++	if (!err && nfiles == 0) {
++		err = ENOENT;
++	}
++	if (!err && !redo) {
++		err = fwh_create(FW_MARK, &mh);
++		if (!err) {
++			fwh_close(mh);
++		}
++	}
++	/* Pass 0: everything but modem.mdt; pass 1: modem.mdt, only if nothing failed. */
++	for (unsigned pass = 0; !err && pass < 2; pass++) {
++		for (unsigned k = 0; k < nfiles; k++) {
++			const struct fw_file *w = &files[k];
++			uint32_t fnv = 0;
++			if ((strcmp(w->name, FW_WITNESS) == 0) != (pass == 1)) {
++				continue;
++			}
++			if (pass == 1 && failed != 0) {
++				printf("SWEET WIFI: fw %s not written: %u failures before it\n", w->name, failed);
++				continue;
++			}
++			if (fwh_size(w->name, &sz) == 0) {
++				if (sz == w->size || !redo) {
++					printf("SWEET WIFI: fw %s deja present (%llu octets%s), garde\n", w->name,
++					    (unsigned long long)sz, sz == w->size ? "" : ", taille differente");
++					kept++;
++					continue;
++				}
++				(void)fwh_unlink(w->name);     /* ours, cut short (marker still there) */
++			}
++			int ferr = fw_copy(&f, w, buf, &fnv);
++			if (ferr) {
++				printf("SWEET WIFI: fw %s %u octets @cluster %u: echec %d\n", w->name, w->size, w->first, ferr);
++				failed++;
++				continue;
++			}
++			printf("SWEET WIFI: fw %s %u octets fnv1a 0x%08x\n", w->name, w->size, fnv);
++			copied++;
++			*bytes += w->size;
++		}
++	}
++	if (!err && failed == 0) {
++		(void)fwh_unlink(FW_MARK);
++	}
++	if (err) {
++		failed++;
++	}
++	printf("SWEET WIFI: fw: %u copies, %u gardees, %u echecs (%llu octets)\n", copied, kept, failed,
++	    (unsigned long long)*bytes);
++	if (buf != NULL) {
++		fwh_free(buf, FW_RUN_MAX);
++	}
++	if (files != NULL) {
++		fwh_free(files, FW_MAX_FILES * (uint32_t)sizeof(*files));
++	}
++	if (dir != NULL) {
++		fwh_free(dir, dir_len);
++	}
++	if (rdir != NULL) {
++		fwh_free(rdir, rdir_len);
++	}
++	if (f.fat != NULL) {
++		fwh_free(f.fat, f.fat_bytes);
++	}
++	return failed;
++}
++/* ---- end fw_fat_core.c ---- */
++
++/*
++ * Kernel side of fw_fat_core.c above (davinciwifi=1, patch 0161): partition reads off the
++ * "modem" partition's LUN with the 0160 guards (off the root partition's LUN, ufs_scsi()
++ * lets only TEST UNIT READY and READ(10) out; su.lun is changed and put back under
++ * sweet_ufs_lock), bounded by the partition; files in FW_DIR on the root file system.
++ * Called once from bsdinit_task after sweet_wifi_efs_seed(): root read-write, before launchd.
++ */
++#define FW_DIR                  "/private/var/local/fw/modem"
++#define FW_PART_MAX_BLOCKS      262144u         /* 1 GiB: anything larger is not the modem partition */
++
++static uint8_t fw_lun = EFS_NO_LUN;
++static uint64_t fw_first, fw_nblocks;
++static char fw_path[128];
++
++void sweet_wifi_modem_fw_seed(void);
++
++static void
++fw_path_of(const char *name)
++{
++	snprintf(fw_path, sizeof(fw_path), FW_DIR "/%s", name);
++}
++
++static int
++fwh_read(uint64_t off, uint32_t len, uint8_t *dst)
++{
++	uint64_t part = fw_nblocks * UFS_BLOCK;
++	int err = 0;
++	if (fw_lun == EFS_NO_LUN || off > part || len > part - off) {
++		return EINVAL;
++	}
++	for (uint32_t done = 0; done < len && !err;) {
++		uint64_t pos = off + done;
++		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
++		uint32_t want = MIN(len - done, BOUNCE_SIZE - skip);
++		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++		lck_mtx_lock(&sweet_ufs_lock);
++		su.lun = fw_lun;
++		err = ufs_read_blocks(fw_first + pos / UFS_BLOCK, blocks);
++		if (!err) {
++			memcpy(dst + done, (const uint8_t *)(su.dma + DMA_BOUNCE) + skip, want);
++		}
++		su.lun = su.part_lun;
++		lck_mtx_unlock(&sweet_ufs_lock);
++		done += want;
++	}
++	return err;
++}
++
++static int
++fwh_size(const char *name, uint64_t *size)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	fw_path_of(name);
++	int err = vnode_lookup(fw_path, 0, &vp, ctx);
++	if (err) {
++		return err;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	err = vnode_getattr(vp, &va, ctx);
++	if (!err) {
++		*size = va.va_data_size;
++	}
++	vnode_put(vp);
++	return err;
++}
++
++static int
++fwh_create(const char *name, void **h)
++{
++	vnode_t vp = NULLVP;
++	fw_path_of(name);
++	/* O_EXCL: never over an existing file. */
++	int err = vnode_open(fw_path, O_CREAT | O_EXCL | FWRITE, 0644, 0, &vp, vfs_context_kernel());
++	if (!err) {
++		*h = vp;
++	}
++	return err;
++}
++
++static int
++fwh_write(void *h, uint64_t off, uint8_t *buf, uint32_t len)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = h;
++	int resid = 0;
++	int err = vn_rdwr(UIO_WRITE, vp, (caddr_t)buf, (int)len, (off_t)off, UIO_SYSSPACE, IO_UNIT | IO_SYNC,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	return (!err && resid) ? EIO : err;
++}
++
++static void
++fwh_close(void *h)
++{
++	vnode_t vp = h;
++	(void)vnode_close(vp, FWRITE, vfs_context_kernel());
++}
++
++static int
++fwh_unlink(const char *name)
++{
++	fw_path_of(name);
++	return sweet_vfs_unlink(fw_path);
++}
++
++static void *
++fwh_alloc(uint32_t len)
++{
++	return kalloc_data(len, Z_WAITOK | Z_ZERO);
++}
++
++static void
++fwh_free(void *p, uint32_t len)
++{
++	kfree_data(p, len);
++}
++
++/* sweet_ufs_lock held, su.lun on the LUN to search: partition want from its GPT. */
++static int
++fw_gpt_find(const char *want, uint64_t *first, uint64_t *nblocks)
++{
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	uint64_t entry_lba;
++	uint32_t nent, esz;
++	if (ufs_read_blocks(1, 1) != 0 || memcmp(b, "EFI PART", 8) != 0) {
++		return ENXIO;
++	}
++	memcpy(&entry_lba, b + 72, 8);
++	memcpy(&nent, b + 80, 4);
++	memcpy(&esz, b + 84, 4);
++	if (esz != 128 || nent == 0 || nent > BOUNCE_SIZE / 128 ||
++	    ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK) != 0) {
++		return ENXIO;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		const uint8_t *e = b + i * esz;
++		char name[37];
++		unsigned c;
++		uint64_t lo, hi;
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		name[c] = 0;
++		if (strcmp(name, want) != 0) {
++			continue;
++		}
++		memcpy(&lo, e + 32, 8);
++		memcpy(&hi, e + 40, 8);
++		if (hi < lo) {
++			return ENXIO;
++		}
++		*first = lo;
++		*nblocks = hi - lo + 1;
++		return 0;
++	}
++	return ENOENT;
++}
++
++void
++sweet_wifi_modem_fw_seed(void)
++{
++	static const uint8_t luns[] = { 4, 0, 1, 2, 3, 5 };
++	uint64_t bytes = 0;
++
++	if (!sweet_davinci_wifi()) {
++		return;
++	}
++	if (!su.ready) {
++		printf("SWEET WIFI: fw: UFS not ready, no copy\n");
++		return;
++	}
++	int derr = sweet_ensure_dir_mode(FW_DIR, 0755);
++	if (derr) {
++		printf("SWEET WIFI: fw: %s: %d\n", FW_DIR, derr);
++	}
++	if (!fw_seed_needed()) {
++		printf("SWEET WIFI: fw modem.mdt deja present, rien a copier (%s)\n", FW_DIR);
++		return;
++	}
++	/* The partition by GPT name, read only (ufs_scsi() refuses anything else off the root LUN). */
++	lck_mtx_lock(&sweet_ufs_lock);
++	for (unsigned i = 0; i < sizeof(luns) && fw_lun == EFS_NO_LUN; i++) {
++		static const uint8_t tur[6] = { 0x00 };
++		int err = 0;
++		su.lun = luns[i];
++		/* The first command to a LUN may report a unit attention. */
++		for (int t = 0; t < 3 && (err = ufs_scsi(tur, sizeof(tur), 0, false)); t++) {
++		}
++		if (!err && fw_gpt_find("modem", &fw_first, &fw_nblocks) == 0) {
++			fw_lun = luns[i];
++		}
++	}
++	su.lun = su.part_lun;
++	lck_mtx_unlock(&sweet_ufs_lock);
++	if (fw_lun == EFS_NO_LUN) {
++		printf("SWEET WIFI: fw: no GPT partition \"modem\" (LUN 4, 0-3, 5), no copy\n");
++		return;
++	}
++	if (fw_nblocks == 0 || fw_nblocks > FW_PART_MAX_BLOCKS) {
++		printf("SWEET WIFI: fw: \"modem\" LUN %u: %llu blocs refused (max %u), no copy\n", fw_lun, fw_nblocks,
++		    FW_PART_MAX_BLOCKS);
++		fw_lun = EFS_NO_LUN;
++		return;
++	}
++	(void)fw_seed(fw_nblocks * UFS_BLOCK, fw_lun, fw_first, &bytes);
++	fw_lun = EFS_NO_LUN;                    /* no partition read after this */
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index c3e325b..63e5a48 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1162,7 +1162,9 @@
+ 		{
+ 			/* davinciwifi=1 only: modem EFS copies for rmtfs (bsd/dev/sweet_ufs.c). */
+ 			extern void sweet_wifi_efs_seed(void);
++			extern void sweet_wifi_modem_fw_seed(void);
+ 			sweet_wifi_efs_seed();
++			sweet_wifi_modem_fw_seed();     /* 0161: modem firmware from the modem partition */
+ 		}
+ 		int e1 = sweet_ensure_dir_mode("/private/var/local", 0777);
+ 		int e2 = sweet_ensure_dir_mode("/private/var/local/m2v-cache", 0777);
