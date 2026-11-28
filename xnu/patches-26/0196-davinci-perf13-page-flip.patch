@@ -22,7 +22,7 @@ index 44d0e48..83be79a 100644
  #define A6_CP_INDIRECT_BUFFER	0x3f
  #define A6_CP_EVENT_WRITE	0x46
 diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
-index 087d387..9f78553 100644
+index 087d387..e7317a9 100644
 --- a/bsd/dev/sweet_gpu.c
 +++ b/bsd/dev/sweet_gpu.c
 @@ -43,6 +43,7 @@ extern void thread_deallocate(thread_t);
@@ -96,7 +96,7 @@ index 087d387..9f78553 100644
  
  static uint32_t display_mask_radius;
  static bool display_dim_built;
-@@ -850,6 +866,363 @@ display_mask_build(uint32_t r, uint32_t ext)
+@@ -850,6 +866,364 @@ display_mask_build(uint32_t r, uint32_t ext)
  	flush_dcache64((addr64_t)(uintptr_t)atlas, DISPLAY_MASK_PITCH * DISPLAY_MASK_DIM, FALSE);
  }
  
@@ -141,6 +141,7 @@ index 087d387..9f78553 100644
 +};
 +static struct flip_ent flip_q[FLIP_Q];
 +static volatile uint32_t flip_qh, flip_qt;	/* next entry for the thread / for the presents */
++static int flip_ev_work, flip_ev_idle;	/* wait events: work queued / queue empty */
 +static LCK_MTX_DECLARE(flip_qlock, &sweet_gpu_grp);
 +static uint32_t flip_timeouts;
 +static bool flip_fc;			/* INTF_1 frame counter counts: a flip is taken once it moved after the flush too */
@@ -237,7 +238,7 @@ index 087d387..9f78553 100644
 +	for (;;) {
 +		lck_mtx_lock(&flip_qlock);
 +		while (flip_qh == flip_qt) {
-+			assert_wait((event_t)&flip_qt, THREAD_UNINT);
++			assert_wait((event_t)&flip_ev_work, THREAD_UNINT);
 +			lck_mtx_unlock(&flip_qlock);
 +			(void)thread_block(THREAD_CONTINUE_NULL);
 +			lck_mtx_lock(&flip_qlock);
@@ -291,7 +292,7 @@ index 087d387..9f78553 100644
 +		bool idle = flip_qh == flip_qt;
 +		lck_mtx_unlock(&flip_qlock);
 +		if (idle) {
-+			thread_wakeup((event_t)&flip_qh);	/* sweet_gpu_flip_to_panel0 waits for an empty queue */
++			thread_wakeup((event_t)&flip_ev_idle);	/* sweet_gpu_flip_to_panel0 waits for an empty queue */
 +		}
 +		if (!flip_on && idle && flip_front != 0) {
 +			/* given up: the panel memory back on screen (presents now copy into it) */
@@ -433,7 +434,7 @@ index 087d387..9f78553 100644
 +	}
 +	lck_mtx_lock(&flip_qlock);
 +	for (int i = 0; flip_qh != flip_qt && i < 50; i++) {
-+		(void)assert_wait_timeout((event_t)&flip_qh, THREAD_UNINT, 10, NSEC_PER_MSEC);
++		(void)assert_wait_timeout((event_t)&flip_ev_idle, THREAD_UNINT, 10, NSEC_PER_MSEC);
 +		lck_mtx_unlock(&flip_qlock);
 +		(void)thread_block(THREAD_CONTINUE_NULL);
 +		lck_mtx_lock(&flip_qlock);
@@ -460,7 +461,7 @@ index 087d387..9f78553 100644
  /*
   * Blit a mapped surface, scaled to fit and centred, into the panel memory
   * (rows of fb_pitch bytes). With corner_radius, the image gets continuous
-@@ -906,6 +1279,19 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -906,6 +1280,19 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  		dim = 255;
  	}
  	uint32_t n = 0;
@@ -480,7 +481,7 @@ index 087d387..9f78553 100644
  	if (dim > 0) {
  		/*
  		 * Tear-free AMOLED software dimming: scale into DISPLAY_STAGE_OFF, blend the
-@@ -920,13 +1306,13 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -920,13 +1307,13 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  			display_mask_radius = corner_radius;
  		}
  		struct a6_blit sframe = frame;
@@ -496,7 +497,7 @@ index 087d387..9f78553 100644
  			.dx = frame.dx, .dy = frame.dy, .dw = frame.dw, .dh = frame.dh,
  			.blend = true,
  		};
-@@ -939,7 +1325,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -939,7 +1326,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  					.src_w = DISPLAY_MASK_DIM, .src_h = DISPLAY_MASK_DIM, .src_pitch = DISPLAY_MASK_PITCH,
  					.sx = (corner & 1) * DISPLAY_MASK_SIDE, .sy = (corner >> 1) * DISPLAY_MASK_SIDE,
  					.sw = ext, .sh = ext,
@@ -505,7 +506,7 @@ index 087d387..9f78553 100644
  					.dx = (corner & 1) ? frame.dx + frame.dw - ext : frame.dx,
  					.dy = (corner & 2) ? bottom : top,
  					.dw = ext, .dh = ext, .blend = true,
-@@ -951,10 +1337,12 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -951,10 +1338,12 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  			.src_iova = A6_GVA_POOL + DISPLAY_STAGE_OFF,
  			.src_w = PANEL_W, .src_h = PANEL_H, .src_pitch = fb_pitch,
  			.sx = frame.dx, .sy = frame.dy, .sw = frame.dw, .sh = frame.dh,
@@ -520,7 +521,7 @@ index 087d387..9f78553 100644
  	} else if (ext) {
  		if (display_mask_radius != corner_radius) {
  			display_mask_build(corner_radius, ext);
-@@ -970,7 +1358,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -970,7 +1359,7 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  		b.cy1 = bottom - 1;
  		n += a6_blit_ib(&gpu, &b, ib + n);
  		/* ... the corner rows to the stage ... */
@@ -529,7 +530,7 @@ index 087d387..9f78553 100644
  		b.cy0 = top;
  		b.cy1 = top + ext - 1;
  		n += a6_blit_ib(&gpu, &b, ib + n);
-@@ -984,34 +1372,33 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -984,34 +1373,33 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  				.src_w = DISPLAY_MASK_DIM, .src_h = DISPLAY_MASK_DIM, .src_pitch = DISPLAY_MASK_PITCH,
  				.sx = (corner & 1) * DISPLAY_MASK_SIDE, .sy = (corner >> 1) * DISPLAY_MASK_SIDE,
  				.sw = ext, .sh = ext,
@@ -569,7 +570,7 @@ index 087d387..9f78553 100644
  	int rc = present_wait_locked(k, "present");
  	if (rc == 0) {
  		a6_write(a6_pool_pa(&gpu, PRESENT_IB(k)), ib, 4ULL * n);
-@@ -1020,6 +1407,24 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
+@@ -1020,6 +1408,24 @@ sweet_gpu_present(int s, uintptr_t kva, uint32_t offset, uint32_t w, uint32_t h,
  		gpu_owner_locked(present_fence[k], 0);
  		rc = present_fence[k] ? 0 : -1;
  		present_next++;
@@ -589,7 +590,7 @@ index 087d387..9f78553 100644
 +				flip_on = false;	/* cannot happen with 4 presents in flight: give up rather than hang */
 +			}
 +			lck_mtx_unlock(&flip_qlock);
-+			thread_wakeup((event_t)&flip_qt);
++			thread_wakeup((event_t)&flip_ev_work);
 +		}
  		/*
  		 * davinci (0158): CoreAnimation renders on the CPU there (no Metal client in the ring) and may draw the
