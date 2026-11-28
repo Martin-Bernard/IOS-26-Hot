@@ -8,6 +8,7 @@
  */
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1533,6 +1534,27 @@ static struct {
 static bool     frpc_lst_parked;
 static uint64_t frpc_lst_out0_pa;
 static uint64_t frpc_lst_out1_pa;
+/* son3: one FastRPC client session at a time: audiopd (RMX, pd 1) or the davinci sensors PD (pd 2) */
+static uint32_t frpc_user_pid = FASTRPC_PGID;
+static uint32_t frpc_lst_tid = FASTRPC_TID_LISTENER;
+static uint64_t frpc_lst_ctx = FASTRPC_CTX_LISTENER_NEXT2;
+
+struct rev_buf_desc {
+	const uint8_t *pv;
+	uint32_t       len;
+};
+
+struct rev_out_desc {
+	uint8_t  *pv;
+	uint32_t  len;
+};
+
+#ifdef ADSPD_BOARD_DAVINCI
+static bool     frpc_sns_mode;
+static unsigned frpc_lst_reparks;
+static uint32_t sns_dispatch(uint32_t method, unsigned n_in, const struct rev_buf_desc *inb,
+    unsigned n_out, struct rev_out_desc *outb);
+#endif
 
 #define MAX_APPS_STD_FILES 16
 static struct {
@@ -1615,7 +1637,7 @@ fastrpc_build_and_send(bool kernel, uint32_t tid, uint64_t ctx, uint32_t handle,
 	(void)pm_wr(base_pa, page_img, page_aligned_used);
 	__asm__ volatile("dsb sy" ::: "memory");
 
-	msg.pid = kernel ? 0u : (uint32_t)FASTRPC_PGID;
+	msg.pid = kernel ? 0u : frpc_user_pid;
 	msg.tid = tid;
 	msg.ctx = ctx;
 	msg.handle = handle;
@@ -1646,7 +1668,7 @@ fastrpc_post_listener_next2(uint32_t prev_ctx, uint32_t prev_result,
 	uint32_t out_lens[2] = { 16u, FASTRPC_LST_IN_CAP };
 	uint64_t out_pas[2] = { 0, 0 };
 
-	if (fastrpc_build_and_send(false, FASTRPC_TID_LISTENER, FASTRPC_CTX_LISTENER_NEXT2,
+	if (fastrpc_build_and_send(false, frpc_lst_tid, frpc_lst_ctx,
 	    FASTRPC_HANDLE_LISTENER, FASTRPC_SC_LISTENER_NEXT2,
 	    ADSP_FASTRPC_LST_PA, ADSP_FASTRPC_LST_SIZE,
 	    2, in_ptrs, in_lens, 2, out_lens, out_pas) != 0) {
@@ -1713,15 +1735,6 @@ apps_std_lookup_fd(int32_t sin, int *out_slot)
 	return apps_std_files[slot].fd;
 }
 
-struct rev_buf_desc {
-	const uint8_t *pv;
-	uint32_t       len;
-};
-
-struct rev_out_desc {
-	uint8_t  *pv;
-	uint32_t  len;
-};
 
 static uint32_t
 fastrpc_dispatch_apps_std(uint32_t method, unsigned n_in, const struct rev_buf_desc *inb,
@@ -2134,6 +2147,11 @@ fastrpc_handle_reverse_rpc(void)
 			result = 20u;
 		}
 	} else if (hdr.rev_handle == FASTRPC_HANDLE_APPS_STD) {
+#ifdef ADSPD_BOARD_DAVINCI
+		if (frpc_sns_mode) {
+			result = sns_dispatch(method, n_in, inb, n_out, outb);
+		} else
+#endif
 		result = fastrpc_dispatch_apps_std(method, n_in, inb, n_out, outb);
 	} else {
 		adsp_log("fastrpc: rev_rpc unknown handle=0x%x sc=0x%x", hdr.rev_handle, hdr.rev_sc);
@@ -2161,12 +2179,19 @@ fastrpc_on_packet(const uint8_t *pkt, uint32_t len)
 		frpc_sync_wait.done = true;
 		return;
 	}
-	if (rsp.ctx == FASTRPC_CTX_LISTENER_NEXT2) {
+	if (rsp.ctx == frpc_lst_ctx) {
 		frpc_lst_parked = false;
 		if (rsp.retval == 0) {
 			fastrpc_handle_reverse_rpc();
 		} else {
-			adsp_log("fastrpc: listener_next2 returned %d", rsp.retval);
+			adsp_log("fastrpc: listener_next2 returned %d (0x%x)", rsp.retval, (uint32_t)rsp.retval);
+#ifdef ADSPD_BOARD_DAVINCI
+			/* son3: never leave the sensors PD without a parked listener (it would stall again) */
+			if (frpc_sns_mode && frpc_lst_reparks < 32u) {
+				frpc_lst_reparks++;
+				(void)fastrpc_post_listener_next2(0, 0xffffffffu, NULL, 0);
+			}
+#endif
 		}
 		return;
 	}
@@ -2175,19 +2200,23 @@ fastrpc_on_packet(const uint8_t *pkt, uint32_t len)
 }
 
 static int
-fastrpc_call_sync(bool kernel, uint32_t tid, uint64_t ctx, uint32_t handle,
+fastrpc_call_sync_io(bool kernel, uint32_t tid, uint64_t ctx, uint32_t handle,
     uint32_t sc, unsigned n_in, const void *const *in_ptrs, const uint32_t *in_lens,
-    unsigned timeout_ms)
+    unsigned n_out, const uint32_t *out_lens, void *const *out_bufs, unsigned timeout_ms)
 {
 	uint64_t deadline;
+	uint64_t out_pas[8] = { 0 };
 
+	if (n_out > 8) {
+		return -1;
+	}
 	memset(&frpc_sync_wait, 0, sizeof(frpc_sync_wait));
 	frpc_sync_wait.waiting = true;
 	frpc_sync_wait.want_ctx = ctx;
 
 	if (fastrpc_build_and_send(kernel, tid, ctx, handle, sc,
 	    ADSP_FASTRPC_MSG_PA, ADSP_FASTRPC_MSG_SIZE,
-	    n_in, in_ptrs, in_lens, 0, NULL, NULL) != 0) {
+	    n_in, in_ptrs, in_lens, n_out, out_lens, out_pas) != 0) {
 		frpc_sync_wait.waiting = false;
 		return -1;
 	}
@@ -2209,7 +2238,20 @@ fastrpc_call_sync(bool kernel, uint32_t tid, uint64_t ctx, uint32_t handle,
 		    (uint32_t)frpc_sync_wait.retval);
 		return -1;
 	}
+	for (unsigned j = 0; j < n_out; j++) {
+		if (out_bufs != NULL && out_bufs[j] != NULL && out_pas[j] != 0 && out_lens[j] > 0) {
+			(void)pm_rd(out_pas[j], out_bufs[j], (out_lens[j] + 3u) & ~3u);
+		}
+	}
 	return 0;
+}
+
+static int
+fastrpc_call_sync(bool kernel, uint32_t tid, uint64_t ctx, uint32_t handle,
+    uint32_t sc, unsigned n_in, const void *const *in_ptrs, const uint32_t *in_lens,
+    unsigned timeout_ms)
+{
+	return fastrpc_call_sync_io(kernel, tid, ctx, handle, sc, n_in, in_ptrs, in_lens, 0, NULL, NULL, timeout_ms);
 }
 
 int
@@ -2270,3 +2312,503 @@ adsp_fastrpc_spawn_audiopd(void)
 	}
 	return 0;
 }
+
+#ifdef ADSPD_BOARD_DAVINCI
+/* ============================================================================
+ * son3: davinci ADSP sensors PD client (= Linux hexagonrpcd -f /dev/fastrpc-adsp -d adsp -s)
+ *   INIT_ATTACH_SNS (kernel msg, handle 1, method 0, in = tgid, ctx | pd 2), remotectl open
+ *   "adsp_default_listener" + register, adsp_listener init2/next2, apps_std on a read-only tree
+ *   (/var/local/fw/sensors = vendor.img /vendor/etc/sensors, persist.img /sensors, dspso.bin /adsp)
+ *   with writes allowed only under /persist (-> /var/local/sns/persist/...).
+ * ============================================================================ */
+
+#define FRPC_SNS_PID            2000u
+#define FRPC_SNS_TID            2000u
+#define FRPC_SNS_TID_LST        2001u
+#define FRPC_CTX_SNS_ATTACH     0x42ULL
+#define FRPC_CTX_SNS_OPEN       0x52ULL
+#define FRPC_CTX_SNS_REG        0x62ULL
+#define FRPC_CTX_SNS_CLOSE      0x72ULL
+#define FRPC_CTX_SNS_INIT2      0x82ULL
+#define FRPC_CTX_SNS_NEXT2      0x92ULL
+#define AEE_EFAILED_SNS         1u
+#define AEE_EUNSUPPORTED_SNS    20u
+#define SNS_RW_BASE             "/var/local/sns"
+
+static struct {
+	unsigned opens_ok, opens_fail, reads, writes, dirs, stats, unsupported, refused_w;
+	unsigned long long rbytes, wbytes;
+	char last_fail[96];
+	char last_unsup[48];
+	bool attached;
+	int  attach_rc;
+} sns;
+
+#define SNS_MAX_DIRS 8
+static DIR *sns_dirs[SNS_MAX_DIRS];
+
+/* "/mnt/vendor/persist/x" -> "/persist/x" etc.; returns 0 and a canonical absolute path, -1 if refused */
+static int
+sns_canon(const char *in, char *out, size_t n)
+{
+	static const struct { const char *from, *to; } al[] = {
+		{ "/mnt/vendor/persist/", "/persist/" },
+		{ "/system/vendor/", "/vendor/" },
+		{ "/vendor/dsp/adsp/", "/dsp/" },
+		{ "/vendor/lib/rfsa/adsp/", "/dsp/" },
+		{ "/usr/lib/qcom/adsp/", "/dsp/" },
+		{ "/dsp/adsp/", "/dsp/" },
+		{ DAVINCI_SNS_ROOT "/", "/" },
+	};
+	char tmp[256];
+	const char *p = in;
+
+	if (in == NULL || in[0] == '\0' || strstr(in, "..") != NULL || strlen(in) >= sizeof(tmp) - 24) {
+		return -1;
+	}
+	if (p[0] != '/') {
+		snprintf(tmp, sizeof(tmp), "/dsp/%s", p);
+	} else {
+		snprintf(tmp, sizeof(tmp), "%s", p);
+	}
+	for (int again = 0; again < 3; again++) {
+		bool hit = false;
+		for (size_t i = 0; i < sizeof(al) / sizeof(al[0]); i++) {
+			size_t l = strlen(al[i].from);
+			if (strncmp(tmp, al[i].from, l) == 0) {
+				char t2[256];
+				snprintf(t2, sizeof(t2), "%s%s", al[i].to, tmp + l);
+				snprintf(tmp, sizeof(tmp), "%s", t2);
+				hit = true;
+			}
+		}
+		if (!hit) {
+			break;
+		}
+	}
+	/* directory spellings "/a/b" and "/a/b/" are the same */
+	{
+		size_t l = strlen(tmp);
+		while (l > 1 && tmp[l - 1] == '/') {
+			tmp[--l] = '\0';
+		}
+	}
+	snprintf(out, n, "%s", tmp);
+	return 0;
+}
+
+/* local path to read: the writable copy under /persist first, then the read-only tree */
+static void
+sns_local_ro(const char *canon, char *out, size_t n)
+{
+	struct stat st;
+
+	if (strncmp(canon, "/persist/", 9) == 0) {
+		snprintf(out, n, SNS_RW_BASE "%s", canon);
+		if (stat(out, &st) == 0) {
+			return;
+		}
+	}
+	snprintf(out, n, DAVINCI_SNS_ROOT "%s", canon);
+}
+
+static int
+sns_mkdir_p(const char *path)
+{
+	char t[300];
+	size_t l = strlen(path);
+
+	if (l >= sizeof(t)) {
+		return -1;
+	}
+	memcpy(t, path, l + 1);
+	for (char *c = t + 1; *c != '\0'; c++) {
+		if (*c == '/') {
+			*c = '\0';
+			(void)mkdir(t, 0755);
+			*c = '/';
+		}
+	}
+	return (mkdir(t, 0755) == 0 || errno == EEXIST) ? 0 : -1;
+}
+
+static void
+sns_str(const struct rev_buf_desc *b, char *dst, size_t n)
+{
+	size_t cp = 0;
+
+	dst[0] = '\0';
+	if (b == NULL || b->pv == NULL || b->len == 0) {
+		return;
+	}
+	cp = b->len < n - 1 ? b->len : n - 1;
+	memcpy(dst, b->pv, cp);
+	dst[cp] = '\0';
+}
+
+static uint32_t
+sns_open(const char *env, const char *name, const char *mode, uint8_t *out_sin)
+{
+	char canon[256], local[320], joined[300];
+	bool wr = mode != NULL && (strchr(mode, 'w') != NULL || strchr(mode, 'a') != NULL || strchr(mode, '+') != NULL);
+	int fd, sin;
+
+	if (env != NULL && env[0] != '\0' && name[0] != '/') {
+		if (strstr(env, "AVS_CFG") != NULL) {
+			snprintf(joined, sizeof(joined), "/vendor/etc/acdbdata/%s", name);
+		} else {
+			snprintf(joined, sizeof(joined), "/dsp/%s", name);
+		}
+		name = joined;
+	}
+	if (sns_canon(name, canon, sizeof(canon)) != 0) {
+		sns.opens_fail++;
+		snprintf(sns.last_fail, sizeof(sns.last_fail), "%s (refused)", name);
+		return AEE_EFAILED_SNS;
+	}
+	if (wr) {
+		if (strncmp(canon, "/persist/", 9) != 0) {
+			sns.refused_w++;
+			adsp_log_level(0, "fastrpc/sns: fopen('%s', '%s') -> write refused (read-only tree)", canon, mode);
+			return AEE_EUNSUPPORTED_SNS;
+		}
+		snprintf(local, sizeof(local), SNS_RW_BASE "%s", canon);
+		{
+			char dir[320];
+			char *sl;
+			snprintf(dir, sizeof(dir), "%s", local);
+			sl = strrchr(dir, '/');
+			if (sl != NULL) {
+				*sl = '\0';
+				(void)sns_mkdir_p(dir);
+			}
+		}
+		fd = open(local, O_RDWR | O_CREAT | O_CLOEXEC | (strchr(mode, 'a') ? O_APPEND : (strchr(mode, 'w') ? O_TRUNC : 0)), 0644);
+	} else {
+		sns_local_ro(canon, local, sizeof(local));
+		fd = open(local, O_RDONLY | O_CLOEXEC);
+	}
+	if (fd < 0) {
+		sns.opens_fail++;
+		snprintf(sns.last_fail, sizeof(sns.last_fail), "%s", canon);
+		adsp_log_level(0, "fastrpc/sns: fopen('%s' -> %s, '%s') -> ENOENT", name, local, mode ? mode : "");
+		return AEE_EFAILED_SNS;
+	}
+	sin = apps_std_alloc_sin(fd);
+	if (sin < 0) {
+		return 24u;
+	}
+	sns.opens_ok++;
+	adsp_log_level(0, "fastrpc/sns: fopen('%s' -> %s, '%s') -> sin=%d", name, local, mode ? mode : "", sin);
+	{
+		int32_t s32 = sin;
+		memcpy(out_sin, &s32, 4);
+	}
+	return 0;
+}
+
+static uint32_t
+sns_dispatch(uint32_t method, unsigned n_in, const struct rev_buf_desc *inb, unsigned n_out, struct rev_out_desc *outb)
+{
+	char a[256], b[64];
+
+	if (method == 31 && n_in >= 1 && inb[0].len >= 4) {
+		uint32_t real;
+		memcpy(&real, inb[0].pv, 4);
+		method = real;
+	}
+	switch (method) {
+	case 0: /* fopen(name, mode) */
+		if (n_in < 3 || n_out < 1 || outb[0].len < 4) return 14u;
+		sns_str(&inb[1], a, sizeof(a));
+		sns_str(&inb[2], b, sizeof(b));
+		return sns_open(NULL, a, b, outb[0].pv);
+	case 19: { /* fopen_with_env(env, delim, name, mode) */
+		char env[64];
+		if (n_in < 5 || n_out < 1 || outb[0].len < 4) return 14u;
+		sns_str(&inb[1], env, sizeof(env));
+		sns_str(&inb[3], a, sizeof(a));
+		sns_str(&inb[4], b, sizeof(b));
+		return sns_open(env, a, b, outb[0].pv);
+	}
+	case 4: { /* fread: count bytes, then the generic code */
+		uint32_t r = fastrpc_dispatch_apps_std(method, n_in, inb, n_out, outb);
+		if (r == 0 && n_out >= 1 && outb[0].len >= 4) {
+			int32_t got;
+			memcpy(&got, outb[0].pv, 4);
+			sns.reads++;
+			sns.rbytes += got > 0 ? (unsigned long long)got : 0ULL;
+		}
+		return r;
+	}
+	case 5: { /* fwrite(sin, buf) -> (written, eof) */
+		int32_t sin = 0, out[2] = { 0, 0 };
+		int fd;
+		ssize_t w;
+		if (n_in < 2 || inb[0].len < 4 || n_out < 1 || outb[0].len < 8) return 14u;
+		memcpy(&sin, inb[0].pv, 4);
+		fd = apps_std_lookup_fd(sin, NULL);
+		if (fd < 0) return 9u;
+		w = inb[1].len > 0 ? write(fd, inb[1].pv, inb[1].len) : 0;
+		if (w < 0) return 5u;
+		out[0] = (int32_t)w;
+		memcpy(outb[0].pv, out, 8);
+		sns.writes++;
+		sns.wbytes += (unsigned long long)w;
+		return 0;
+	}
+	case 23: /* fsync */
+		return 0;
+	case 24: { /* fremove(name) */
+		char canon[256], local[320];
+		sns_str(&inb[1], a, sizeof(a));
+		if (sns_canon(a, canon, sizeof(canon)) != 0 || strncmp(canon, "/persist/", 9) != 0) return AEE_EFAILED_SNS;
+		snprintf(local, sizeof(local), SNS_RW_BASE "%s", canon);
+		adsp_log_level(0, "fastrpc/sns: fremove('%s')", canon);
+		return unlink(local) == 0 ? 0u : AEE_EFAILED_SNS;
+	}
+	case 26: { /* opendir(name) -> uint64 handle */
+		char canon[256], local[320];
+		DIR *d = NULL;
+		int slot;
+		if (n_in < 2 || n_out < 1 || outb[0].len < 8) return 14u;
+		sns_str(&inb[1], a, sizeof(a));
+		sns.dirs++;
+		if (sns_canon(a, canon, sizeof(canon)) == 0) {
+			sns_local_ro(canon, local, sizeof(local));
+			d = opendir(local);
+		}
+		for (slot = 0; slot < SNS_MAX_DIRS && sns_dirs[slot] != NULL; slot++) {
+		}
+		if (d == NULL || slot >= SNS_MAX_DIRS) {
+			if (d != NULL) closedir(d);
+			adsp_log_level(0, "fastrpc/sns: opendir('%s') -> fail", a);
+			snprintf(sns.last_fail, sizeof(sns.last_fail), "dir %s", a);
+			return AEE_EFAILED_SNS;
+		}
+		sns_dirs[slot] = d;
+		{
+			uint64_t h = 0x1000u + (uint64_t)slot;
+			memcpy(outb[0].pv, &h, 8);
+		}
+		adsp_log_level(0, "fastrpc/sns: opendir('%s' -> %s) -> 0x%x", a, local, 0x1000u + (unsigned)slot);
+		return 0;
+	}
+	case 27: { /* closedir(handle) */
+		uint64_t h = 0;
+		if (n_in < 1 || inb[0].len < 8) return 14u;
+		memcpy(&h, inb[0].pv, 8);
+		if (h < 0x1000u || h >= 0x1000u + SNS_MAX_DIRS || sns_dirs[h - 0x1000u] == NULL) return 9u;
+		closedir(sns_dirs[h - 0x1000u]);
+		sns_dirs[h - 0x1000u] = NULL;
+		return 0;
+	}
+	case 28: { /* readdir(handle) -> { u32 inode, char name[256], u32 eof } */
+		uint64_t h = 0;
+		struct dirent *de;
+		if (n_in < 1 || inb[0].len < 8 || n_out < 1 || outb[0].len < 264) return 14u;
+		memcpy(&h, inb[0].pv, 8);
+		if (h < 0x1000u || h >= 0x1000u + SNS_MAX_DIRS || sns_dirs[h - 0x1000u] == NULL) return 9u;
+		memset(outb[0].pv, 0, 264);
+		do {
+			de = readdir(sns_dirs[h - 0x1000u]);
+		} while (de != NULL && (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0));
+		if (de == NULL) {
+			uint32_t eof = 1;
+			memcpy(outb[0].pv + 260, &eof, 4);
+		} else {
+			snprintf((char *)outb[0].pv + 4, 255, "%s", de->d_name);
+		}
+		return 0;
+	}
+	case 29: { /* mkdir(name, mode) */
+		char canon[256], local[320];
+		struct stat st;
+		sns_str(n_in >= 2 ? &inb[1] : NULL, a, sizeof(a));
+		if (sns_canon(a, canon, sizeof(canon)) != 0) return AEE_EFAILED_SNS;
+		adsp_log_level(0, "fastrpc/sns: mkdir('%s')", canon);
+		if (strncmp(canon, "/persist/", 9) == 0) {
+			snprintf(local, sizeof(local), SNS_RW_BASE "%s", canon);
+			return sns_mkdir_p(local) == 0 ? 0u : AEE_EFAILED_SNS;
+		}
+		snprintf(local, sizeof(local), DAVINCI_SNS_ROOT "%s", canon);
+		return (stat(local, &st) == 0 && S_ISDIR(st.st_mode)) ? 0u : AEE_EFAILED_SNS;
+	}
+	case 31: { /* stat(name) -> 96-byte struct */
+		char canon[256], local[320];
+		struct stat st;
+		struct __attribute__((packed)) {
+			uint64_t tsz, dev, ino;
+			uint32_t mode, nlink;
+			uint64_t rdev, size;
+			int64_t atime, atimensec, mtime, mtimensec, ctime, ctimensec;
+		} o;
+		if (n_in < 2 || n_out < 1 || outb[0].len < sizeof(o)) return 14u;
+		sns_str(&inb[1], a, sizeof(a));
+		sns.stats++;
+		if (sns_canon(a, canon, sizeof(canon)) != 0) return AEE_EFAILED_SNS;
+		sns_local_ro(canon, local, sizeof(local));
+		if (stat(local, &st) != 0) {
+			adsp_log_level(0, "fastrpc/sns: stat('%s') -> ENOENT", canon);
+			return AEE_EFAILED_SNS;
+		}
+		memset(&o, 0, sizeof(o));
+		o.dev = (uint64_t)st.st_dev;
+		o.ino = (uint64_t)st.st_ino;
+		o.mode = (uint32_t)st.st_mode;
+		o.nlink = (uint32_t)st.st_nlink;
+		o.size = (uint64_t)st.st_size;
+		o.atime = (int64_t)st.st_atime;
+		o.mtime = (int64_t)st.st_mtime;
+		o.ctime = (int64_t)st.st_ctime;
+		memcpy(outb[0].pv, &o, sizeof(o));
+		adsp_log_level(0, "fastrpc/sns: stat('%s') -> %lld B mode 0%o", canon, (long long)st.st_size, (unsigned)st.st_mode);
+		return 0;
+	}
+	case 16: { /* getenv(name) -> (len, val) */
+		static const char lib[] = "/usr/lib/qcom/adsp";
+		int32_t vlen = (int32_t)sizeof(lib);
+		sns_str(n_in >= 2 ? &inb[1] : NULL, a, sizeof(a));
+		if (strstr(a, "LIBRARY_PATH") == NULL || n_out < 2 || outb[0].len < 4) {
+			adsp_log_level(0, "fastrpc/sns: getenv('%s') -> unset", a);
+			return AEE_EFAILED_SNS;
+		}
+		memcpy(outb[0].pv, &vlen, 4);
+		if (outb[1].len > 0) {
+			snprintf((char *)outb[1].pv, outb[1].len, "%s", lib);
+		}
+		return 0;
+	}
+	case 21: { /* get_search_paths_with_env -> one virtual path */
+		static const char lib[] = "/usr/lib/qcom/adsp/";
+		uint32_t np = 1u;
+		uint16_t ml = (uint16_t)sizeof(lib);
+		if (n_out < 1 || outb[0].len < 6) return 14u;
+		memcpy(outb[0].pv, &np, 4);
+		memcpy(outb[0].pv + 4, &ml, 2);
+		if (n_out >= 2 && outb[1].len > 0) {
+			snprintf((char *)outb[1].pv, outb[1].len, "%s", lib);
+		}
+		return 0;
+	}
+	case 22: { /* fileExists(path) -> bool */
+		char canon[256], local[320];
+		struct stat st;
+		if (n_in < 2 || n_out < 1 || outb[0].len < 1) return 14u;
+		sns_str(&inb[1], a, sizeof(a));
+		outb[0].pv[0] = 0;
+		if (sns_canon(a, canon, sizeof(canon)) == 0) {
+			sns_local_ro(canon, local, sizeof(local));
+			outb[0].pv[0] = stat(local, &st) == 0 ? 1u : 0u;
+		}
+		return 0;
+	}
+	case 2: case 3: case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15:
+		return fastrpc_dispatch_apps_std(method, n_in, inb, n_out, outb);
+	default:
+		sns.unsupported++;
+		snprintf(sns.last_unsup, sizeof(sns.last_unsup), "apps_std method %u", method);
+		adsp_log_level(0, "fastrpc/sns: apps_std method %u unsupported (n_in=%u n_out=%u)", method, n_in, n_out);
+		return AEE_EUNSUPPORTED_SNS;
+	}
+}
+
+void
+adsp_fastrpc_sensors_report(void)
+{
+	if (!sns.attached && sns.attach_rc == 0) {
+		return;
+	}
+	adsp_log_level(2, "fastrpc/sns: attached=%d rev_calls=%u opens %u ok / %u failed (last '%s'), reads %u (%llu B), "
+	    "writes %u (%llu B), dirs %u, stats %u, refused writes %u, unsupported %u%s%s",
+	    sns.attached ? 1 : 0, g_status.fastrpc_rev_calls, sns.opens_ok, sns.opens_fail, sns.last_fail, sns.reads,
+	    sns.rbytes, sns.writes, sns.wbytes, sns.dirs, sns.stats, sns.refused_w, sns.unsupported,
+	    sns.last_unsup[0] ? " last " : "", sns.last_unsup);
+}
+
+int
+adsp_fastrpc_attach_sensors(void)
+{
+	int32_t tgid = (int32_t)FRPC_SNS_PID;
+	const void *a_in[1] = { &tgid };
+	uint32_t a_len[1] = { 4u };
+	static const char lname[] = "adsp_default_listener";
+	uint32_t o_prim_in[2] = { (uint32_t)sizeof(lname), 256u };
+	const void *o_in[2] = { o_prim_in, lname };
+	uint32_t o_inl[2] = { 8u, (uint32_t)sizeof(lname) };
+	uint32_t o_outl[2] = { 8u, 256u };
+	uint32_t o_prim_out[2] = { 0, 0 };
+	char o_err[256];
+	void *o_out[2] = { o_prim_out, o_err };
+	uint64_t t0 = now_ms();
+
+	memset(o_err, 0, sizeof(o_err));
+	sns.attach_rc = -1;
+	if (!g_status.glink_fastrpc_up) {
+		uint64_t end = now_ms() + 3000ULL;
+		chan_send_open(&chans[CH_IDX_FASTRPC]);
+		while (!g_status.glink_fastrpc_up && now_ms() < end && !g_stop_requested) {
+			(void)adsp_glink_poll(10);
+		}
+		if (!g_status.glink_fastrpc_up) {
+			adsp_log("fastrpc/sns: 'fastrpcglink-apps-dsp' channel did not come up");
+			return -1;
+		}
+	}
+	frpc_sns_mode = true;
+	frpc_user_pid = FRPC_SNS_PID;
+	frpc_lst_tid = FRPC_SNS_TID_LST;
+	frpc_lst_ctx = FRPC_CTX_SNS_NEXT2;
+
+	/* 1. INIT_ATTACH_SNS: kernel message (pid 0), handle 1, method 0, in = tgid, ctx | pd 2 */
+	if (fastrpc_call_sync(true, FRPC_SNS_TID, FRPC_CTX_SNS_ATTACH, FASTRPC_HANDLE_STATIC_PD, 0x00010000u,
+	    1, a_in, a_len, 5000) != 0) {
+		adsp_log_level(2, "fastrpc/sns: INIT_ATTACH_SNS (pd 2) FAILED: the sensors PD keeps stalling");
+		adsp_smmu_check_fault("fastrpc-attach");
+		return -1;
+	}
+	adsp_log_level(2, "fastrpc/sns: INIT_ATTACH_SNS ok (pd 2, tgid %u) in %llu ms", FRPC_SNS_PID,
+	    (unsigned long long)(now_ms() - t0));
+
+	/* 2. remotectl open("adsp_default_listener") + adsp_default_listener_register() (hexagonrpcd) */
+	if (fastrpc_call_sync_io(false, FRPC_SNS_TID, FRPC_CTX_SNS_OPEN, FASTRPC_HANDLE_REMOTECTL, 0x00020200u,
+	    2, o_in, o_inl, 2, o_outl, o_out, 3000) != 0 || o_prim_out[1] != 0) {
+		o_err[sizeof(o_err) - 1] = '\0';
+		adsp_log_level(2, "fastrpc/sns: remotectl open('%s') failed (dlerr=%u '%s'): listener not registered",
+		    lname, o_prim_out[1], o_err);
+	} else {
+		uint32_t h = o_prim_out[0];
+		uint32_t c_prim_in[2] = { h, 256u };
+		const void *c_in[1] = { c_prim_in };
+		uint32_t c_inl[1] = { 8u };
+		uint32_t c_outl[2] = { 4u, 256u };
+		uint32_t c_dlerr = 0;
+		void *c_out[2] = { &c_dlerr, o_err };
+
+		if (fastrpc_call_sync(false, FRPC_SNS_TID, FRPC_CTX_SNS_REG, h, 0x00000000u, 0, NULL, NULL, 3000) != 0) {
+			adsp_log_level(2, "fastrpc/sns: adsp_default_listener_register (handle 0x%x) failed", h);
+		} else {
+			adsp_log("fastrpc/sns: adsp_default_listener registered (handle 0x%x)", h);
+		}
+		(void)fastrpc_call_sync_io(false, FRPC_SNS_TID, FRPC_CTX_SNS_CLOSE, FASTRPC_HANDLE_REMOTECTL,
+		    0x01010200u, 1, c_in, c_inl, 2, c_outl, c_out, 2000);
+	}
+
+	/* 3. adsp_listener_init2 then park adsp_listener_next2 (reverse calls served from adsp_glink_poll) */
+	if (fastrpc_call_sync(false, FRPC_SNS_TID_LST, FRPC_CTX_SNS_INIT2, FASTRPC_HANDLE_LISTENER,
+	    FASTRPC_SC_LISTENER_INIT2, 0, NULL, NULL, 3000) != 0) {
+		adsp_log_level(2, "fastrpc/sns: adsp_listener_init2 failed: no reverse calls will be served");
+		return -1;
+	}
+	if (fastrpc_post_listener_next2(0, 0xffffffffu, NULL, 0) != 0) {
+		adsp_log_level(2, "fastrpc/sns: could not park adsp_listener_next2");
+		return -1;
+	}
+	sns.attached = true;
+	sns.attach_rc = 0;
+	adsp_log_level(2, "fastrpc/sns: sensors PD client up in %llu ms (listener parked, files from %s, writes -> %s)",
+	    (unsigned long long)(now_ms() - t0), DAVINCI_SNS_ROOT, SNS_RW_BASE "/persist");
+	adsp_smmu_check_fault("fastrpc-sns");
+	return 0;
+}
+#endif /* ADSPD_BOARD_DAVINCI */

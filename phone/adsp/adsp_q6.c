@@ -68,7 +68,8 @@
 #define AFE_SPK_CLK_ID                          Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT
 #define AFE_SPK_BCLK_HZ                         3072000u
 #define AFE_SPK_BIT_WIDTH                       24u
-#define AMP_SET_ENABLE(on)                      ((void)(on)) /* davinci: the beep owner drives the TFA9874 */
+#define AMP_SET_ENABLE(on)                      davinci_hot_amp(on) /* son3: no-op unless step 3 allows it */
+static void davinci_hot_amp(bool on);
 #else
 #define AFE_SPK_RX_PORT                         AFE_PORT_ID_QUATERNARY_MI2S_RX
 #define AFE_SPK_CLK_ID                          Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT
@@ -621,6 +622,12 @@ q6_send_period_write(uint32_t idx)
 	return 0;
 }
 
+#ifdef ADSPD_BOARD_DAVINCI
+static int32_t  hot_ceiling = 5827; /* -15 dBFS */
+static int32_t  hot_peak;
+static uint64_t hot_frames_ios;
+#endif
+
 static bool
 fill_period_pcm(int16_t *dst_stereo, uint32_t frames)
 {
@@ -693,6 +700,13 @@ fill_period_pcm(int16_t *dst_stereo, uint32_t frames)
 		uint32_t idx = ((r + i) & mask) * 2u;
 		int32_t sl = ((int32_t)g_shm->pcm[idx] * (int32_t)vol) >> 16;
 		int32_t sr = ((int32_t)g_shm->pcm[idx + 1] * (int32_t)vol) >> 16;
+#ifdef ADSPD_BOARD_DAVINCI
+		/* son3: digital ceiling (no speaker-protection algorithm here): full scale -> -15 dBFS or lower */
+		sl = (sl * hot_ceiling) / 32767;
+		sr = (sr * hot_ceiling) / 32767;
+		if (sl > hot_peak) hot_peak = sl;
+		if (-sl > hot_peak) hot_peak = -sl;
+#endif
 
 		if (sl > 32767) sl = 32767;
 		if (sl < -32768) sl = -32768;
@@ -711,6 +725,9 @@ fill_period_pcm(int16_t *dst_stereo, uint32_t frames)
 	if (take > 0) {
 		__atomic_store_n(&g_shm->read_frames, r + take, __ATOMIC_RELEASE);
 		g_status.frames_played += take;
+#ifdef ADSPD_BOARD_DAVINCI
+		hot_frames_ios += take;
+#endif
 	}
 	return has_signal;
 }
@@ -1614,5 +1631,164 @@ out:
 	snprintf(g_status.state, sizeof(g_status.state), rc == 0 && amp_on ? "step2_beep_played" : "step2_beep_failed");
 	adsp_status_write();
 	return rc;
+}
+
+/* ============================================================================
+ * son3 step 3: iOS sounds (HotAudio.driver -> /tmp/hot-audio.shm) -> ASM -> PRIMARY MI2S -> TFA9874.
+ * Safety as the beep: digital ceiling (-15 dBFS peak or lower, applied in fill_period_pcm), amplifier
+ * enabled only while there is signal (off after 3 s of silence), status/alarm read every 250 ms while on
+ * (any alarm = AMPE=0 + PWDN=1 and no amplifier for the rest of the boot), 180 s continuous cap, amp off
+ * as soon as the ADSP reports ERR_FATAL.
+ * ============================================================================ */
+static bool     hot_running, hot_amp_allowed, hot_amp_ready;
+static uint64_t hot_amp_on_since, hot_last_guard, hot_cut_until, hot_t0;
+static unsigned hot_amp_switches, hot_db = DAVINCI_HOT_DB_MIN;
+
+static void
+davinci_hot_amp(bool on)
+{
+	uint64_t cur = now_ms();
+
+	if (on) {
+		if (!hot_running || !hot_amp_allowed || g_adsp_err_fatal || cur < hot_cut_until || g_status.amp_enabled) {
+			return;
+		}
+		if (tfa9874_amp_enable(true) == 0) {
+			g_status.amp_enabled = true;
+			hot_amp_on_since = cur;
+			hot_last_guard = cur;
+			hot_amp_switches++;
+			adsp_log_level(hot_amp_switches <= 20u ? 2 : 0,
+			    "davinci step 3: iOS sound -> amplifier ON (#%u, ceiling -%u dBFS)", hot_amp_switches, hot_db);
+		} else {
+			hot_amp_allowed = false;
+			adsp_log_level(2, "davinci step 3: AMPE=1 refused by the TFA9874 checks: no amplifier for this boot");
+		}
+	} else if (g_status.amp_enabled) {
+		(void)tfa9874_amp_enable(false);
+		g_status.amp_enabled = false;
+		adsp_log_level(hot_amp_switches <= 20u ? 2 : 0, "davinci step 3: silence -> amplifier OFF after %llu ms",
+		    (unsigned long long)(cur - hot_amp_on_since));
+	}
+}
+
+int
+adsp_q6_davinci_hot_start(unsigned ceiling_db)
+{
+	int clk_rc = -1;
+
+	if (ceiling_db < DAVINCI_HOT_DB_MIN) ceiling_db = DAVINCI_HOT_DB_MIN;
+	if (ceiling_db > 40u) ceiling_db = 40u;
+	hot_db = ceiling_db;
+	hot_ceiling = (int32_t)lrint(32767.0 * pow(10.0, -(double)ceiling_db / 20.0));
+	hot_t0 = now_ms();
+	adsp_log_level(2, "davinci step 3: HotAudio -> PRIMARY MI2S 0x%04x, ceiling -%u dBFS (peak %d/32767), shm %s",
+	    (unsigned)AFE_SPK_RX_PORT, ceiling_db, (int)hot_ceiling, g_shm != NULL ? "ok" : "MISSING");
+	if (g_adsp_err_fatal) {
+		adsp_log_level(2, "davinci step 3: ADSP already in ERR_FATAL: not started");
+		return -1;
+	}
+	if (adsp_smmu_setup() != 0) {
+		adsp_log_level(2, "davinci step 3: SMMU setup failed");
+		return -1;
+	}
+	tlmm_setup_pri_mi2s();
+	hot_amp_ready = tfa9874_cnt_load(DAVINCI_TFA_CNT_PATH) == 0 && (tfa9874_found() || tfa9874_probe() == 0) &&
+	    tfa9874_configure() == 0;
+	for (int attempt = 0; attempt < 4 && !g_stop_requested; attempt++) {
+		clk_rc = q6afe_set_quad_mi2s_clk(AFE_SPK_BCLK_HZ);
+		if (clk_rc == 0) {
+			break;
+		}
+		(void)adsp_glink_poll(300);
+	}
+	if (q6afe_start_i2s_port(AFE_SPK_RX_PORT, AFE_PORT_I2S_SD0, 1) != 0) {
+		adsp_log_level(2, "davinci step 3: AFE port 0x%04x start failed (clk %s)", (unsigned)AFE_SPK_RX_PORT,
+		    clk_rc == 0 ? "ACK" : "ERROR");
+		(void)tfa9874_power_down();
+		return -1;
+	}
+	g_status.afe_quat_rx_up = true;
+	if (hot_amp_ready && tfa9874_power_up(300) != 0) {
+		adsp_log("davinci step 3: TFA9874 sees no stable clock: amplifier stays off");
+		hot_amp_ready = false;
+		(void)tfa9874_power_down();
+	}
+	if (q6_open_media_stream() != 0) {
+		adsp_log_level(2, "davinci step 3: ADM/ASM stream open failed");
+		(void)tfa9874_power_down();
+		q6afe_stop_port(AFE_SPK_RX_PORT);
+		(void)q6afe_set_quad_mi2s_clk(0);
+		g_status.afe_quat_rx_up = false;
+		return -1;
+	}
+	if (g_shm != NULL) {
+		/* start from "now": do not play what HotAudio queued before the stream existed */
+		uint32_t w = __atomic_load_n(&g_shm->write_frames, __ATOMIC_ACQUIRE);
+		__atomic_store_n(&g_shm->read_frames, w, __ATOMIC_RELEASE);
+	}
+	hot_frames_ios = 0;
+	hot_peak = 0;
+	hot_running = true;
+	hot_amp_allowed = hot_amp_ready;
+	snprintf(g_status.state, sizeof(g_status.state), hot_amp_ready ? "step3_hotaudio_amp" : "step3_hotaudio_noamp");
+	adsp_status_write();
+	adsp_log_level(2, "davinci step 3: HotAudio stream running (amplifier %s, %s)",
+	    hot_amp_ready ? "armed: on with signal" : "NOT available: stream only, nothing audible",
+	    g_shm != NULL ? "reading /tmp/hot-audio.shm" : "no shm: silence");
+	return 0;
+}
+
+void
+adsp_q6_davinci_hot_service(void)
+{
+	uint64_t cur;
+
+	if (!hot_running) {
+		return;
+	}
+	if (g_adsp_err_fatal) {
+		hot_running = false;
+		if (g_status.amp_enabled) {
+			(void)tfa9874_amp_enable(false);
+			g_status.amp_enabled = false;
+		}
+		(void)tfa9874_power_down();
+		adsp_log_level(2, "davinci step 3: ADSP ERR_FATAL: amplifier off + powered down, HotAudio stopped");
+		return;
+	}
+	adsp_q6_tick();
+	cur = now_ms();
+	if (g_status.amp_enabled) {
+		if (cur - hot_last_guard >= 250u) {
+			hot_last_guard = cur;
+			if (davinci_amp_guard("hot") != 0) {
+				g_status.amp_enabled = false;
+				hot_amp_allowed = false;
+				adsp_log_level(2, "davinci step 3: TFA9874 alarm: amplifier off for the rest of this boot");
+			}
+		}
+		if (g_status.amp_enabled && cur - hot_amp_on_since > DAVINCI_HOT_AMP_MAX_MS) {
+			(void)tfa9874_amp_enable(false);
+			g_status.amp_enabled = false;
+			hot_cut_until = cur + 10000u;
+			adsp_log_level(2, "davinci step 3: amplifier on for %u s without a pause: forced off 10 s",
+			    DAVINCI_HOT_AMP_MAX_MS / 1000u);
+		}
+	}
+}
+
+void
+adsp_q6_davinci_hot_report(void)
+{
+	if (!hot_running && hot_t0 == 0) {
+		return;
+	}
+	adsp_log_level(2, "davinci step 3: %s, frames from iOS %llu (%llu ms), peak after ceiling %d/32767, underruns %llu, "
+	    "periods %llu, amp %s (switches %u)", hot_running ? "running" : "stopped",
+	    (unsigned long long)hot_frames_ios, (unsigned long long)(hot_frames_ios * 1000ULL / HAKIOS_AUDIO_RATE),
+	    (int)hot_peak, (unsigned long long)g_status.underruns, (unsigned long long)g_status.periods_written,
+	    g_status.amp_enabled ? "ON" : (hot_amp_allowed ? "armed" : "unavailable"), hot_amp_switches);
+	hot_peak = 0;
 }
 #endif

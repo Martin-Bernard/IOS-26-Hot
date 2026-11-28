@@ -287,47 +287,98 @@ cnt_apply_item(uint32_t io, unsigned it)
 /* ---- device ---- */
 
 static void
-tfa_reset_pulse(void)
+tfa_reset_pulse_on(uint64_t tile, unsigned pin)
 {
-	/* NXP tfa98xx_ext_reset: reset-gpio high 5 ms then low (DT smartpa_enable_active: gpio67 output-low) */
-	tlmm_gpio_drive(DAVINCI_TLMM_NORTH_PA, DAVINCI_GPIO_TFA_RESET, 1);
+	/* NXP tfa98xx_ext_reset: reset-gpio high 5 ms then low (DT smartpa_enable_active: output-low) */
+	tlmm_gpio_drive(tile, pin, 1);
 	delay_ms(5);
-	tlmm_gpio_drive(DAVINCI_TLMM_NORTH_PA, DAVINCI_GPIO_TFA_RESET, 0);
-	delay_ms(5);
+	tlmm_gpio_drive(tile, pin, 0);
+	delay_ms(20);
 }
 
-int
-tfa9874_probe(void)
+static int
+tfa_scan_once(const char *variant)
 {
 	static const unsigned pins[2][2] = {
 		{ DAVINCI_GPIO_SPK_I2C_SDA, DAVINCI_GPIO_SPK_I2C_SCL },
 		{ DAVINCI_GPIO_SPK_I2C_SCL, DAVINCI_GPIO_SPK_I2C_SDA },
 	};
 
-	tfa_found = false;
-	tfa_reset_pulse();
-	adsp_log("tfa9874: reset pulse on gpio%u (NORTH, high 5 ms then low), irq gpio%u reads %u",
-	    DAVINCI_GPIO_TFA_RESET, DAVINCI_GPIO_TFA_IRQ, tlmm_gpio_read(DAVINCI_TLMM_WEST_PA, DAVINCI_GPIO_TFA_IRQ));
 	for (int k = 0; k < 2 && !tfa_found; k++) {
-		uint16_t rev = 0;
 		davinci_i2c_select(pins[k][0], pins[k][1]);
-		if (spk_i2c_probe7(tfa_addr) != 0) {
-			adsp_log("tfa9874: no ACK at 0x%02x with SDA gpio%u SCL gpio%u", tfa_addr, pins[k][0], pins[k][1]);
-			continue;
+		for (uint8_t a = 0x34; a <= 0x37 && !tfa_found; a++) {
+			uint16_t rev = 0;
+			if (spk_i2c_probe7(a) != 0) {
+				continue;
+			}
+			tfa_addr = a;
+			if (rd(TFA_REG_REV, &rev) != 0) {
+				adsp_log("tfa9874: [%s] ACK at 0x%02x but REV read failed (SDA gpio%u SCL gpio%u)", variant, a,
+				    pins[k][0], pins[k][1]);
+				continue;
+			}
+			adsp_log_level(2, "tfa9874: [%s] I2C 0x%02x answers on SDA gpio%u SCL gpio%u: REV=0x%04x%s", variant, a,
+			    pins[k][0], pins[k][1], rev,
+			    (rev & 0xffu) == 0x74u ? " (TFA9874 ID read OK)" : " (NOT a TFA9874: amplifier left off)");
+			if ((rev & 0xffu) == 0x74u) {
+				tfa_rev = rev;
+				tfa_found = true;
+				return 0;
+			}
 		}
-		if (rd(TFA_REG_REV, &rev) != 0) {
-			adsp_log("tfa9874: ACK at 0x%02x but REV read failed (SDA gpio%u SCL gpio%u)", tfa_addr,
-			    pins[k][0], pins[k][1]);
-			continue;
-		}
-		adsp_log("tfa9874: I2C 0x%02x answers on SDA gpio%u SCL gpio%u: REV=0x%04x%s", tfa_addr, pins[k][0],
-		    pins[k][1], rev, (rev & 0xffu) == 0x74u ? " (TFA9874)" : " (NOT a TFA9874: amplifier left off)");
-		if ((rev & 0xffu) == 0x74u) {
-			tfa_rev = rev;
-			tfa_found = true;
-		}
+		adsp_log("tfa9874: [%s] no ACK at 0x34..0x37 with SDA gpio%u SCL gpio%u", variant, pins[k][0], pins[k][1]);
 	}
 	return tfa_found ? 0 : -1;
+}
+
+bool
+tfa9874_found(void)
+{
+	return tfa_found;
+}
+
+int
+tfa9874_probe(void)
+{
+	tfa_found = false;
+	tfa_addr = DAVINCI_TFA_I2C_ADDR;
+	/* son3: line levels as found (external pull-ups powered = SDA/SCL read 1), both candidate reset pins */
+	adsp_log("tfa9874: idle: gpio53 cfg=0x%x in=%u, gpio54 cfg=0x%x in=%u, irq gpio56 in=%u, "
+	    "gpio67 (NORTH) cfg=0x%x io=0x%x, gpio12 (SOUTH) cfg=0x%x io=0x%x",
+	    rd32(DAVINCI_TLMM_WEST_PA + 0x1000ULL * DAVINCI_GPIO_SPK_I2C_SDA),
+	    tlmm_gpio_read(DAVINCI_TLMM_WEST_PA, DAVINCI_GPIO_SPK_I2C_SDA),
+	    rd32(DAVINCI_TLMM_WEST_PA + 0x1000ULL * DAVINCI_GPIO_SPK_I2C_SCL),
+	    tlmm_gpio_read(DAVINCI_TLMM_WEST_PA, DAVINCI_GPIO_SPK_I2C_SCL),
+	    tlmm_gpio_read(DAVINCI_TLMM_WEST_PA, DAVINCI_GPIO_TFA_IRQ),
+	    rd32(DAVINCI_TLMM_NORTH_PA + 0x1000ULL * DAVINCI_GPIO_TFA_RESET),
+	    rd32(DAVINCI_TLMM_NORTH_PA + 0x1000ULL * DAVINCI_GPIO_TFA_RESET + 4ULL),
+	    rd32(DAVINCI_TLMM_SOUTH_PA + 0x1000ULL * DAVINCI_GPIO_TFA_RESET_B28),
+	    rd32(DAVINCI_TLMM_SOUTH_PA + 0x1000ULL * DAVINCI_GPIO_TFA_RESET_B28 + 4ULL));
+
+	/* A: board-id 0x27/0x29 (son2): reset gpio67 */
+	davinci_i2c_set_delay(6);
+	tfa_reset_pulse_on(DAVINCI_TLMM_NORTH_PA, DAVINCI_GPIO_TFA_RESET);
+	if (tfa_scan_once("reset gpio67") == 0) {
+		return 0;
+	}
+	/* B: board-id 0x28: reset gpio12 (on 0x27/0x29 gpio12 is the NFC enable: a pulse then low is harmless) */
+	tfa_reset_pulse_on(DAVINCI_TLMM_SOUTH_PA, DAVINCI_GPIO_TFA_RESET_B28);
+	if (tfa_scan_once("reset gpio12") == 0) {
+		return 0;
+	}
+	/* C: both resets low, slow bus (~20 kHz), longer settle */
+	delay_ms(50);
+	davinci_i2c_set_delay(25);
+	if (tfa_scan_once("slow bus") == 0) {
+		davinci_i2c_set_delay(6);
+		return 0;
+	}
+	davinci_i2c_set_delay(6);
+	adsp_log_level(2, "tfa9874: NOT FOUND (resets gpio67 then gpio12, 0x34..0x37, both pin orders, 2 speeds): "
+	    "SDA=%u SCL=%u now; amplifier stays off",
+	    tlmm_gpio_read(DAVINCI_TLMM_WEST_PA, DAVINCI_GPIO_SPK_I2C_SDA),
+	    tlmm_gpio_read(DAVINCI_TLMM_WEST_PA, DAVINCI_GPIO_SPK_I2C_SCL));
+	return -1;
 }
 
 int

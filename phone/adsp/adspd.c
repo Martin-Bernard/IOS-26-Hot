@@ -45,11 +45,34 @@ volatile int g_stop_requested;
 struct hot_audio_shm *g_shm;
 static uint64_t boot_t0_ms;
 
+static void adsp_vlog(int cons, const char *fmt, va_list ap) __attribute__((format(printf, 2, 0)));
+
 void
 adsp_log(const char *fmt, ...)
 {
-	char line[512];
 	va_list ap;
+
+	va_start(ap, fmt);
+	adsp_vlog(1, fmt, ap);
+	va_end(ap);
+}
+
+#ifdef ADSPD_BOARD_DAVINCI
+void
+adsp_log_level(int cons, const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	adsp_vlog(cons, fmt, ap);
+	va_end(ap);
+}
+#endif
+
+static void
+adsp_vlog(int cons, const char *fmt, va_list ap)
+{
+	char line[512];
 	uint64_t rel;
 	int n;
 
@@ -61,15 +84,16 @@ adsp_log(const char *fmt, ...)
 	if (n < 0) {
 		return;
 	}
-	va_start(ap, fmt);
 	n += vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, ap);
-	va_end(ap);
 	if (n >= (int)sizeof(line) - 1) {
 		n = (int)sizeof(line) - 2;
 	}
 	line[n++] = '\n';
 	line[n] = '\0';
 	(void)write(STDOUT_FILENO, line, (size_t)n);
+#ifndef ADSPD_BOARD_DAVINCI
+	(void)cons;
+#endif
 #ifdef ADSPD_BOARD_DAVINCI
 	{
 		/* davinci: mirror the first 220 lines on /dev/console as "AUDIO: ..." (non-blocking: a slow
@@ -79,7 +103,7 @@ adsp_log(const char *fmt, ...)
 		if (cons_fd == -2) {
 			cons_fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
 		}
-		if (cons_fd >= 0 && cons_lines < 220u) {
+		if (cons_fd >= 0 && cons > 0 && (cons_lines < 220u || cons == 2)) {
 			char c[560];
 			const char *m = strstr(line, "adspd: ");
 			int k = snprintf(c, sizeof(c), "AUDIO: %s", m != NULL ? m + 7 : line);
@@ -90,7 +114,7 @@ adsp_log(const char *fmt, ...)
 		}
 	}
 #endif
-	if (!g_status.asm_stream_up || g_status.periods_written < 24u) {
+	if (cons != 0 && (!g_status.asm_stream_up || g_status.periods_written < 24u)) {
 		(void)fsync(STDOUT_FILENO);
 	}
 }
@@ -779,17 +803,29 @@ run_daemon(bool is_auto, bool tone_only, unsigned tone_ms)
 	    g_status.pd_queries, g_status.tftp_reads);
 	adsp_status_write();
 	if (g_status.q6_core_ready) {
-		/*
-		 * davinci step 2: one short speaker test, right after AVCS is ready (son1: the ADSP sensor PD
-		 * fails ~39 s later, so do it now). davincibeep=0 skips it; davincibeepdb=N attenuates to -N dBFS
-		 * (20..40, default 20 = peak 3277/32767); duration and level are capped in adsp_q6_davinci_beep.
-		 */
 		char ba[1024] = "";
 		size_t bl = sizeof(ba) - 1;
-		unsigned db = 20u;
+		unsigned db = 20u, hotdb = DAVINCI_HOT_DB_MIN;
 		const char *p;
 
 		(void)sysctlbyname("kern.bootargs", ba, &bl, NULL, 0);
+		/*
+		 * son3 step 1b: the ADSP sensors PD must get an HLOS FastRPC client before its user-PD dog fires
+		 * (son1/son2: "USER-PD DOG detects stalled initialization" ~40 s after boot, then ERR_FATAL).
+		 * davincisns=0 skips it (son2 behaviour).
+		 */
+		if (strstr(ba, "davincisns=0") != NULL) {
+			adsp_log("davinci step 1b skipped (davincisns=0): the sensors PD will stall");
+		} else if (adsp_smmu_setup() != 0) {
+			adsp_log("davinci step 1b: SMMU setup failed: no FastRPC for the sensors PD");
+		} else {
+			(void)adsp_fastrpc_attach_sensors();
+		}
+		/*
+		 * davinci step 2: one short speaker test, right after AVCS is ready. davincibeep=0 skips it;
+		 * davincibeepdb=N attenuates to -N dBFS (20..40, default 20 = peak 3277/32767); duration and level
+		 * are capped in adsp_q6_davinci_beep.
+		 */
 		if (strstr(ba, "davincibeep=0") != NULL) {
 			adsp_log("davinci step 2 skipped (davincibeep=0)");
 		} else {
@@ -802,15 +838,53 @@ run_daemon(bool is_auto, bool tone_only, unsigned tone_ms)
 			(void)setpriority(PRIO_PROCESS, 0, -2);
 			(void)adsp_q6_davinci_beep(2000u, 1000u, (int)lrint(32767.0 * pow(10.0, -(double)db / 20.0)));
 		}
+		/* davinci step 3 (son3): iOS sounds from HotAudio.driver, davincihot=0 skips, davincihotdb=15..40 */
+		if (strstr(ba, "davincihot=0") != NULL) {
+			adsp_log("davinci step 3 skipped (davincihot=0)");
+		} else {
+			p = strstr(ba, "davincihotdb=");
+			if (p != NULL) {
+				hotdb = (unsigned)strtoul(p + 13, NULL, 10);
+			}
+			if (hotdb < DAVINCI_HOT_DB_MIN) hotdb = DAVINCI_HOT_DB_MIN;
+			if (hotdb > 40u) hotdb = 40u;
+			(void)setpriority(PRIO_PROCESS, 0, -2);
+			(void)adsp_q6_davinci_hot_start(hotdb);
+		}
 	}
-	/* keep serving GLINK/QRTR (pd-mapper, tftp) for the ADSP */
-	(void)setpriority(PRIO_PROCESS, 0, 0);
-	last_status_ms = now_ms();
-	while (!g_stop_requested) {
-		(void)adsp_glink_poll(250);
-		if (now_ms() - last_status_ms >= 2000ULL) {
-			last_status_ms = now_ms();
-			adsp_status_write();
+	/* keep serving GLINK/QRTR (pd-mapper, tftp), FastRPC (sensors PD) and the HotAudio stream */
+	if (!g_status.asm_stream_up) {
+		(void)setpriority(PRIO_PROCESS, 0, 0);
+	}
+	{
+		uint64_t up0 = now_ms(), last_alive = now_ms(), last_rep = now_ms();
+		int fatal_seen = 0;
+
+		last_status_ms = now_ms();
+		while (!g_stop_requested) {
+			(void)adsp_glink_poll(g_status.asm_stream_up ? 4 : 100);
+			adsp_q6_davinci_hot_service();
+			if (now_ms() - last_status_ms >= 2000ULL) {
+				last_status_ms = now_ms();
+				adsp_status_write();
+			}
+			if (g_adsp_err_fatal && !fatal_seen) {
+				fatal_seen = 1;
+				adsp_log_level(2, "davinci: ADSP ERR_FATAL %llu s after step 1 (see the SMEM crash reason above)",
+				    (unsigned long long)((now_ms() - up0) / 1000ULL));
+			}
+			if (now_ms() - last_rep >= 10000ULL && now_ms() - up0 <= 70000ULL) {
+				last_rep = now_ms();
+				adsp_fastrpc_sensors_report();
+			}
+			if (now_ms() - last_alive >= 60000ULL) {
+				last_alive = now_ms();
+				adsp_log_level(2, "davinci alive: +%llu s after step 1, ADSP %s, sensors rev calls %u",
+				    (unsigned long long)((now_ms() - up0) / 1000ULL),
+				    g_adsp_err_fatal ? "DEAD (ERR_FATAL)" : "up (no ERR_FATAL)", g_status.fastrpc_rev_calls);
+				adsp_fastrpc_sensors_report();
+				adsp_q6_davinci_hot_report();
+			}
 		}
 	}
 	return 0;

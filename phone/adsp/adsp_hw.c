@@ -691,6 +691,10 @@ smp2p_find_in_entry(const char *name, uint64_t *val_pa)
 	return -1;
 }
 
+#ifdef ADSPD_BOARD_DAVINCI
+volatile int g_adsp_err_fatal;
+#endif
+
 void
 smp2p_adsp_service(void)
 {
@@ -719,11 +723,38 @@ smp2p_adsp_service(void)
 	if (slave_kernel_pa != 0) {
 		v = rd32(slave_kernel_pa);
 		if (v != last_adsp_smp2p) {
+#ifdef ADSPD_BOARD_DAVINCI
+			adsp_log_level((v & 1u) ? 2 : 1, "smp2p: slave-kernel=0x%x%s%s%s%s", v,
+#else
 			adsp_log("smp2p: slave-kernel=0x%x%s%s%s%s", v,
+#endif
 			    (v & 1u) ? " ERR_FATAL" : "",
 			    (v & 2u) ? " READY" : "",
 			    (v & 4u) ? " HANDOVER" : "",
 			    (v & 8u) ? " STOP_ACK" : "");
+#ifdef ADSPD_BOARD_DAVINCI
+			if ((v & 1u) && !(last_adsp_smp2p & 1u)) {
+				/* son3: the ADSP crash reason string (SMEM item 423, qcom_q6v5 crash_reason_smem) */
+				char why[256];
+				uint64_t rpa = 0;
+				uint32_t rsz = 0;
+				g_adsp_err_fatal = 1;
+				if (smem_get_item(SMEM_HOST_GLOBAL, 423u, &rpa, &rsz) != 0 || rpa == 0) {
+					(void)smem_get_item(SMEM_HOST_ADSP, 423u, &rpa, &rsz);
+				}
+				memset(why, 0, sizeof(why));
+				if (rpa != 0 && rsz > 0) {
+					uint32_t want = rsz < 252u ? ((rsz + 3u) & ~3u) : 252u;
+					(void)pm_rd(rpa, why, want);
+					why[sizeof(why) - 1] = '\0';
+					for (char *c = why; *c != '\0'; c++) {
+						if ((unsigned char)*c < 0x20 || (unsigned char)*c > 0x7e) *c = ' ';
+					}
+				}
+				adsp_log_level(2, "smp2p: ADSP crash reason (SMEM 423 at 0x%llx, %u B): '%s'",
+				    (unsigned long long)rpa, rsz, why[0] ? why : "(none)");
+			}
+#endif
 			last_adsp_smp2p = v;
 		}
 		if ((v & 2u) && !(v & 1u)) {
@@ -1199,6 +1230,14 @@ adsp_smmu_setup(void)
 	uint32_t gdsc, id0, id1, id2, nsmr, ncb, psize, npage, tcr2;
 	uint64_t used_cb[4] = { 0 };
 	int free_smr = -1, free_cb = -1, existing_smr = -1;
+#ifdef ADSPD_BOARD_DAVINCI
+	uint64_t l2b[512];
+
+	/* son3: called by step 1b (FastRPC) and again by the beep: program the SMMU once */
+	if (g_status.smmu_configured && g_status.smmu_cb >= 0) {
+		return 0;
+	}
+#endif
 
 	/* Vote ON adsp_tbu@0x1519d000 GDSC (clear SW_COLLAPSE bit 0) before touching SMMU/DMA */
 	gdsc = rd32(GCC_AUDIO_TBU_GDSC_PA);
@@ -1242,6 +1281,19 @@ adsp_smmu_setup(void)
 		uint64_t pa = ADSP_DMA_PA + (uint64_t)p * 4096ULL;
 		l3[p] = pa | (1ULL << 11) | (1ULL << 10) | (2ULL << 8) | (1ULL << 6) | 3ULL;
 	}
+#ifdef ADSPD_BOARD_DAVINCI
+	/*
+	 * son3: FastRPC (adsprpc-smd SID 0x1b23, cb 3) gets the same context bank: IOVA 0x3:C0000000 (any high
+	 * bits, same aliasing as above) -> identity 2 MiB block over the FastRPC message/listener pages.
+	 */
+	memset(l2b, 0, sizeof(l2b));
+	for (unsigned c = 0; c < 128u; c++) {
+		l1[(c << 2) | ((DAVINCI_FASTRPC_WIN_PA >> 30) & 3u)] = ADSP_SMMU_L2B_PA | 3ULL;
+	}
+	l2b[(DAVINCI_FASTRPC_WIN_PA >> 21) & 0x1ffu] = DAVINCI_FASTRPC_WIN_PA |
+	    (1ULL << 11) | (1ULL << 10) | (2ULL << 8) | (1ULL << 6) | 1ULL;
+	(void)pm_wr(ADSP_SMMU_L2B_PA, l2b, sizeof(l2b));
+#endif
 	(void)pm_wr(ADSP_SMMU_L3_PA, l3, sizeof(l3));
 	(void)pm_wr(ADSP_SMMU_L2_PA, l2, sizeof(l2));
 	(void)pm_wr(ADSP_SMMU_PT_PA, l1, sizeof(l1));
@@ -1336,6 +1388,50 @@ adsp_smmu_setup(void)
 
 	g_status.smmu_configured = true;
 	g_status.smmu_cb = free_cb;
+#ifdef ADSPD_BOARD_DAVINCI
+	{
+		/* son3: second stream SID 0x1b23 (FastRPC) -> the same CB, on its own free SMR */
+		int fr_smr = -1, fr_existing = 0;
+		for (uint32_t i = 0; i < nsmr && i < 128; i++) {
+			uint32_t smr = rd32(s + 0x800 + 4 * i);
+			if ((int)i == free_smr) {
+				continue;
+			}
+			if (smr >> 31) {
+				if (smmu_sid_matches(smr, DAVINCI_FASTRPC_SMMU_SID, 0)) {
+					fr_smr = (int)i;
+					fr_existing = 1;
+					break;
+				}
+				continue;
+			}
+			if (fr_smr < 0) {
+				fr_smr = (int)i;
+			}
+		}
+		if (fr_smr < 0) {
+			adsp_log("smmu: no free SMR for FastRPC SID 0x%x", DAVINCI_FASTRPC_SMMU_SID);
+		} else {
+			if (fr_existing) {
+				adsp_log("smmu: SID 0x%x already in SMR%d=0x%08x S2CR=0x%08x: retargeted to CB%d",
+				    DAVINCI_FASTRPC_SMMU_SID, fr_smr, rd32(s + 0x800 + 4 * (uint64_t)fr_smr),
+				    rd32(s + 0xc00 + 4 * (uint64_t)fr_smr), free_cb);
+			}
+			wr32(s + 0xc00 + 4 * (uint64_t)fr_smr, (uint32_t)free_cb);
+			if (!fr_existing) {
+				wr32(s + 0x800 + 4 * (uint64_t)fr_smr, (1u << 31) | DAVINCI_FASTRPC_SMMU_SID);
+			}
+			wr32(s + 0x70, 0); /* sTLBGSYNC */
+			for (int i = 0; i < 50 && (rd32(s + 0x74) & 1u); i++) {
+				usleep(1000);
+			}
+			adsp_log("smmu: FastRPC SID 0x%x -> SMR%d / CB%d (IOVA 0x%x:%08llx identity 2 MiB, SMR=0x%08x S2CR=0x%08x)",
+			    DAVINCI_FASTRPC_SMMU_SID, fr_smr, free_cb, ADSP_FASTRPC_CB_HIGH,
+			    (unsigned long long)DAVINCI_FASTRPC_WIN_PA, rd32(s + 0x800 + 4 * (uint64_t)fr_smr),
+			    rd32(s + 0xc00 + 4 * (uint64_t)fr_smr));
+		}
+	}
+#endif
 	adsp_log("smmu: mapped SID 0x%x (mask 0x%x) -> SMR%d / CB%d (existing=%d IOVA 0x%x -> PA 0x%llx SMR=0x%08x S2CR=0x%08x SCTLR=0x%08x TCR=0x%08x TCR2=0x%08x GDSC=0x%08x)",
 	    ADSP_AUDIO_SMMU_SID, ADSP_AUDIO_SMMU_MASK, free_smr, free_cb, existing_smr,
 	    ADSP_DMA_IOVA, (unsigned long long)ADSP_DMA_PA,
@@ -1526,10 +1622,12 @@ static uint64_t i2c_scl_io_pa = GPIO_IO_PA(DAVINCI_TLMM_WEST_PA, DAVINCI_GPIO_SP
 static uint32_t saved_sda_cfg, saved_scl_cfg;
 static bool i2c_saved_valid;
 
+static unsigned i2c_delay_us = 6;
+
 static inline void
 i2c_udelay(void)
 {
-	usleep(6);
+	usleep(i2c_delay_us);
 }
 
 static inline void
@@ -1736,6 +1834,12 @@ spk_i2c_read_reg16(uint8_t addr7, uint16_t reg, uint8_t *val)
 }
 
 #ifdef ADSPD_BOARD_DAVINCI
+void
+davinci_i2c_set_delay(unsigned us)
+{
+	i2c_delay_us = us < 2u ? 2u : (us > 200u ? 200u : us);
+}
+
 void
 davinci_i2c_select(unsigned sda_pin, unsigned scl_pin)
 {

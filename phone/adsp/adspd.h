@@ -162,6 +162,28 @@
 #define DAVINCI_GPIO_TFA_RESET      67u
 #define DAVINCI_TFA_I2C_ADDR        0x34u
 #define DAVINCI_TFA_CNT_PATH        "/var/local/fw/tfa/tfa98xx.cnt"
+/*
+ * son3: the stock dtbo.img has three DAVINCI overlays: board-id 0x27 and 0x29 put the TFA98xx reset on gpio67
+ * (NFC nq-ven on gpio12), board-id 0x28 swaps them (TFA reset gpio12 SOUTH, NFC ven gpio67). son2 pulsed gpio67
+ * only and got no ACK at 0x34: probe both, gpio12 second.
+ */
+#define DAVINCI_TLMM_SOUTH_PA       0x03D00000ULL
+#define DAVINCI_GPIO_TFA_RESET_B28  12u
+/*
+ * son3: ADSP sensors PD (sensor_process) dies ~40 s after the ADSP boots ("USER-PD DOG detects stalled
+ * initialization") unless an HLOS FastRPC client attaches to it (Linux: hexagonrpcd -s = INIT_ATTACH_SNS) and
+ * serves its apps_std file calls. FastRPC session of the ADSP channel: adsprpc-smd compute-cb SID 0x1b23
+ * (davinci-miui.dts 3749-3754, cb = SID & 0xf = 3). Files from vendor.img / persist.img / dspso.bin in cust.
+ */
+#define DAVINCI_FASTRPC_SMMU_SID    0x1b23u
+#define ADSP_SMMU_L2B_PA            0xC380B000ULL /* L2 table for IOVA 0xC0000000.. (identity 2 MiB block) */
+#define DAVINCI_FASTRPC_WIN_PA      0xC0000000ULL /* FastRPC buffers 0xC0010000..0xC0024000 inside */
+#define DAVINCI_SNS_ROOT            "/var/local/fw/sensors"
+#define DAVINCI_SNS_RW              "/var/local/sns/registry"
+/* son3: iOS sound (HotAudio.driver -> /tmp/hot-audio.shm) on the speaker: digital ceiling -15 dBFS peak
+ * (davincihotdb=15..40), amplifier on only with signal, any TFA alarm = amp off; 180 s continuous cap. */
+#define DAVINCI_HOT_DB_MIN          15u
+#define DAVINCI_HOT_AMP_MAX_MS      180000u
 #endif
 
 /* ---- Daemon runtime telemetry (/var/local/adsp-status.json) ---- */
@@ -256,9 +278,21 @@ int      tfa9874_amp_enable(bool on);
 int      tfa9874_power_down(void);
 int      tfa9874_status(const char *tag, bool *fault);
 bool     tfa9874_is_on(void);
+bool     tfa9874_found(void);
 
 /* davinci step 2: PRIMARY MI2S + TFA9874 + one test tone (adsp_q6.c) */
 int      adsp_q6_davinci_beep(unsigned duration_ms, unsigned freq_hz, int amplitude);
+/* davinci step 3 (son3): HotAudio.driver ring -> PRIMARY MI2S, bounded gain (adsp_q6.c) */
+int      adsp_q6_davinci_hot_start(unsigned ceiling_db);
+void     adsp_q6_davinci_hot_service(void);
+void     adsp_q6_davinci_hot_report(void);
+void     davinci_i2c_set_delay(unsigned us);
+/* son3: FastRPC attach to the ADSP sensors PD + apps_std file server (adsp_glink.c) */
+int      adsp_fastrpc_attach_sensors(void);
+void     adsp_fastrpc_sensors_report(void);
+extern volatile int g_adsp_err_fatal;
+/* console mirror policy: 0 = file only, 1 = console while under the cap, 2 = always console */
+void     adsp_log_level(int cons, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 #endif
 
 /* ---- Maxim MAX98927L/R stereo amplifier (max98927.c) ---- */
