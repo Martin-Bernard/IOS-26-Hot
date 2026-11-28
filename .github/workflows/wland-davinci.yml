@@ -110,6 +110,9 @@ jobs:
           grep -q 'GPS: network position injected' /tmp/test-gnss.log
           grep -q 'iOS 1 sent 0 dropped' /tmp/test-gnss.log
           grep -q 'GPS: XTRA: 2500 bytes injected in 3 parts (msg 0x35) -> ok' /tmp/test-gnss.log
+          grep -q "GPS: XTRA: the modem's source list -> ok: max file 100000, part 1024, 1 server(s), first http://path1.xtracloud.net/xtra3Mgrbeji.bin" /tmp/test-gnss.log
+          grep -q 'GPS: XTRA: http://path1.xtracloud.net/xtra3Mgrbeji.bin refused (part 3 of 3 -> general failure' /tmp/test-gnss.log
+          grep -q 'GPS: XTRA: fetching http://path1.xtracloud.net/xtra3grcej.bin (2 of 3' /tmp/test-gnss.log
           grep -q 'GPS: -> locationd: network position handed to iOS' /tmp/test-gnss.log
           ! grep -E '10\.12|20\.65|1007\.4|02039\.2|10\.31|20\.47|10\.3N|20\.5E' /tmp/test-gnss.log
 

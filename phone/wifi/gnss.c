@@ -44,9 +44,13 @@
  *                            4 part data (u16 length + bytes, at most 1024), 0x10 format u32 0 = XTRA (libqmi
  *                            qmi-service-loc.json); indication 0x35: TLV 1 status, 0x10 part number. One part at a
  *                            time, each waits for its indication (LocApiV02 does the same). 0xA7 Inject Xtra Data (same
- *                            TLVs, no format) if the modem does not know 0x35. Data: one plain HTTP GET of
- *                            xtrapath{1,2,3}.izatcloud.net/xtra3grc.bin (served over HTTP too, ~27 KB, signed inside:
- *                            the engine checks it), once the UTC time is injected. Off: davincigpsxtra=0 or
+ *                            TLVs, no format) if the modem does not know 0x35. Sources: 0x36 Get Predicted Orbits Data
+ *                            Source (indication: 0x10 max file + max part u32 u32, 0x11 server list u8 count + u8-length
+ *                            strings) first, then the defaults of davinci's own xtra-daemon (vendor /bin/xtra-daemon:
+ *                            path1.xtracloud.net/xtra3Mgrbeji.bin, then xtra3grcej.bin), then
+ *                            xtrapath1.izatcloud.net/xtra3grc.bin; all fetched by ONE plain HTTP GET each (the servers
+ *                            answer on port 80 too; the file is signed inside and the engine checks it), the next URL
+ *                            when the engine refuses a file. Once the UTC time is injected. Off: davincigpsxtra=0 or
  *                            /var/local/gnss-xtra.off. Event 0x20 (the engine asks for XTRA, indication 0x29) added.
  *   Network position to iOS: the IP geolocation (once injected into the engine) also goes to gnss-ios as a "NET" line
  *   (approximate, 10 km accuracy) while no GNSS fix was sent, again every 5 min: an app sees a position indoors.
@@ -93,6 +97,7 @@
 #define LOC_XTRA_REQ_IND	0x29
 #define LOC_INJECT_XTRA		0x35
 #define LOC_INJECT_XTRA_NEW	0xA7
+#define LOC_GET_XTRA_SOURCE	0x36
 
 #define EV_POSITION	(1ull << 0)
 #define EV_SV_INFO	(1ull << 1)
@@ -124,7 +129,7 @@
 #define NETPOS_IOS_M	10000.0		/* accuracy given to iOS for the IP position (a town, roughly) */
 #define XTRA_PART	1024u
 #define XTRA_MAX	(256u * 1024u)
-#define XTRA_PATH	"/xtra3grc.bin"
+#define XTRA_NURL	6
 
 extern char **environ;
 
@@ -187,6 +192,9 @@ static size_t xt_len;
 static char xt_src[96], xt_why[120];
 static unsigned xt_part, xt_parts, xt_noind;	/* xt_part = parts acknowledged */
 static uint16_t xt_msg = LOC_INJECT_XTRA;
+static char xt_urls[XTRA_NURL][160];		/* http://host/path */
+static unsigned xt_nurl, xt_url, xt_psize = XTRA_PART;
+static uint32_t xt_maxfile;
 static int xt_off, xt_req_said, xt_switched;
 static uint64_t xt_t0;
 /* gps3: the network position handed to iOS (gnss-ios "NET" line) */
@@ -267,7 +275,7 @@ static void read_off(void)
 static const char *side_name(uint16_t id)
 {
 	return id == LOC_INJECT_UTC_TIME ? "inject UTC time" : id == LOC_INJECT_POSITION ? "inject the network position" :
-	       "XTRA: inject part";
+	       id == LOC_GET_XTRA_SOURCE ? "XTRA: the modem's source list" : "XTRA: inject part";
 }
 
 static void send_step(void)
@@ -385,6 +393,12 @@ static void on_side_response(const struct qmi_msg *m)
 		memcpy(&err, r + 2, 2);
 	}
 	if (res != 0) {
+		if (m->id == LOC_GET_XTRA_SOURCE) {
+			say("XTRA: the modem's source list -> QMI error %#x: default servers", err);
+			side_id = 0;
+			xt_state = 8;
+			return;
+		}
 		if (m->id == LOC_INJECT_XTRA || m->id == LOC_INJECT_XTRA_NEW) {
 			side_id = 0;
 			if (m->id == LOC_INJECT_XTRA && !xt_part && !xt_switched) {	/* unknown message: the newer one */
@@ -762,6 +776,45 @@ static void on_other_ind(const struct qmi_msg *m)
 		xt_part++;
 		return;
 	}
+	if (m->id == LOC_GET_XTRA_SOURCE) {
+		uint16_t l = 0;
+		const uint8_t *z = qmi_get(m, 0x10, &l);
+		uint32_t mf = 0, mp = 0;
+		if (z && l >= 8) {
+			memcpy(&mf, z, 4);
+			memcpy(&mp, z + 4, 4);
+			xt_maxfile = mf;
+			if (mp >= 64 && mp < XTRA_PART)
+				xt_psize = mp;
+		}
+		unsigned got = 0;
+		const uint8_t *sl = qmi_get(m, 0x11, &l);
+		if (sl && l >= 1) {
+			unsigned cnt = sl[0], o = 1;
+			for (unsigned i = 0; i < cnt && o < l; i++) {
+				unsigned ln = sl[o++];
+				if (o + ln > l)
+					break;
+				char u[160];
+				snprintf(u, sizeof(u), "%.*s", (int)(ln < sizeof(u) - 1 ? ln : sizeof(u) - 1), (const char *)sl + o);
+				o += ln;
+				printf("gnss: XTRA source %u from the modem: %s\n", i + 1, u);
+				const char *h = !strncmp(u, "https://", 8) ? u + 8 : !strncmp(u, "http://", 7) ? u + 7 : NULL;
+				if (h && strchr(h, '/') && xt_nurl < XTRA_NURL - 3) {
+					snprintf(xt_urls[xt_nurl++], sizeof(xt_urls[0]), "http://%s", h);
+					got++;
+				}
+			}
+		}
+		qmi_get_u32(m, 1, &v);
+		say("XTRA: the modem's source list -> %s: max file %u, part %u, %u server(s)%s%s", ind_status_name(v), mf, mp, got,
+		    got ? ", first " : "", got ? xt_urls[0] : "");
+		if (side_id == m->id)
+			side_id = 0;
+		if (xt_state == 7)
+			xt_state = 8;
+		return;
+	}
 	if (m->id == LOC_XTRA_REQ_IND) {
 		if (!xt_req_said) {
 			xt_req_said = 1;
@@ -867,8 +920,8 @@ static void summary(uint64_t now)
 	    "%s; time %s; iOS %u sent %u dropped, net %u; XTRA %s", el, nm_total, nm_gga, nm_rmc, nm_gsv, nm_gsa, nm_other,
 	    nm_other_types[0] ? ": " : "", nm_other_types, gga_q, gga_sats, (double)gga_hdop, rmc_status, gsa_fix, pos_reports,
 	    pos_by_status[0], fx, time_injects ? "injected" : ntp_have ? "known" : "none", ios_sent, ios_dropped, np_ios_sent,
-	    xt_state == 5 ? "injected" : xt_state == 4 ? "injecting" : xt_state == 1 || xt_state == 2 ? "fetching" :
-	    xt_state >= 3 ? "failed" : "no");
+	    xt_state == 5 ? "injected" : xt_state == 4 ? "injecting" : xt_state == 1 || xt_state == 2 || xt_state >= 7 ?
+	    "fetching" : xt_state == 3 || xt_state == 6 ? "failed" : "no");
 }
 
 /* ---- gps2: UTC time and network position injections ---- */
@@ -906,8 +959,10 @@ static void side_send(uint16_t id)
 	if (id == LOC_INJECT_UTC_TIME) {
 		qmi_tlv_u64(&q, 1, utc_now());
 		qmi_tlv_u32(&q, 2, 1000);
+	} else if (id == LOC_GET_XTRA_SOURCE) {
+		/* no TLV */
 	} else if (id == LOC_INJECT_XTRA || id == LOC_INJECT_XTRA_NEW) {
-		size_t at = (size_t)xt_part * XTRA_PART, n = xt_len - at < XTRA_PART ? xt_len - at : XTRA_PART;
+		size_t at = (size_t)xt_part * xt_psize, n = xt_len - at < xt_psize ? xt_len - at : xt_psize;
 		uint8_t pd[2 + XTRA_PART];
 		pd[0] = (uint8_t)n;
 		pd[1] = (uint8_t)(n >> 8);
@@ -1192,23 +1247,35 @@ static int http_get(const char *host, const char *path, uint8_t **out, size_t *o
 
 static void *xt_thread(void *arg)
 {
-	(void)arg;
-	static const char *const hosts[] = { "xtrapath1.izatcloud.net", "xtrapath2.izatcloud.net", "xtrapath3.izatcloud.net" };
-	char why[120] = "", src[96];
-	for (unsigned i = 0; i < sizeof(hosts) / sizeof(hosts[0]); i++) {
-		uint8_t *d = NULL;
-		size_t n = 0;
-		if (!http_get(hosts[i], XTRA_PATH, &d, &n, why, sizeof(why))) {
-			snprintf(src, sizeof(src), "http://%s%s", hosts[i], XTRA_PATH);
-			xt_done(d, n, src, "");
-			free(d);
-			return NULL;
-		}
+	const char *url = arg;			/* http://host/path, set before the thread starts, unchanged while it runs */
+	char host[96], why[120] = "";
+	const char *h = url + 7, *sl = strchr(h, '/');
+	snprintf(host, sizeof(host), "%.*s", (int)(sl - h), h);
+	uint8_t *d = NULL;
+	size_t n = 0;
+	if (!http_get(host, sl, &d, &n, why, sizeof(why))) {
+		xt_done(d, n, url, "");
+		free(d);
+		return NULL;
 	}
-	xt_done(NULL, 0, "", why);
+	xt_done(NULL, 0, url, why);
 	return NULL;
 }
 #endif
+
+static void xt_defaults(void)
+{
+	/* davinci's xtra-daemon (vendor /bin/xtra-daemon strings), then the older izatcloud name */
+	static const char *const d[] = { "http://path1.xtracloud.net/xtra3Mgrbeji.bin", "http://path1.xtracloud.net/xtra3grcej.bin",
+					 "http://xtrapath1.izatcloud.net/xtra3grc.bin" };
+	for (unsigned i = 0; i < sizeof(d) / sizeof(d[0]) && xt_nurl < XTRA_NURL; i++) {
+		unsigned k;
+		for (k = 0; k < xt_nurl && strcmp(xt_urls[k], d[i]); k++)
+			;
+		if (k == xt_nurl)
+			snprintf(xt_urls[xt_nurl++], sizeof(xt_urls[0]), "%s", d[i]);
+	}
+}
 
 static void xtra_poll(uint64_t now)
 {
@@ -1218,40 +1285,65 @@ static void xtra_poll(uint64_t now)
 	if (st == 0) {
 		if (xt_off || net_off || !ntp_have || time_pending || side_id == LOC_INJECT_UTC_TIME)
 			return;
-		xt_state = 1;
+		xt_state = 7;			/* the modem's own source list first */
 		xt_t0 = now;
-		say("XTRA: fetching http://xtrapath1.izatcloud.net%s (predicted orbits, plain HTTP; davincigpsxtra=0 to stop)",
-		    XTRA_PATH);
+		side_send(LOC_GET_XTRA_SOURCE);
+		if (!side_id)
+			xt_state = 8;
+		return;
+	}
+	if (st == 8) {				/* fetch xt_urls[xt_url] */
+		if (!xt_url)
+			xt_defaults();
+		xt_state = 1;
+		xt_part = 0;
+		xt_noind = 0;
+		say("XTRA: fetching %s (%u of %u; predicted orbits, plain HTTP; davincigpsxtra=0 to stop)", xt_urls[xt_url],
+		    xt_url + 1, xt_nurl);
 #ifndef GNSS_NETPOS_TEST
 		pthread_t th;
 		pthread_attr_t a;
 		pthread_attr_init(&a);
 		pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-		if (pthread_create(&th, &a, xt_thread, NULL))
-			xt_done(NULL, 0, "", "thread");
+		if (pthread_create(&th, &a, xt_thread, xt_urls[xt_url]))
+			xt_done(NULL, 0, xt_urls[xt_url], "thread");
 		pthread_attr_destroy(&a);
 #endif
 		return;
 	}
 	if (st == 3) {
+		free(xt_data);
+		xt_data = NULL;
+		if (xt_url + 1 < xt_nurl) {
+			say("XTRA: %s refused (%s): next server", xt_urls[xt_url], xt_why);
+			xt_url++;
+			xt_state = 8;
+			return;
+		}
 		xt_state = 6;
-		say("XTRA: none (%s)%s: the engine searches without predicted orbits", xt_why,
-		    xt_part ? ", after some parts" : "");
+		say("XTRA: none (%s): the engine searches without predicted orbits", xt_why);
 		return;
 	}
 	if (st == 2) {
-		xt_parts = (unsigned)((xt_len + XTRA_PART - 1) / XTRA_PART);
+		if (xt_maxfile && xt_len > xt_maxfile) {
+			pthread_mutex_lock(&xt_mu);
+			snprintf(xt_why, sizeof(xt_why), "%zu bytes > the modem's max %u", xt_len, xt_maxfile);
+			xt_state = 3;
+			pthread_mutex_unlock(&xt_mu);
+			return;
+		}
+		xt_parts = (unsigned)((xt_len + xt_psize - 1) / xt_psize);
 		xt_part = 0;
 		xt_state = 4;
-		say("XTRA: %zu bytes from %s in %.1f s: injecting in %u parts", xt_len, xt_src, (double)(now - xt_t0) / 1000.0,
-		    xt_parts);
+		say("XTRA: %zu bytes from %s in %.1f s: injecting in %u parts of %u", xt_len, xt_src, (double)(now - xt_t0) / 1000.0,
+		    xt_parts, xt_psize);
 		return;
 	}
 	if (st == 4 && !side_id) {
 		if (xt_part >= xt_parts) {
 			xt_state = 5;
-			say("XTRA: %zu bytes injected in %u parts (msg %#x) -> ok%s, %.1f s after the fetch began", xt_len, xt_parts,
-			    xt_msg, xt_noind ? " (some parts without indication)" : "", (double)(now - xt_t0) / 1000.0);
+			say("XTRA: %zu bytes injected in %u parts (msg %#x) -> ok%s, %.1f s after the start (%s)", xt_len, xt_parts,
+			    xt_msg, xt_noind ? " (some parts without indication)" : "", (double)(now - xt_t0) / 1000.0, xt_src);
 			free(xt_data);
 			xt_data = NULL;
 			return;
@@ -1454,7 +1546,11 @@ void gnss_poll(void)
 	if (!ios_off)
 		ios_poll(now);
 	if (side_id && now >= side_deadline) {
-		if ((side_id == LOC_INJECT_XTRA || side_id == LOC_INJECT_XTRA_NEW) && !side_txn && xt_state == 4) {
+		if (side_id == LOC_GET_XTRA_SOURCE) {
+			say("XTRA: the modem's source list: no %s in 5 s: default servers", side_txn ? "answer" : "indication");
+			if (xt_state == 7)
+				xt_state = 8;
+		} else if ((side_id == LOC_INJECT_XTRA || side_id == LOC_INJECT_XTRA_NEW) && !side_txn && xt_state == 4) {
 			xt_noind++;		/* answered, no indication: go on with the next part */
 			xt_part++;
 		} else {
@@ -1474,7 +1570,7 @@ void gnss_poll(void)
 	}
 	if (!side_id)
 		netpos_poll();
-	if (!side_id || xt_state == 3)
+	if (!side_id || xt_state == 3 || xt_state == 8)
 		xtra_poll(now);
 	if (!ios_off)
 		net_to_ios(now);

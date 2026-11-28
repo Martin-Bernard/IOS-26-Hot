@@ -212,7 +212,26 @@ int main(void)
 	}
 	respond(0x38, 0);
 	indicate_u32(0x38, 0, 0, 0);
-	gnss_poll();				/* asks the network position (test: no thread) */
+	gnss_poll();				/* asks the network position (test: no thread); gps3: XTRA source list (0x36) */
+	assert(!qmi_parse(last, last_len, &req) && req.type == QMI_REQUEST && req.id == 0x36 && req.len == 0);
+	respond(0x36, 0);
+	{
+		static const char u1[] = "https://path1.xtracloud.net/xtra3Mgrbeji.bin";
+		uint8_t sz[8], sl[1 + 1 + sizeof(u1) - 1];
+		uint32_t mf = 100000, mp = 1024;
+		memcpy(sz, &mf, 4);
+		memcpy(sz + 4, &mp, 4);
+		sl[0] = 1;
+		sl[1] = (uint8_t)(sizeof(u1) - 1);
+		memcpy(sl + 2, u1, sizeof(u1) - 1);
+		struct qmi_buf q;
+		qmi_start(&q, QMI_INDICATION, 0, 0x36);
+		qmi_tlv_u32(&q, 1, 0);
+		qmi_tlv(&q, 0x10, sz, 8);
+		qmi_tlv(&q, 0x11, sl, sizeof(sl));
+		deliver(&q);
+	}
+	gnss_poll();				/* XTRA: fetching http://path1.xtracloud.net/xtra3Mgrbeji.bin (test: no thread) */
 	gnss_test_netpos(1, 10.31, 20.47);	/* synthetic, nobody's; never printed */
 	assert(next_request() == 0x39);
 	{
@@ -232,11 +251,13 @@ int main(void)
 	}
 	respond(0x39, 0);
 	indicate_u32(0x39, 0, 0, 0);
-	/* gps3: XTRA predicted orbits, 2500 bytes -> 3 parts (1024, 1024, 452), each answered then indicated */
+	/* gps3: XTRA predicted orbits, 2500 bytes -> 3 parts (1024, 1024, 452), each answered then indicated; the 1st file
+	 * (the modem's server) is refused at its last part -> the next server's file (xtra-daemon default 2) is injected */
 	{
 		static uint8_t xd[2500];
 		for (unsigned i = 0; i < sizeof(xd); i++)
 			xd[i] = (uint8_t)(i * 7 + 1);
+		for (unsigned round = 0; round < 2; round++) {
 		gnss_test_xtra(xd, sizeof(xd));
 		for (unsigned part = 1; part <= 3; part++) {
 			assert(next_request() == 0x35);
@@ -259,11 +280,13 @@ int main(void)
 			respond(0x35, 0);
 			struct qmi_buf q;
 			qmi_start(&q, QMI_INDICATION, 0, 0x35);
-			qmi_tlv_u32(&q, 1, 0);
+			qmi_tlv_u32(&q, 1, round == 0 && part == 3 ? 1 : 0);	/* round 0: general failure at the end */
 			qmi_tlv(&q, 0x10, &pn, 2);
 			deliver(&q);
 		}
-		gnss_poll();			/* "XTRA: ... injected in 3 parts" */
+		gnss_poll();			/* round 0: "refused: next server"; round 1: "injected in 3 parts" */
+		gnss_poll();			/* round 0: "fetching ... (2 of 3)": the modem's URL = default 1, kept once */
+		}
 		uint32_t b2 = sent;
 		now_ms += 1000;
 		gnss_poll();
