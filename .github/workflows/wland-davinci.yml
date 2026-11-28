@@ -5,7 +5,7 @@ name: wland-davinci
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-wifi]
+    branches: [davinci-wifi, davinci-v10w]
     paths:
       - "phone/wifi/**"
       - ".github/workflows/wland-davinci.yml"
@@ -40,6 +40,9 @@ jobs:
           sh phone/wifi/build-davinci.sh
           file phone/wifi/out/wland-davinci
           strings phone/wifi/out/wland-davinci | grep -F 'davinci (Xiaomi Mi 9T, SM7150)'
+          codesign -d --entitlements - phone/wifi/out/wland-davinci
+          otool -L phone/wifi/out/wland-davinci
+          strings phone/wifi/out/wland-davinci | grep -F 'WIFI DIAG: files'
           shasum -a 256 phone/wifi/out/wland-davinci | tee phone/wifi/out/wland-davinci.sha256
 
       - uses: actions/upload-artifact@v4

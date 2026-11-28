@@ -22,6 +22,7 @@
 #include "link.h"
 #include "radio.h"
 #include "bridge.h"
+#include "autojoin.h"
 
 static int bfd = -1;
 static int hello_sent, configd_checked;
@@ -30,6 +31,7 @@ static unsigned scans_at;
 static uint64_t hello_ms, scan_deadline, join_deadline, last_bg_scan;
 int bridge_joins;	/* wifid has asked for a network (or to leave): wland's own wlan.conf join stands down */
 int bridge_wifid_join, bridge_left;
+unsigned bridge_n_scan, bridge_n_join, bridge_n_leave, bridge_n_tx;	/* v10w: what wifid asked (autojoin.c DIAG) */
 
 #define SC_PREFS	"/private/var/preferences/SystemConfiguration/preferences.plist"
 #define SC_NETIF	"/private/var/preferences/SystemConfiguration/NetworkInterfaces.plist"
@@ -315,6 +317,7 @@ static void watch_poll(void)
 
 static void bridge_rx(const uint8_t *frame, uint32_t len)
 {
+	autojoin_rx(frame, len);	/* v10w: wland's own DHCP answers (only while it asks) */
 	if (len <= FW_FRAME_MAX) {
 		watch(frame, len, 0);
 		bridge_send(FW_RX, frame, len);
@@ -428,7 +431,7 @@ static int from_hex(const char *in, uint8_t *out, unsigned max)
 	return in[0] ? -1 : (int)n;
 }
 
-static void known_save(void)
+void known_save(void)
 {
 	uint8_t ssid[32], pmk[32];
 	char text[192], old[192];
@@ -601,6 +604,7 @@ void bridge_poll(void)
 		const uint8_t *p = m + sizeof(h);
 		switch (h.type) {
 		case FW_SCAN:
+			bridge_n_scan++;
 			if (scan_pending)
 				break;			/* the scan under way answers it */
 			if (radio_joined() && link_ms() - last_bg_scan < 15000) {
@@ -618,12 +622,14 @@ void bridge_poll(void)
 			}
 			break;
 		case FW_JOIN:
+			bridge_n_join++;
 			if (h.len >= sizeof(struct fw_join))
 				on_join((const struct fw_join *)p);
 			else
 				bridge_status(FW_JOIN_DONE, EINVAL);
 			break;
 		case FW_LEAVE:
+			bridge_n_leave++;
 			bridge_joins = 1;
 			if (radio_joined() || radio_join_result() == -1 || join_pending)
 				bridge_left = 1;	/* (a leave while idle does not stop the remembered network) */
@@ -633,6 +639,7 @@ void bridge_poll(void)
 			bridge_status(FW_LEFT, 0);
 			break;
 		case FW_TX:
+			bridge_n_tx++;
 			watch(p, h.len, 1);
 			radio_tx_ether(p, h.len);
 			break;

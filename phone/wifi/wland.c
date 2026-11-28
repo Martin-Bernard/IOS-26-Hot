@@ -17,6 +17,7 @@
  *   wland up [SECS]         all of it from a fresh boot, then the radio: copy engines, WMI, passive scans
  *   wland auto              the boot job (launchd org.iosonpixel.wland): `up 0` once per phone boot, log in
  *                           /var/local/wland.log (last boot's: .prev); off with /var/local/wland.off or sweetwifi=0
+ *   wland kc SSIDHEX...     (autojoin.c, started by wland itself) what wifid's plists and the keychain hold, to a pipe
  * While joined, SIGUSR1 drops the link (tests the rejoin).
  */
 #include <stdio.h>
@@ -33,6 +34,7 @@
 #include <stdint.h>
 #include <pthread.h>
 #include "pmem.h"
+#include "autojoin.h"
 #include "smem.h"
 #include "glink.h"
 #include "link.h"
@@ -690,6 +692,11 @@ static char conf_ssid[33], conf_psk[65];
 static int conf_known;		/* v9: 1 = conf_* is the network iOS joined before (bridge.c), not wlan.conf; 2 = joining */
 #define KNOWN_WAIT_MS	60000	/* wifid's own join first: wland's only if none 60 s after the first scan */
 
+int wland_conf_active(void)
+{
+	return conf_ssid[0] != 0;
+}
+
 static void read_conf(void)
 {
 	char line[128];
@@ -801,6 +808,7 @@ static void net_idle(void)
 	ipnet_poll();
 	bridge_poll();
 	join_poll();
+	autojoin_poll();	/* v10w: DIAG, join from the keychain, DHCP of wland's own */
 }
 
 static void wland_console(const char *msg)
@@ -1070,6 +1078,9 @@ int main(int argc, char **argv)
 		fprintf(stderr, "usage: wland smem | smp2p | vote RES LVL | levels RES | boot\n");
 		return 2;
 	}
+	/* v10w: the keychain reader started by autojoin.c, before anything touches the hardware */
+	if (!strcmp(argv[1], "kc"))
+		return autojoin_kc_main(argc, argv);
 	/* Escape launchd Darwin-BG CPU/IO throttling so MPSS GLINK/rmtfs/TFTP never starve */
 	(void)setpriority(PRIO_DARWIN_PROCESS, 0, 0);
 	(void)setpriority(PRIO_PROCESS, 0, -10);

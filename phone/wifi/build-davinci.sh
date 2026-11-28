@@ -5,6 +5,7 @@
 set -e
 cd "$(dirname "$0")"
 mkdir -p out
-../../work/userland/bin/ios-cc -O2 -Wall -Wextra -Wno-unused-parameter -DWLAND_BOARD_DAVINCI -o out/wland-davinci wland.c smem.c pmem.c glink.c link.c qrtr_mux.c qmi.c rmtfs.c pdmapper.c servreg.c tftp.c scm.c wlfw.c radio.c ipnet.c bridge.c
-codesign -f -s - out/wland-davinci 2>/dev/null
+../../work/userland/bin/ios-cc -O2 -Wall -Wextra -Wno-unused-parameter -DWLAND_BOARD_DAVINCI -o out/wland-davinci wland.c smem.c pmem.c glink.c link.c qrtr_mux.c qmi.c rmtfs.c pdmapper.c servreg.c tftp.c scm.c wlfw.c radio.c ipnet.c bridge.c autojoin.c -framework CoreFoundation -framework Security
+# v10w: entitlements for the keychain reader (`wland kc`, autojoin.c): keychain-access-groups apple, com.apple.wifi(d), *
+codesign -f -s - --entitlements wland-ents.plist out/wland-davinci
 ls -la out/wland-davinci
