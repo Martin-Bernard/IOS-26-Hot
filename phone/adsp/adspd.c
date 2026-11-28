@@ -72,14 +72,14 @@ adsp_log(const char *fmt, ...)
 	(void)write(STDOUT_FILENO, line, (size_t)n);
 #ifdef ADSPD_BOARD_DAVINCI
 	{
-		/* davinci: mirror the first 80 lines on /dev/console as "AUDIO: ..." (non-blocking: a slow
+		/* davinci: mirror the first 220 lines on /dev/console as "AUDIO: ..." (non-blocking: a slow
 		 * console drops lines instead of stalling the ADSP services), like wland's wlandcons. */
 		static int cons_fd = -2;
 		static unsigned cons_lines;
 		if (cons_fd == -2) {
 			cons_fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
 		}
-		if (cons_fd >= 0 && cons_lines < 80u) {
+		if (cons_fd >= 0 && cons_lines < 220u) {
 			char c[560];
 			const char *m = strstr(line, "adspd: ");
 			int k = snprintf(c, sizeof(c), "AUDIO: %s", m != NULL ? m + 7 : line);
@@ -778,7 +778,32 @@ run_daemon(bool is_auto, bool tone_only, unsigned tone_ms)
 	    g_status.glink_ipcrtr_up ? 1 : 0, g_status.glink_apr_up ? 1 : 0, g_status.q6_core_ready ? 1 : 0,
 	    g_status.pd_queries, g_status.tftp_reads);
 	adsp_status_write();
-	/* keep serving GLINK/QRTR (pd-mapper, tftp) for the ADSP; no SMMU/TLMM/I2C on davinci yet */
+	if (g_status.q6_core_ready) {
+		/*
+		 * davinci step 2: one short speaker test, right after AVCS is ready (son1: the ADSP sensor PD
+		 * fails ~39 s later, so do it now). davincibeep=0 skips it; davincibeepdb=N attenuates to -N dBFS
+		 * (20..40, default 20 = peak 3277/32767); duration and level are capped in adsp_q6_davinci_beep.
+		 */
+		char ba[1024] = "";
+		size_t bl = sizeof(ba) - 1;
+		unsigned db = 20u;
+		const char *p;
+
+		(void)sysctlbyname("kern.bootargs", ba, &bl, NULL, 0);
+		if (strstr(ba, "davincibeep=0") != NULL) {
+			adsp_log("davinci step 2 skipped (davincibeep=0)");
+		} else {
+			p = strstr(ba, "davincibeepdb=");
+			if (p != NULL) {
+				db = (unsigned)strtoul(p + 14, NULL, 10);
+				if (db < 20u) db = 20u;
+				if (db > 40u) db = 40u;
+			}
+			(void)setpriority(PRIO_PROCESS, 0, -2);
+			(void)adsp_q6_davinci_beep(2000u, 1000u, (int)lrint(32767.0 * pow(10.0, -(double)db / 20.0)));
+		}
+	}
+	/* keep serving GLINK/QRTR (pd-mapper, tftp) for the ADSP */
 	(void)setpriority(PRIO_PROCESS, 0, 0);
 	last_status_ms = now_ms();
 	while (!g_stop_requested) {

@@ -1137,7 +1137,11 @@ adsp_pas_boot(void)
 
 /* ---- apps_smmu@0x15000000 VMSAv8-64 Stage-1 3-level stream for SID 0x1b21 ---- */
 
+#ifdef ADSPD_BOARD_DAVINCI
+#define GCC_AUDIO_TBU_GDSC_PA 0x0017d030ULL /* davinci DT: qcom,gdsc@17d030 hlos1_vote_aggre_noc_mmu_audio_tbu_gdsc */
+#else
 #define GCC_AUDIO_TBU_GDSC_PA 0x0017d040ULL /* hlos1_vote_aggre_noc_mmu_audio_tbu_gdsc */
+#endif
 #define SMMU_CB_CBAR          0x0001f300u   /* S2_BYPASS | MEMATTR=WBWA | BPSHCFG=NSH (arm_smmu.c) */
 #define SMMU_CB_CBA2R         0x00000001u   /* VA64 (AArch64 VMSAv8-64) */
 /* RES1[23:22] | HUPCF[8] | CFRE[5] | AFE[2] | TRE[1] | M[0]; CFCFG=0, CFIE=0 (arm_smmu.c) */
@@ -1474,11 +1478,47 @@ tlmm_gpio_drive(uint64_t tile_pa, unsigned pin, int high)
 	wr32(GPIO_IO_PA(tile_pa, pin), high ? 2u : 0u);
 }
 
+#ifdef ADSPD_BOARD_DAVINCI
+void
+tlmm_setup_pri_mi2s(void)
+{
+	/* davinci PRIMARY MI2S: sck gpio49, ws gpio50, data1 gpio51, data0 gpio52 (WEST), function 1, 8 mA, no pull */
+	static const unsigned pins[4] = {
+		DAVINCI_GPIO_PRI_MI2S_SCK, DAVINCI_GPIO_PRI_MI2S_WS, DAVINCI_GPIO_PRI_MI2S_D1, DAVINCI_GPIO_PRI_MI2S_D0,
+	};
+	uint32_t before[4];
+
+	for (int i = 0; i < 4; i++) {
+		before[i] = rd32(GPIO_CFG_PA(DAVINCI_TLMM_WEST_PA, pins[i]));
+		wr32(GPIO_CFG_PA(DAVINCI_TLMM_WEST_PA, pins[i]), TLMM_PULL_NONE | (1u << 2) | (TLMM_DRV_8MA << 6));
+	}
+	adsp_log("tlmm: gpio49..52 (WEST 0x%llx) -> pri_mi2s func=1 8mA (cfg before 0x%x 0x%x 0x%x 0x%x, after 0x%x)",
+	    (unsigned long long)DAVINCI_TLMM_WEST_PA, before[0], before[1], before[2], before[3],
+	    rd32(GPIO_CFG_PA(DAVINCI_TLMM_WEST_PA, DAVINCI_GPIO_PRI_MI2S_SCK)));
+}
+
+unsigned
+tlmm_gpio_read(uint64_t tile_pa, unsigned pin)
+{
+	return rd32(GPIO_IO_PA(tile_pa, pin)) & 1u;
+}
+
+/* davinci: TFA9874 on the QUP SE4 pins gpio53/54 (WEST), driven as open-drain GPIOs */
+static uint64_t i2c_sda_cfg_pa = GPIO_CFG_PA(DAVINCI_TLMM_WEST_PA, DAVINCI_GPIO_SPK_I2C_SDA);
+static uint64_t i2c_sda_io_pa = GPIO_IO_PA(DAVINCI_TLMM_WEST_PA, DAVINCI_GPIO_SPK_I2C_SDA);
+static uint64_t i2c_scl_cfg_pa = GPIO_CFG_PA(DAVINCI_TLMM_WEST_PA, DAVINCI_GPIO_SPK_I2C_SCL);
+static uint64_t i2c_scl_io_pa = GPIO_IO_PA(DAVINCI_TLMM_WEST_PA, DAVINCI_GPIO_SPK_I2C_SCL);
+#define SDA_CFG_PA i2c_sda_cfg_pa
+#define SDA_IO_PA  i2c_sda_io_pa
+#define SCL_CFG_PA i2c_scl_cfg_pa
+#define SCL_IO_PA  i2c_scl_io_pa
+#else
 /* Open-drain bit-banged I2C on SOUTH GPIO51 (SDA) & GPIO52 (SCL) (~80 kHz) */
 #define SDA_CFG_PA GPIO_CFG_PA(TLMM_SOUTH_PA, GPIO_SPK_I2C_SDA)
 #define SDA_IO_PA  GPIO_IO_PA(TLMM_SOUTH_PA, GPIO_SPK_I2C_SDA)
 #define SCL_CFG_PA GPIO_CFG_PA(TLMM_SOUTH_PA, GPIO_SPK_I2C_SCL)
 #define SCL_IO_PA  GPIO_IO_PA(TLMM_SOUTH_PA, GPIO_SPK_I2C_SCL)
+#endif
 
 #define I2C_OD_FLOAT (TLMM_PULL_UP | (0u << 2) | (TLMM_DRV_2MA << 6))
 #define I2C_OD_LOW   (TLMM_PULL_UP | (0u << 2) | (TLMM_DRV_2MA << 6) | TLMM_GPIO_OE)
@@ -1694,6 +1734,64 @@ spk_i2c_read_reg16(uint8_t addr7, uint16_t reg, uint8_t *val)
 	i2c_bus_release();
 	return rc;
 }
+
+#ifdef ADSPD_BOARD_DAVINCI
+void
+davinci_i2c_select(unsigned sda_pin, unsigned scl_pin)
+{
+	if (i2c_saved_valid) {
+		/* give the previous pins their saved configuration back before switching */
+		wr32(SDA_CFG_PA, saved_sda_cfg);
+		wr32(SCL_CFG_PA, saved_scl_cfg);
+		i2c_saved_valid = false;
+	}
+	i2c_sda_cfg_pa = GPIO_CFG_PA(DAVINCI_TLMM_WEST_PA, sda_pin);
+	i2c_sda_io_pa = GPIO_IO_PA(DAVINCI_TLMM_WEST_PA, sda_pin);
+	i2c_scl_cfg_pa = GPIO_CFG_PA(DAVINCI_TLMM_WEST_PA, scl_pin);
+	i2c_scl_io_pa = GPIO_IO_PA(DAVINCI_TLMM_WEST_PA, scl_pin);
+}
+
+/* TFA98xx framing: 8-bit register address, 16-bit big-endian value */
+int
+tfa_i2c_wr16(uint8_t addr7, uint8_t reg, uint16_t val)
+{
+	int rc = -1;
+
+	i2c_bus_acquire();
+	i2c_start_cond();
+	if (i2c_tx_byte((uint8_t)(addr7 << 1)) == 0 &&
+	    i2c_tx_byte(reg) == 0 &&
+	    i2c_tx_byte((uint8_t)(val >> 8)) == 0 &&
+	    i2c_tx_byte((uint8_t)(val & 0xffu)) == 0) {
+		rc = 0;
+	}
+	i2c_stop_cond();
+	i2c_bus_release();
+	return rc;
+}
+
+int
+tfa_i2c_rd16(uint8_t addr7, uint8_t reg, uint16_t *val)
+{
+	int rc = -1;
+
+	i2c_bus_acquire();
+	i2c_start_cond();
+	if (i2c_tx_byte((uint8_t)(addr7 << 1)) == 0 &&
+	    i2c_tx_byte(reg) == 0) {
+		i2c_start_cond();
+		if (i2c_tx_byte((uint8_t)((addr7 << 1) | 1u)) == 0) {
+			uint8_t hi = i2c_rx_byte(1);
+			uint8_t lo = i2c_rx_byte(0);
+			*val = (uint16_t)((hi << 8) | lo);
+			rc = 0;
+		}
+	}
+	i2c_stop_cond();
+	i2c_bus_release();
+	return rc;
+}
+#endif
 
 void
 spk_i2c_scan_bus(void)

@@ -58,6 +58,24 @@
 #define AFE_PARAM_ID_CLOCK_SET                  0x00010290u
 
 #define Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT       0x0106u
+#define Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT        0x0100u
+#define AFE_PORT_ID_PRIMARY_MI2S_RX             0x1000u
+
+#ifdef ADSPD_BOARD_DAVINCI
+/* davinci speaker: PRIMARY MI2S RX on SD0, 48 kHz stereo, 24-bit samples in 32-bit slots like the stock
+ * mixer (PRIM_MI2S_RX S24_LE, Two): bit clock 48000 x 2 x 32 = 3.072 MHz */
+#define AFE_SPK_RX_PORT                         AFE_PORT_ID_PRIMARY_MI2S_RX
+#define AFE_SPK_CLK_ID                          Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT
+#define AFE_SPK_BCLK_HZ                         3072000u
+#define AFE_SPK_BIT_WIDTH                       24u
+#define AMP_SET_ENABLE(on)                      ((void)(on)) /* davinci: the beep owner drives the TFA9874 */
+#else
+#define AFE_SPK_RX_PORT                         AFE_PORT_ID_QUATERNARY_MI2S_RX
+#define AFE_SPK_CLK_ID                          Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT
+#define AFE_SPK_BCLK_HZ                         1536000u
+#define AFE_SPK_BIT_WIDTH                       16u
+#define AMP_SET_ENABLE(on)                      max98927_set_enable(on)
+#endif
 #define Q6AFE_LPASS_CLK_ATTR_COUPLE_NO          0x0001u
 #define AFE_PORT_I2S_SD0                        0x0001u
 #define AFE_PORT_I2S_SD1                        0x0002u
@@ -162,6 +180,11 @@ static uint16_t voice_src_port;
 static uint64_t tone_frames_left;
 static uint64_t tone_frames_total;
 static uint64_t tone_phase_idx;
+#ifdef ADSPD_BOARD_DAVINCI
+static double   tone_freq_hz = 1000.0;
+static double   tone_amp = 3277.0;      /* -20 dBFS */
+static int16_t  tone_peak;
+#endif
 
 static int
 apr_send_raw(uint8_t svc, uint16_t src_port, uint16_t dst_port, uint32_t token,
@@ -406,7 +429,7 @@ q6afe_set_quad_mi2s_clk(uint32_t freq_hz)
 		.param_id              = AFE_PARAM_ID_CLOCK_SET,
 		.param_size            = 20u,
 		.clk_set_minor_version = 1u,
-		.clk_id                = Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT,
+		.clk_id                = AFE_SPK_CLK_ID,
 		.clk_freq_in_hz        = freq_hz,
 		.clk_attri             = Q6AFE_LPASS_CLK_ATTR_COUPLE_NO,
 		.clk_root              = 0u,
@@ -436,7 +459,7 @@ q6afe_set_quad_mi2s_clk(uint32_t freq_hz)
 		uint16_t clk_set_mode;
 		uint16_t reserved1;
 	} __attribute__((packed)) legacy = {
-		.port_id       = AFE_PORT_ID_QUATERNARY_MI2S_RX,
+		.port_id       = AFE_SPK_RX_PORT,
 		.payload_size  = 12u + 20u,
 		.module_id     = AFE_MODULE_AUDIO_DEV_INTERFACE,
 		.param_id      = AFE_PARAM_ID_LPAIF_CLK_CONFIG,
@@ -483,7 +506,7 @@ q6afe_start_i2s_port(uint16_t port_id, uint16_t sd_line_mode, uint16_t mono_ster
 		.param_id              = AFE_PARAM_ID_I2S_CONFIG,
 		.param_size            = 128u,
 		.i2s_cfg_minor_version = 1u,
-		.bit_width             = 16u,
+		.bit_width             = (port_id == AFE_SPK_RX_PORT) ? AFE_SPK_BIT_WIDTH : 16u,
 		.channel_mode          = sd_line_mode,
 		.mono_stereo           = mono_stereo,
 		.ws_src                = 1u, /* internal master WS */
@@ -509,8 +532,8 @@ q6afe_start_i2s_port(uint16_t port_id, uint16_t sd_line_mode, uint16_t mono_ster
 	if (apr_call(APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, &start, sizeof(start), 0, NULL) != 0) {
 		return -1;
 	}
-	adsp_log("q6afe: port 0x%04x started (sd_mode=%u stereo=%u 48kHz 16-bit)",
-	    port_id, sd_line_mode, mono_stereo);
+	adsp_log("q6afe: port 0x%04x started (sd_mode=%u stereo=%u 48kHz %u-bit): SET_PARAM + DEVICE_START ACKed",
+	    port_id, sd_line_mode, mono_stereo, (unsigned)cfg.bit_width);
 	return 0;
 }
 
@@ -615,8 +638,23 @@ fill_period_pcm(int16_t *dst_stereo, uint32_t frames)
 					env = (double)tone_frames_left / 2400.0;
 				}
 				double t = (double)(tone_phase_idx++) / (double)HAKIOS_AUDIO_RATE;
+#ifdef ADSPD_BOARD_DAVINCI
+				/* davinci: one sine on both channels, 10 ms fades (the env above uses 20/50 ms) */
+				env = 1.0;
+				if (done < 480) {
+					env = (double)done / 480.0;
+				} else if (tone_frames_left < 480) {
+					env = (double)tone_frames_left / 480.0;
+				}
+				int16_t l = (int16_t)lrint(sin(2.0 * M_PI * tone_freq_hz * t) * tone_amp * env);
+				int16_t r = l;
+				if (l > tone_peak) {
+					tone_peak = l;
+				}
+#else
 				int16_t l = (int16_t)lrint(sin(2.0 * M_PI * 523.25 * t) * 11000.0 * env);
 				int16_t r = (int16_t)lrint(sin(2.0 * M_PI * 659.25 * t) * 11000.0 * env);
+#endif
 				dst_stereo[i * 2] = l;
 				dst_stereo[i * 2 + 1] = r;
 				tone_frames_left--;
@@ -701,11 +739,11 @@ q6_open_media_stream(void)
 	} __attribute__((packed)) adm_open = {
 		.flags               = 0x0000u, /* LEGACY COPP routed through MtMx */
 		.mode_of_operation   = 1u,      /* ADM_PATH_PLAYBACK */
-		.endpoint_id_1       = AFE_PORT_ID_QUATERNARY_MI2S_RX,
+		.endpoint_id_1       = AFE_SPK_RX_PORT,
 		.endpoint_id_2       = 0xffffu,
 		.topology_id         = ADM_DEFAULT_COPP_TOPOLOGY,
 		.dev_num_channel     = HAKIOS_AUDIO_CHANNELS,
-		.bit_width           = 16u,
+		.bit_width           = AFE_SPK_BIT_WIDTH,
 		.sample_rate         = HAKIOS_AUDIO_RATE,
 		.dev_channel_mapping = { 1, 2, 0, 0, 0, 0, 0, 0 },
 	};
@@ -799,11 +837,11 @@ q6_open_media_stream(void)
 		}
 	}
 
-	if (apr_call(APR_SVC_ADM, AFE_PORT_ID_QUATERNARY_MI2S_RX, ADM_CMD_DEVICE_OPEN_V5,
+	if (apr_call(APR_SVC_ADM, AFE_SPK_RX_PORT, ADM_CMD_DEVICE_OPEN_V5,
 	    &adm_open, sizeof(adm_open), ADM_CMDRSP_DEVICE_OPEN_V5, words) != 0 || words[0] != 0) {
 		adm_open.topology_id = ADM_TOPOLOGY_NONE;
 		memset(words, 0, sizeof(words));
-		if (apr_call(APR_SVC_ADM, AFE_PORT_ID_QUATERNARY_MI2S_RX, ADM_CMD_DEVICE_OPEN_V5,
+		if (apr_call(APR_SVC_ADM, AFE_SPK_RX_PORT, ADM_CMD_DEVICE_OPEN_V5,
 		    &adm_open, sizeof(adm_open), ADM_CMDRSP_DEVICE_OPEN_V5, words) != 0 || words[0] != 0) {
 			adsp_log("q6adm: ADM_CMD_DEVICE_OPEN_V5 failed status=0x%x", words[0]);
 			(void)apr_call(APR_SVC_ASM, ASM_PORT_ID, ASM_STREAM_CMD_CLOSE, NULL, 0, 0, NULL);
@@ -812,8 +850,9 @@ q6_open_media_stream(void)
 	}
 	g_status.adm_copp_id = (int)(words[1] & 0xffffu);
 	g_status.adm_copp_up = true;
-	adsp_log("q6adm: opened COPP %d on 0x1006 (flags=0x%x topo=0x%x)",
-	    g_status.adm_copp_id, adm_open.flags, adm_open.topology_id);
+	adsp_log("q6adm: opened COPP %d on 0x%04x (flags=0x%x topo=0x%x %u-bit)",
+	    g_status.adm_copp_id, (unsigned)AFE_SPK_RX_PORT, adm_open.flags, adm_open.topology_id,
+	    (unsigned)adm_open.bit_width);
 
 	route.copp_id = (uint16_t)g_status.adm_copp_id;
 	if (apr_call(APR_SVC_ADM, 0, ADM_CMD_MATRIX_MAP_ROUTINGS_V5,
@@ -867,7 +906,7 @@ q6_close_media_stream(void)
 		g_status.asm_stream_up = false;
 	}
 	if (g_status.adm_copp_up) {
-		(void)apr_call_ex(APR_SVC_ADM, AFE_PORT_ID_QUATERNARY_MI2S_RX,
+		(void)apr_call_ex(APR_SVC_ADM, AFE_SPK_RX_PORT,
 		    (uint16_t)g_status.adm_copp_id, ADM_CMD_DEVICE_CLOSE_V5,
 		    NULL, 0, 0, NULL, NULL, 2000);
 		g_status.adm_copp_up = false;
@@ -1332,6 +1371,9 @@ adsp_q6_tick(void)
 {
 	uint64_t cur = now_ms();
 
+#ifdef ADSPD_BOARD_DAVINCI
+	last_voice_poll_ms = cur; /* davinci: no modem voice routing on this port */
+#endif
 	if (cur - last_voice_poll_ms >= 100ULL) {
 		bool want_spk = false;
 		bool want_voice = detect_voice_call_wanted(&want_spk);
@@ -1373,14 +1415,14 @@ adsp_q6_tick(void)
 		if (signal) {
 			last_nonsilent_ms = cur;
 			if (!g_status.amp_enabled) {
-				(void)max98927_set_enable(true);
+				(void)AMP_SET_ENABLE(true);
 			}
 		}
 	}
 
 	if (g_status.amp_enabled && last_nonsilent_ms != 0 &&
 	    cur - last_nonsilent_ms > AMP_SILENCE_SHUTOFF_MS) {
-		(void)max98927_set_enable(false);
+		(void)AMP_SET_ENABLE(false);
 	}
 }
 
@@ -1411,3 +1453,166 @@ adsp_q6_core_probe(void)
 {
 	return q6core_wait_ready(15000);
 }
+
+#ifdef ADSPD_BOARD_DAVINCI
+/* ============================================================================
+ * 5. davinci step 2: PRIMARY MI2S RX + NXP TFA9874 + one short test tone
+ * ============================================================================ */
+
+static int
+davinci_amp_guard(const char *tag)
+{
+	bool fault = false;
+
+	if (!tfa9874_is_on()) {
+		return 0;
+	}
+	if (tfa9874_status(tag, &fault) != 0 || fault) {
+		adsp_log("davinci step 2: TFA9874 alarm or status read failure while %s: amplifier off now", tag);
+		(void)tfa9874_amp_enable(false);
+		(void)tfa9874_power_down();
+		return -1;
+	}
+	return 0;
+}
+
+int
+adsp_q6_davinci_beep(unsigned duration_ms, unsigned freq_hz, int amplitude)
+{
+	uint64_t t0 = now_ms(), deadline, last_guard;
+	unsigned long long frames0 = 0, played = 0;
+	bool amp_ready = false, afe_up = false, stream_up = false, amp_on = false, fault = false;
+	bool timed_out = false;
+	int clk_rc = -1, rc = -1;
+	double dbfs;
+
+	/* hard limits whatever the caller asks: 2 s, -20 dBFS peak */
+	if (duration_ms > 2000u) duration_ms = 2000u;
+	if (duration_ms < 100u) duration_ms = 100u;
+	if (freq_hz < 200u || freq_hz > 4000u) freq_hz = 1000u;
+	if (amplitude > 3277) amplitude = 3277;
+	if (amplitude < 1) amplitude = 1;
+	tone_freq_hz = (double)freq_hz;
+	tone_amp = (double)amplitude;
+	dbfs = 20.0 * log10((double)amplitude / 32767.0);
+	adsp_log("davinci step 2: speaker test %u ms %u Hz peak %d/32767 (%.1f dBFS) on PRIMARY MI2S RX 0x%04x + TFA9874 0x%02x",
+	    duration_ms, freq_hz, amplitude, dbfs, (unsigned)AFE_SPK_RX_PORT, DAVINCI_TFA_I2C_ADDR);
+	snprintf(g_status.state, sizeof(g_status.state), "step2_beep");
+	adsp_status_write();
+
+	/* 1. apps SMMU stream for the ASM shared buffers (SID 0x1b21) */
+	if (adsp_smmu_setup() != 0) {
+		adsp_log("davinci step 2: SMMU SID 0x%x setup failed: no stream", ADSP_AUDIO_SMMU_SID);
+		goto out;
+	}
+	adsp_smmu_check_fault("davinci-smmu");
+
+	/* 2. pins, then the amplifier configured but still powered down */
+	tlmm_setup_pri_mi2s();
+	if (tfa9874_cnt_load(DAVINCI_TFA_CNT_PATH) == 0 && tfa9874_probe() == 0 && tfa9874_configure() == 0) {
+		amp_ready = true;
+	} else {
+		adsp_log("davinci step 2: TFA9874 not ready: stream still run for the APR proof, amplifier powered down");
+	}
+
+	/* 3. LPASS bit clock of PRIMARY MI2S, then the AFE port */
+	for (int attempt = 0; attempt < 4 && !g_stop_requested; attempt++) {
+		clk_rc = q6afe_set_quad_mi2s_clk(AFE_SPK_BCLK_HZ);
+		if (clk_rc == 0) {
+			break;
+		}
+		(void)adsp_glink_poll(300);
+	}
+	adsp_log("q6afe: PRI_MI2S_IBIT (clk id 0x%x) %u Hz -> %s", (unsigned)AFE_SPK_CLK_ID, AFE_SPK_BCLK_HZ,
+	    clk_rc == 0 ? "ACK" : "ERROR (port start tried anyway)");
+	if (q6afe_start_i2s_port(AFE_SPK_RX_PORT, AFE_PORT_I2S_SD0, 1) != 0) {
+		adsp_log("davinci step 2: AFE port 0x%04x start failed", (unsigned)AFE_SPK_RX_PORT);
+		goto out;
+	}
+	afe_up = true;
+	g_status.afe_quat_rx_up = true;
+
+	/* 4. amplifier out of power-down now that BCK/WS run */
+	if (amp_ready && tfa9874_power_up(300) != 0) {
+		adsp_log("davinci step 2: TFA9874 sees no stable clock from PRIMARY MI2S: amplifier stays off");
+		amp_ready = false;
+		(void)tfa9874_power_down();
+	}
+
+	/* 5. ADM COPP + ASM stream, primed with silence */
+	if (q6_open_media_stream() != 0) {
+		adsp_log("davinci step 2: ADM/ASM stream open failed");
+		goto out;
+	}
+	stream_up = true;
+	adsp_smmu_check_fault("davinci-stream-open");
+
+	/* 6. amplifier on over silence (no pop), then the tone */
+	if (amp_ready && tfa9874_amp_enable(true) == 0) {
+		amp_on = true;
+	}
+	frames0 = g_status.frames_played;
+	tone_peak = 0;
+	adsp_q6_play_tone_Start(duration_ms);
+	adsp_log("davinci step 2: tone started (amplifier %s)", amp_on ? "ON" : "OFF");
+	deadline = now_ms() + duration_ms + 1500u;
+	last_guard = now_ms();
+	while (!g_stop_requested) {
+		(void)adsp_glink_poll(4);
+		adsp_q6_tick();
+		if (amp_on && now_ms() - last_guard >= 250u) {
+			last_guard = now_ms();
+			if (davinci_amp_guard("playing") != 0) {
+				amp_on = false;
+				fault = true;
+				tone_frames_left = 0;
+			}
+		}
+		if (!adsp_q6_tone_active()) {
+			break;
+		}
+		if (now_ms() >= deadline) {
+			timed_out = true;
+			tone_frames_left = 0;
+			break;
+		}
+	}
+	/* let the 8 x 20 ms queued periods drain */
+	for (int d = 0; d < 60 && !g_stop_requested; d++) {
+		(void)adsp_glink_poll(4);
+		adsp_q6_tick();
+	}
+	played = g_status.frames_played - frames0;
+	rc = (!timed_out && !fault) ? 0 : -1;
+
+out:
+	if (amp_on || amp_ready) {
+		(void)tfa9874_status("after tone", NULL);
+		(void)tfa9874_amp_enable(false);
+	}
+	/* always: leaves the TFA9874 in AMPE=0 PWDN=1 whenever it answered on I2C (no-op otherwise) */
+	(void)tfa9874_power_down();
+	if (stream_up) {
+		q6_close_media_stream();
+	}
+	if (g_status.asm_map_handle != 0) {
+		uint32_t h = g_status.asm_map_handle;
+		(void)apr_call(APR_SVC_ASM, 0, ASM_CMD_SHARED_MEM_UNMAP_REGIONS, &h, sizeof(h), 0, NULL);
+		g_status.asm_map_handle = 0;
+	}
+	if (afe_up) {
+		q6afe_stop_port(AFE_SPK_RX_PORT);
+		(void)q6afe_set_quad_mi2s_clk(0);
+		g_status.afe_quat_rx_up = false;
+	}
+	adsp_smmu_check_fault("davinci-end");
+	adsp_log("davinci step 2 done: rc=%d amp=%s afe=%d stream=%d frames=%llu (%llu ms) writes=%llu underruns=%llu peak=%d fault=%d timeout=%d in %llu ms",
+	    rc, amp_on ? "played" : (amp_ready ? "ready-not-on" : "off"), afe_up ? 1 : 0, stream_up ? 1 : 0, played,
+	    played * 1000ULL / HAKIOS_AUDIO_RATE, (unsigned long long)g_status.periods_written,
+	    (unsigned long long)g_status.underruns, (int)tone_peak, fault ? 1 : 0, timed_out ? 1 : 0,
+	    (unsigned long long)(now_ms() - t0));
+	snprintf(g_status.state, sizeof(g_status.state), rc == 0 && amp_on ? "step2_beep_played" : "step2_beep_failed");
+	adsp_status_write();
+	return rc;
+}
+#endif

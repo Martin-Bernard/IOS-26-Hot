@@ -43,6 +43,8 @@ jobs:
           strings phone/adsp/out/adspd-davinci | grep -F '/var/local/fw/adsp'
           strings phone/adsp/out/adspd-davinci | grep -F 'davinciadsp=1'
           strings phone/adsp/out/adspd-davinci | grep -F 'AUDIO: %s'
+          strings phone/adsp/out/adspd-davinci | grep -F '/var/local/fw/tfa/tfa98xx.cnt'
+          strings phone/adsp/out/adspd-davinci | grep -F 'davinci step 2 done'
           shasum -a 256 phone/adsp/out/adspd-davinci | tee phone/adsp/out/adspd-davinci.sha256
 
       - uses: actions/upload-artifact@v4

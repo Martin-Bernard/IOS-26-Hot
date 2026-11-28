@@ -139,6 +139,31 @@
 #define MAX98927L_I2C_ADDR          0x39u
 #define MAX98927R_I2C_ADDR          0x3au
 
+#ifdef ADSPD_BOARD_DAVINCI
+/*
+ * davinci (SM7150 = sdmmagpie TLMM at 0x3400000: WEST +0x100000, NORTH +0x500000, SOUTH +0x900000,
+ * pinctrl-sdmmagpie.c; NORTH 0x03900000 already proven by the davinci touch patch 0153), stock DT:
+ *   PRIMARY MI2S (dai mi2s dev-id 0, rx-lines 0x1 = SD0, tx-lines 0x2 = SD1, 48 kHz 2 ch S24_LE in
+ *   mixer_paths_overlay_static.xml): sck gpio49, ws gpio50 (pri_mi2s_ws), data1 gpio51, data0 gpio52,
+ *   all WEST function 1, 8 mA, no pull.
+ *   NXP TFA9874 "nxp,tfa98xx" @0x34 on qupv3_se4_i2c (i2c@890000, gpio53/54 function qup04, bit-banged
+ *   here in GPIO mode), reset-gpio 67 (NORTH, active high), irq-gpio 56 (WEST).
+ *   Audio TBU GDSC: hlos1_vote_aggre_noc_mmu_audio_tbu_gdsc reg 0x17d030 (SM8150: 0x17d040).
+ */
+#define DAVINCI_TLMM_WEST_PA        0x03500000ULL
+#define DAVINCI_TLMM_NORTH_PA       0x03900000ULL
+#define DAVINCI_GPIO_PRI_MI2S_SCK   49u
+#define DAVINCI_GPIO_PRI_MI2S_WS    50u
+#define DAVINCI_GPIO_PRI_MI2S_D1    51u
+#define DAVINCI_GPIO_PRI_MI2S_D0    52u
+#define DAVINCI_GPIO_SPK_I2C_SDA    53u
+#define DAVINCI_GPIO_SPK_I2C_SCL    54u
+#define DAVINCI_GPIO_TFA_IRQ        56u
+#define DAVINCI_GPIO_TFA_RESET      67u
+#define DAVINCI_TFA_I2C_ADDR        0x34u
+#define DAVINCI_TFA_CNT_PATH        "/var/local/fw/tfa/tfa98xx.cnt"
+#endif
+
 /* ---- Daemon runtime telemetry (/var/local/adsp-status.json) ---- */
 struct adsp_status {
 	int      pid;
@@ -215,6 +240,26 @@ int      spk_i2c_read_reg16(uint8_t addr7, uint16_t reg, uint8_t *val);
 int      spk_i2c_write_reg16(uint8_t addr7, uint16_t reg, uint8_t val);
 int      spk_i2c_probe7(uint8_t addr7);
 void     spk_i2c_scan_bus(void);
+#ifdef ADSPD_BOARD_DAVINCI
+void     tlmm_setup_pri_mi2s(void);
+unsigned tlmm_gpio_read(uint64_t tile_pa, unsigned pin);
+void     davinci_i2c_select(unsigned sda_pin, unsigned scl_pin);
+int      tfa_i2c_rd16(uint8_t addr7, uint8_t reg, uint16_t *val);
+int      tfa_i2c_wr16(uint8_t addr7, uint8_t reg, uint16_t val);
+
+/* ---- NXP TFA9874 speaker amplifier, davinci (tfa9874.c) ---- */
+int      tfa9874_cnt_load(const char *path);
+int      tfa9874_probe(void);
+int      tfa9874_configure(void);
+int      tfa9874_power_up(unsigned wait_ms);
+int      tfa9874_amp_enable(bool on);
+int      tfa9874_power_down(void);
+int      tfa9874_status(const char *tag, bool *fault);
+bool     tfa9874_is_on(void);
+
+/* davinci step 2: PRIMARY MI2S + TFA9874 + one test tone (adsp_q6.c) */
+int      adsp_q6_davinci_beep(unsigned duration_ms, unsigned freq_hz, int amplitude);
+#endif
 
 /* ---- Maxim MAX98927L/R stereo amplifier (max98927.c) ---- */
 int      max98927_init_stereo(void);
