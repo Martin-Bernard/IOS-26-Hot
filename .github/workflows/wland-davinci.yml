@@ -5,7 +5,7 @@ name: wland-davinci
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-wifi, davinci-v10w]
+    branches: [davinci-wifi, davinci-v10w, davinci-gps]
     paths:
       - "phone/wifi/**"
       - ".github/workflows/wland-davinci.yml"
@@ -43,6 +43,7 @@ jobs:
           codesign -d --entitlements - phone/wifi/out/wland-davinci
           otool -L phone/wifi/out/wland-davinci
           strings phone/wifi/out/wland-davinci | grep -F 'WIFI DIAG: files'
+          strings phone/wifi/out/wland-davinci | grep -F 'LOC service (QMI 0x10'
           shasum -a 256 phone/wifi/out/wland-davinci | tee phone/wifi/out/wland-davinci.sha256
 
       - name: Host test of autojoin.c (v10w keychain reader, AUTO, DHCP; macOS, radio stubs)
@@ -52,6 +53,18 @@ jobs:
             -o /tmp/test-autojoin test-autojoin.c -framework CoreFoundation -framework Security
           /tmp/test-autojoin | tee /tmp/test-autojoin.log
           grep -q '^AUTOJOIN_TEST_OK$' /tmp/test-autojoin.log
+
+      - name: Host test of gnss.c (gps1 QMI LOC client; fake modem, synthetic position)
+        run: |
+          cd phone/wifi
+          clang -O1 -Wall -Wextra -Werror -Wno-unused-parameter -DGNSS_OFF_FILE='"/nonexistent/gnss.off"' \
+            -o /tmp/test-gnss test-gnss.c gnss.c qmi.c -lm
+          /tmp/test-gnss | tee /tmp/test-gnss.log
+          grep -q '^GNSS_TEST_OK$' /tmp/test-gnss.log
+          grep -q 'GPS: FIRST SATELLITES heard' /tmp/test-gnss.log
+          grep -q 'GPS: FIRST FIX .* ~10.1N 20.7E (rounded to 0.1 deg)' /tmp/test-gnss.log
+          grep -q 'GPS: +60 s NMEA .* FIX ~10.1N 20.7E' /tmp/test-gnss.log
+          ! grep -E '10\.12|20\.65|1007\.4|02039\.2' /tmp/test-gnss.log
 
       - uses: actions/upload-artifact@v4
         with:

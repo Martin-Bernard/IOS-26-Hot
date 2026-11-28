@@ -48,6 +48,7 @@
 #include "bridge.h"
 #include "qrtr_mux.h"
 #include "board.h"
+#include "gnss.h"
 
 /* cmd-db aux levels (as in the GPU's arc votes) */
 /* Every cmd-db entry: name, RPMh slave (3 ARC, 4 VRM, 5 BCM), address. */
@@ -654,6 +655,10 @@ static void net_cb(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
 			pdmapper_handle(h, d, n);
 			return;
 		}
+		if (h->dst_port == GNSS_PORT) {
+			gnss_handle(h, d, n);	/* gps1: the modem's GNSS engine (QMI LOC) */
+			return;
+		}
 		if (h->dst_port == TFTP_PORT || (h->dst_port >= TFTP_XFER_PORT0 && h->dst_port < TFTP_XFER_PORT0 + TFTP_XFERS)) {
 			tftp_handle(h, d, n);
 			return;
@@ -673,6 +678,7 @@ static void net_cb(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
 	} else if (w[0] == QRTR_TYPE_NEW_SERVER) {
 		printf("qrtr:   server service %#x instance %#x at %u:%x\n", w[1], w[2], w[3], w[4]);
 		qrtr_mux_on_ctrl(w[0], w[1], w[2], w[3], w[4]);
+		gnss_on_server(w[0], w[1], w[2], w[3], w[4]);
 		if (w[1] == SERVREG_SERVICE)
 			servreg_new_server(w[2], w[3], w[4]);
 		if (w[1] == WLFW_SERVICE) {
@@ -681,6 +687,7 @@ static void net_cb(const struct qrtr_hdr *h, const uint8_t *d, uint32_t n)
 		}
 	} else if (w[0] == QRTR_TYPE_DEL_SERVER) {
 		qrtr_mux_on_ctrl(w[0], w[1], w[2], w[3], w[4]);
+		gnss_on_server(w[0], w[1], w[2], w[3], w[4]);
 		if (w[1] == SERVREG_SERVICE)
 			servreg_del_server(w[3], w[4]);
 	}
@@ -809,6 +816,7 @@ static void net_idle(void)
 	bridge_poll();
 	join_poll();
 	autojoin_poll();	/* v10w: DIAG, join from the keychain, DHCP of wland's own */
+	gnss_poll();		/* gps1: QMI LOC session, "GPS: " lines */
 }
 
 static void wland_console(const char *msg)
@@ -911,6 +919,8 @@ struct memlimit_properties { int32_t active; uint32_t active_attr; int32_t inact
  *   the first DNS and TCP answers) and failures, each failure text (numbers aside) twice at most, 10 a minute at
  *   most: every console line scrolls the whole panel on the CPU, and iOS draws on the same panel.
  * - wlandcons=2: the first 300 lines, then failures and link milestones (bring-up diagnosis).
+ * gps1: the "GPS: " lines of gnss.c pass in both modes, with their own budget (12 a minute): they are few
+ * (milestones once, then 2 summary lines every 30 s, every 2 min after 10 min) and never carry a precise position.
  */
 static int tee_log = -1, tee_cons = -1, cons_mode;
 
@@ -926,7 +936,8 @@ static uint32_t line_key(const char *l)
 
 static int tee_keep(const char *l, unsigned lines)
 {
-	static const char *const keys[] = { "fail", "err", "fatal", "REFUSED", "mission", "ready", "join", "link", "DHCP" };
+	static const char *const keys[] = { "fail", "err", "fatal", "REFUSED", "mission", "ready", "join", "link", "DHCP",
+					     "] GPS: " };
 	static const char *const bad[] = { "fail", "FAIL", "fatal", "REFUSED", "error", "timeout", "TIMEOUT", "wrong", "lost" };
 	static uint32_t seen_key[64];
 	static uint8_t seen_times[64];
@@ -939,6 +950,16 @@ static int tee_keep(const char *l, unsigned lines)
 			if (strstr(l, keys[i]))
 				return 1;
 		return 0;
+	}
+	if (strstr(l, "] GPS: ")) {		/* gps1: own budget, so a chatty Wi-Fi minute does not hide them */
+		static unsigned gps_lines;
+		static time_t gps_minute;
+		time_t t = time(NULL);
+		if (t / 60 != gps_minute) {
+			gps_minute = t / 60;
+			gps_lines = 0;
+		}
+		return gps_lines++ < 12;
 	}
 	int wifi = strstr(l, "] WIFI ") != NULL || !strncmp(l, "WIFI ", 5), failure = 0;
 	for (unsigned i = 0; !wifi && i < sizeof(bad) / sizeof(bad[0]); i++)
