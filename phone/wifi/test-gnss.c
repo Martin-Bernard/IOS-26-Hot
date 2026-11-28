@@ -22,7 +22,7 @@
 static uint64_t now_ms;
 uint64_t link_ms(void) { return now_ms; }
 
-static uint8_t last[512];
+static uint8_t last[2048];
 static uint32_t last_len, sent;
 static uint32_t sent_node, sent_port, sent_src;
 
@@ -120,7 +120,7 @@ int main(void)
 	uint64_t mask = 0;
 	assert(p && l == 8);
 	memcpy(&mask, p, 8);
-	assert(mask == 0x1D7);			/* gps2: + time (0x10) and position (0x40) requests */
+	assert(mask == 0x1F7);			/* gps2: + time (0x10), position (0x40); gps3: + XTRA (0x20) requests */
 	respond(0x21, 0);
 	/* 2. engine lock: the modem says MI -> wland unlocks */
 	assert(next_request() == 0x3B);
@@ -232,6 +232,43 @@ int main(void)
 	}
 	respond(0x39, 0);
 	indicate_u32(0x39, 0, 0, 0);
+	/* gps3: XTRA predicted orbits, 2500 bytes -> 3 parts (1024, 1024, 452), each answered then indicated */
+	{
+		static uint8_t xd[2500];
+		for (unsigned i = 0; i < sizeof(xd); i++)
+			xd[i] = (uint8_t)(i * 7 + 1);
+		gnss_test_xtra(xd, sizeof(xd));
+		for (unsigned part = 1; part <= 3; part++) {
+			assert(next_request() == 0x35);
+			uint32_t tot = 0;
+			uint16_t tp = 0, pn = 0, dl = 0;
+			assert(!qmi_get_u32(&req, 1, &tot) && tot == 2500);
+			const uint8_t *pp = qmi_get(&req, 2, &l);
+			assert(pp && l == 2);
+			memcpy(&tp, pp, 2);
+			pp = qmi_get(&req, 3, &l);
+			assert(pp && l == 2);
+			memcpy(&pn, pp, 2);
+			assert(tp == 3 && pn == part);
+			pp = qmi_get(&req, 4, &l);
+			assert(pp && l >= 2);
+			memcpy(&dl, pp, 2);
+			assert(dl == (part < 3 ? 1024 : 452) && l == dl + 2);
+			assert(!memcmp(pp + 2, xd + (part - 1) * 1024, dl));
+			assert(!qmi_get_u32(&req, 0x10, &v) && v == 0);
+			respond(0x35, 0);
+			struct qmi_buf q;
+			qmi_start(&q, QMI_INDICATION, 0, 0x35);
+			qmi_tlv_u32(&q, 1, 0);
+			qmi_tlv(&q, 0x10, &pn, 2);
+			deliver(&q);
+		}
+		gnss_poll();			/* "XTRA: ... injected in 3 parts" */
+		uint32_t b2 = sent;
+		now_ms += 1000;
+		gnss_poll();
+		assert(sent == b2);		/* nothing more to send */
+	}
 	/* the feeder's socket (gnss-ios stands in): wland sends each fix there at full precision */
 	unlink(GNSS_IOS_SOCK);
 	int ios = socket(AF_UNIX, SOCK_DGRAM, 0);
@@ -244,8 +281,17 @@ int main(void)
 	}
 
 	now_ms = t_start + 30000;
-	gnss_poll();				/* first summary */
+	gnss_poll();				/* first summary; gps3: the network position to iOS (socket ready now) */
 	assert(!gnss_last_fix.valid);
+	{
+		char nt[200];
+		ssize_t r = recv(ios, nt, sizeof(nt) - 1, MSG_DONTWAIT);
+		assert(r > 0);
+		nt[r] = 0;
+		double la = 0, lo = 0, al = 0, hu = 0;
+		assert(sscanf(nt, "NET %lf %lf %lf %lf", &la, &lo, &al, &hu) == 4);
+		assert(la == 10.31 && lo == 20.47 && hu == 10000.0);	/* full precision, for locationd only */
+	}
 
 	/* a fix (synthetic position, nobody's) */
 	now_ms = t_start + 59000;

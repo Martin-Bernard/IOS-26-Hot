@@ -4,6 +4,7 @@
  */
 #ifndef GNSS_H
 #define GNSS_H
+#include <stddef.h>
 #include <stdint.h>
 #include "link.h"
 
@@ -22,6 +23,8 @@ void gnss_ntp_time(uint64_t utc_ms);
 #ifdef GNSS_NETPOS_TEST
 /* host test only: what the network position fetch would have returned (ok = 0: failed) */
 void gnss_test_netpos(int ok, double lat, double lon);
+/* host test only: what the XTRA fetch would have returned (NULL: failed) */
+void gnss_test_xtra(const uint8_t *d, size_t n);
 #endif
 
 /* the last fix, full precision, in memory only (never printed, never written): for a later feeder to iOS */

@@ -14,10 +14,17 @@
  * Started by wland (posix_spawn, stdout/stderr = a pipe wland relays as "GPS: -> locationd <line>"): every line here
  * is short and NEVER carries a coordinate. argv[1] = socket path (default /private/var/run/gnss-ios.sock).
  * Lookup: first the default (per-user redirect, locationd runs in user/501), then NSXPCConnectionPrivileged.
+ *
+ * gps3: "NET lat lon ..." lines = the IP geolocation (approximate) wland hands over while no GNSS fix was sent: same
+ * path, so an app sees a position indoors. At start, Location Services are switched on if off and Maps
+ * (com.apple.Maps) is allowed "while in use" (CLLocationManager class methods Settings uses, entitlement
+ * com.apple.locationd.authorizeapplications): no prompt to answer by hand in a gesture scenario. Lines say the state
+ * before and after; davincigpsauth=0 (boot-arg) leaves both alone.
  */
 #import <Foundation/Foundation.h>
 #import <CoreLocation/CoreLocation.h>
 #import <objc/message.h>
+#include <sys/sysctl.h>
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
@@ -124,11 +131,16 @@ static id<CLSimulationLocationProtocol> proxy(void)
 	}];
 }
 
+static int net_said;
+
 static void on_fix(const char *l)
 {
 	double lat, lon, alt, hunc, spd, crs;
 	unsigned sats = 0;
-	if (sscanf(l, "FIX %lf %lf %lf %lf %lf %lf %u", &lat, &lon, &alt, &hunc, &spd, &crs, &sats) < 6)
+	int net = !strncmp(l, "NET ", 4);
+	if (!net && strncmp(l, "FIX ", 4))
+		return;
+	if (sscanf(l + 4, "%lf %lf %lf %lf %lf %lf %u", &lat, &lon, &alt, &hunc, &spd, &crs, &sats) < 6)
 		return;
 	if (!(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180))
 		return;
@@ -145,10 +157,58 @@ static void on_fix(const char *l)
 	if (!started) {
 		[p startLocationSimulation];
 		started = 1;
-		say("first location of this connection sent (%u satellites used): simulation started", sats);
+		if (net)
+			say("network position sent (IP geolocation, approximate +-%.0f km): simulation started", hunc / 1000.0);
+		else
+			say("first location of this connection sent (%u satellites used): simulation started", sats);
+	} else if (net && !net_said) {
+		say("network position sent again (approximate)");
 	}
+	if (net)
+		net_said = 1;
 	sent++;
 	last_sent = CFAbsoluteTimeGetCurrent();
+}
+
+/* Location Services on + Maps allowed while in use (what Settings does), on a background queue: the class methods
+ * wait for locationd. Selectors looked up at run time: absent ones are said, never called. */
+static void authorize(void)
+{
+	char args[1024] = "";
+	size_t n = sizeof(args) - 1;
+	sysctlbyname("kern.bootargs", args, &n, NULL, 0);
+	if (strstr(args, "davincigpsauth=0")) {
+		say("authorization: left alone (davincigpsauth=0)");
+		return;
+	}
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		Class C = [CLLocationManager class];
+		BOOL on = [CLLocationManager locationServicesEnabled];
+		SEL sen = NSSelectorFromString(@"setLocationServicesEnabled:");
+		if (!on && [C respondsToSelector:sen]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(C, sen, YES);
+			usleep(1500000);
+			say("location services: were off, switched on -> %s", [CLLocationManager locationServicesEnabled] ? "on" : "STILL OFF");
+		} else {
+			say("location services: %s%s", on ? "on" : "off", on ? "" : " (setLocationServicesEnabled: absent)");
+		}
+		NSString *bid = @"com.apple.Maps";
+		SEL sget = NSSelectorFromString(@"authorizationStatusForBundleIdentifier:");
+		SEL sset = NSSelectorFromString(@"setAuthorizationStatusByType:forBundleIdentifier:");
+		int before = -1, after = -1;
+		if ([C respondsToSelector:sget])
+			before = ((int (*)(id, SEL, NSString *))objc_msgSend)(C, sget, bid);
+		if (before != 3 && before != 4 && [C respondsToSelector:sset]) {
+			((void (*)(id, SEL, int, NSString *))objc_msgSend)(C, sset, 4, bid);	/* 4 = when in use */
+			usleep(1000000);
+			if ([C respondsToSelector:sget])
+				after = ((int (*)(id, SEL, NSString *))objc_msgSend)(C, sget, bid);
+			say("Maps (com.apple.Maps) authorization %d -> %d (4 = while in use)", before, after);
+		} else {
+			say("Maps (com.apple.Maps) authorization %d (3 always, 4 while in use)%s", before,
+			    [C respondsToSelector:sset] ? "" : "; setAuthorizationStatusByType:forBundleIdentifier: absent");
+		}
+	});
 }
 
 int main(int argc, char **argv)
@@ -169,6 +229,7 @@ int main(int argc, char **argv)
 		chmod(path, 0600);
 		say("gnss-ios gps2 up (pid %d, uid %d): listening on %s", (int)getpid(), (int)getuid(), path);
 		(void)proxy();		/* open the XPC at once: its lines prove the path before any fix */
+		authorize();
 		dispatch_source_t rd = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0,
 							      dispatch_get_main_queue());
 		dispatch_source_set_event_handler(rd, ^{

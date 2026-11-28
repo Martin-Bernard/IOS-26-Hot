@@ -10,5 +10,11 @@
 	<true/>
 	<key>com.apple.locationd.simulation</key>
 	<true/>
+	<key>com.apple.locationd.authorizeapplications</key>
+	<true/>
+	<key>com.apple.locationd.preauthorized</key>
+	<true/>
+	<key>com.apple.locationd.status</key>
+	<true/>
 </dict>
 </plist>

@@ -49,6 +49,7 @@
 #include "qrtr_mux.h"
 #include "board.h"
 #include "gnss.h"
+#include "heure.h"
 
 /* cmd-db aux levels (as in the GPU's arc votes) */
 /* Every cmd-db entry: name, RPMh slave (3 ARC, 4 VRM, 5 BCM), address. */
@@ -871,6 +872,7 @@ static void net_idle(void)
 	bridge_poll();
 	join_poll();
 	autojoin_poll();	/* v10w: DIAG, join from the keychain, DHCP of wland's own */
+	heure_poll();		/* heure1: the NTP time (heure.c thread) to gnss.c */
 	gnss_poll();		/* gps1: QMI LOC session, "GPS: " lines */
 }
 
@@ -992,7 +994,7 @@ static uint32_t line_key(const char *l)
 static int tee_keep(const char *l, unsigned lines)
 {
 	static const char *const keys[] = { "fail", "err", "fatal", "REFUSED", "mission", "ready", "join", "link", "DHCP",
-					     "] GPS: " };
+					     "] GPS: ", "] HEURE: " };
 	static const char *const bad[] = { "fail", "FAIL", "fatal", "REFUSED", "error", "timeout", "TIMEOUT", "wrong", "lost" };
 	static uint32_t seen_key[64];
 	static uint8_t seen_times[64];
@@ -1006,7 +1008,7 @@ static int tee_keep(const char *l, unsigned lines)
 				return 1;
 		return 0;
 	}
-	if (strstr(l, "] GPS: ")) {		/* gps1: own budget, so a chatty Wi-Fi minute does not hide them */
+	if (strstr(l, "] GPS: ") || strstr(l, "] HEURE: ")) {	/* gps1/heure1: own budget (a chatty Wi-Fi minute hides nothing) */
 		static unsigned gps_lines;
 		static time_t gps_minute;
 		time_t t = time(NULL);
@@ -1014,7 +1016,7 @@ static int tee_keep(const char *l, unsigned lines)
 			gps_minute = t / 60;
 			gps_lines = 0;
 		}
-		return gps_lines++ < 12;
+		return gps_lines++ < 16;
 	}
 	int wifi = strstr(l, "] WIFI ") != NULL || !strncmp(l, "WIFI ", 5), failure = 0;
 	for (unsigned i = 0; !wifi && i < sizeof(bad) / sizeof(bad[0]); i++)
@@ -1145,6 +1147,7 @@ static int auto_up(void)
 	if (cons_mode > 0)
 		cons_tee_start();
 	printf("wland auto: boot %ld, memory limit 2048 MB -> %d\n", (long)bt.tv_sec, mrc);
+	heure_start();		/* heure1: saved RTC offset now, then the time server once the network answers */
 	return up(0);
 }
 

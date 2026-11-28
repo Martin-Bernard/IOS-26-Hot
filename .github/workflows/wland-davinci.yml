@@ -5,7 +5,7 @@ name: wland-davinci
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-wifi, davinci-v10w, davinci-gps, davinci-wifiui]
+    branches: [davinci-wifi, davinci-v10w, davinci-gps, davinci-wifiui, davinci-gps2]
     paths:
       - "phone/wifi/**"
       - "phone/gnss-ios/**"
@@ -49,6 +49,12 @@ jobs:
           strings phone/wifi/out/wland-davinci | grep -F 'RPMh %s (%s) -> %d'
           strings phone/wifi/out/wland-davinci | grep -F '/private/var/local/bin/gnss-ios'
           strings phone/wifi/out/wland-davinci | grep -F 'WIFI UI: '
+          strings phone/wifi/out/wland-davinci | grep -F 'HEURE: '
+          strings phone/wifi/out/wland-davinci | grep -F 'RTC offset %.0f saved to %s'
+          strings phone/wifi/out/wland-davinci | grep -F '/private/var/local/heure.off'
+          strings phone/wifi/out/wland-davinci | grep -F 'XTRA: %zu bytes injected'
+          strings phone/wifi/out/wland-davinci | grep -F 'xtrapath1.izatcloud.net'
+          codesign -d --entitlements - phone/wifi/out/wland-davinci 2>&1 | grep -F 'com.apple.private.settime'
           shasum -a 256 phone/wifi/out/wland-davinci | tee phone/wifi/out/wland-davinci.sha256
 
       - name: Build gnss-ios (gps2 feeder of locationd)
@@ -57,6 +63,8 @@ jobs:
           file phone/gnss-ios/out/gnss-ios
           codesign -d --entitlements - phone/gnss-ios/out/gnss-ios 2>&1 | tee /tmp/gnss-ios-ents.txt
           grep -q 'com.apple.locationd.simulation' /tmp/gnss-ios-ents.txt
+          grep -q 'com.apple.locationd.authorizeapplications' /tmp/gnss-ios-ents.txt
+          strings phone/gnss-ios/out/gnss-ios | grep -F 'setAuthorizationStatusByType:forBundleIdentifier:'
           codesign -v phone/gnss-ios/out/gnss-ios
           otool -L phone/gnss-ios/out/gnss-ios
           strings phone/gnss-ios/out/gnss-ios | grep -F 'com.apple.locationd.simulation'
@@ -80,6 +88,13 @@ jobs:
           grep -q "WIFI UI: 'Maison' taken by the kernel station" /tmp/test-wifiui.log
           ! grep -iE 'a0a1a2a3|a0 a1 a2' /tmp/test-wifiui.log
 
+      - name: Host test of heure.c (heure1 SNTP answer checks, saved RTC offset, boot-arg)
+        run: |
+          cd phone/wifi
+          clang -O1 -Wall -Wextra -Werror -DHEURE_TEST -o /tmp/test-heure test-heure.c heure.c -lm
+          /tmp/test-heure | tee /tmp/test-heure.log
+          grep -q '^HEURE_TEST_OK$' /tmp/test-heure.log
+
       - name: Host test of gnss.c (gps1 QMI LOC client; fake modem, synthetic position)
         run: |
           cd phone/wifi
@@ -94,6 +109,8 @@ jobs:
           grep -q 'GPS: UTC time injected' /tmp/test-gnss.log
           grep -q 'GPS: network position injected' /tmp/test-gnss.log
           grep -q 'iOS 1 sent 0 dropped' /tmp/test-gnss.log
+          grep -q 'GPS: XTRA: 2500 bytes injected in 3 parts (msg 0x35) -> ok' /tmp/test-gnss.log
+          grep -q 'GPS: -> locationd: network position handed to iOS' /tmp/test-gnss.log
           ! grep -E '10\.12|20\.65|1007\.4|02039\.2|10\.31|20\.47|10\.3N|20\.5E' /tmp/test-gnss.log
 
       - uses: actions/upload-artifact@v4
