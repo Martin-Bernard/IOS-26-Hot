@@ -303,6 +303,8 @@ shm_init_ring(void)
 		adsp_log("shm: attached existing %s at frame %u (vol_q16=%u)",
 		    HOT_AUDIO_SHM_PATH, w, m->volume_q16);
 	}
+	/* son5: the file outlives reboots: a son5 HotAudio.driver sets the magic again on its first IO of this boot */
+	__atomic_store_n(&m->reserved[HOT_AUDIO_R_MAGIC], 0u, __ATOMIC_RELEASE);
 	g_shm = m;
 	return 0;
 }
@@ -822,12 +824,15 @@ run_daemon(bool is_auto, bool tone_only, unsigned tone_ms)
 			(void)adsp_fastrpc_attach_sensors();
 		}
 		/*
-		 * davinci step 2: one short speaker test, right after AVCS is ready. davincibeep=0 skips it;
-		 * davincibeepdb=N attenuates to -N dBFS (20..40, default 20 = peak 3277/32767); duration and level
-		 * are capped in adsp_q6_davinci_beep.
+		 * davinci step 2: one short speaker test, right after AVCS is ready. son5: OFF by default (it played at every
+		 * boot); played only if /var/local/adspd-beep exists or with the boot-arg davincibeep=1; davincibeep=0 still
+		 * skips it. davincibeepdb=N attenuates to -N dBFS (20..40, default 20 = peak 3277/32767); duration and level
+		 * are capped in adsp_q6_davinci_beep. Step 3 probes and configures the TFA9874 itself when step 2 is skipped.
 		 */
 		if (strstr(ba, "davincibeep=0") != NULL) {
 			adsp_log("davinci step 2 skipped (davincibeep=0)");
+		} else if (access("/var/local/adspd-beep", F_OK) != 0 && strstr(ba, "davincibeep=1") == NULL) {
+			adsp_log("davinci step 2 skipped: boot beep off by default (create /var/local/adspd-beep or boot-arg davincibeep=1 to play it)");
 		} else {
 			p = strstr(ba, "davincibeepdb=");
 			if (p != NULL) {

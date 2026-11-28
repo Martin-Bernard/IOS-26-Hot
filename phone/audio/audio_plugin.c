@@ -236,6 +236,7 @@ static Boolean inactive[OBJECT_LAST + 1];
 static Float32 volume = 1.0f;
 static UInt32 mic_source = MIC_SOURCE_1;
 static uint32_t mic_read_pos;
+static Float64 spk_next_sample = -1.0; /* son5: expected mOutputTime.mSampleTime of the next Speaker WriteMix */
 
 static void
 say(const char *format, ...)
@@ -1070,6 +1071,7 @@ start_io(__unused AudioServerPlugInDriverRef drv, AudioObjectID object, __unused
 		d->periods = 0;
 		if (d->object == OBJECT_SPEAKER) {
 			written = refused = 0;
+			spk_next_sample = -1.0;
 			s = ensure_shm();
 			if (s != NULL) {
 				__atomic_store_n(&s->speaker_running, 1u, __ATOMIC_RELEASE);
@@ -1160,13 +1162,16 @@ begin_end_io_operation(__unused AudioServerPlugInDriverRef drv, __unused AudioOb
 /* ---- Taptic Engine actuator (/dev/hakios-haptic -> AW8697 LRA) ---- */
 
 static int haptic = -1;
+static int haptic_errno;
 static unsigned haptic_open_tries;
 static unsigned haptic_said;
 
 static void
 actuator_write(const int16_t *samples, UInt32 frames)
 {
+	struct hot_audio_shm *s;
 	int peak = 0;
+	bool wrote = false;
 
 	for (UInt32 i = 0; i < frames; i++) {
 		int v = samples[i] < 0 ? -samples[i] : samples[i];
@@ -1175,20 +1180,69 @@ actuator_write(const int16_t *samples, UInt32 frames)
 	if (haptic < 0 && haptic_open_tries < 16) {
 		haptic_open_tries++;
 		haptic = open("/dev/hakios-haptic", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+		if (haptic < 0) {
+			haptic_errno = errno;
+		}
 	}
 	if (haptic >= 0) {
-		(void)write(haptic, samples, (size_t)frames * 2);
+		ssize_t n = write(haptic, samples, (size_t)frames * 2);
+		wrote = n > 0;
+		if (n < 0) {
+			haptic_errno = errno;
+		}
 	}
 	if (peak > 0 && haptic_said < 12) {
 		haptic_said++;
 		say("hot: audio: actuator %u frames, peak %d/32768%s\n", (unsigned)frames, peak,
 		    haptic >= 0 ? "" : " (no /dev/hakios-haptic)");
 	}
+	/* son5: hand the event to adspd through the ring (it forwards it when this process cannot write the node) */
+	s = ensure_shm();
+	if (s != NULL) {
+		__atomic_store_n(&s->reserved[HOT_AUDIO_R_MAGIC], HOT_AUDIO_STATS_MAGIC, __ATOMIC_RELAXED);
+		__atomic_store_n(&s->reserved[HOT_AUDIO_R_ACT_STATE], (wrote ? HOT_AUDIO_ACT_FD_OK : 0u) |
+		    ((uint32_t)haptic_errno & 0xffu) << 16 | (uint32_t)(peak > 0xffff ? 0xffff : peak), __ATOMIC_RELEASE);
+		if (peak > 0) {
+			__atomic_fetch_add(&s->reserved[HOT_AUDIO_R_ACT_EVENTS], 1u, __ATOMIC_RELEASE);
+		}
+	}
+}
+
+/* son5: Speaker telemetry for adspd (HAL buffer size and IO cycle discontinuities = overloads) */
+static void
+speaker_stats(const AudioServerPlugInIOCycleInfo *cycle, UInt32 frames)
+{
+	struct hot_audio_shm *s = ensure_shm();
+	uint32_t fr, mx;
+
+	if (s == NULL) {
+		return;
+	}
+	__atomic_store_n(&s->reserved[HOT_AUDIO_R_MAGIC], HOT_AUDIO_STATS_MAGIC, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&s->reserved[HOT_AUDIO_R_SPK_CALLS], 1u, __ATOMIC_RELAXED);
+	fr = frames > 0xffffu ? 0xffffu : (uint32_t)frames;
+	mx = __atomic_load_n(&s->reserved[HOT_AUDIO_R_SPK_FRAMES], __ATOMIC_RELAXED) >> 16;
+	if (fr > mx) {
+		mx = fr;
+	}
+	__atomic_store_n(&s->reserved[HOT_AUDIO_R_SPK_FRAMES], mx << 16 | fr, __ATOMIC_RELAXED);
+	if (cycle != NULL) {
+		Float64 t = cycle->mOutputTime.mSampleTime;
+		if (spk_next_sample >= 0.0 && (t > spk_next_sample + 0.5 || t < spk_next_sample - 0.5)) {
+			Float64 d = t > spk_next_sample ? t - spk_next_sample : spk_next_sample - t;
+			uint32_t add = d > 1000000.0 ? 1000000u : (uint32_t)d;
+			uint32_t old = __atomic_load_n(&s->reserved[HOT_AUDIO_R_SPK_GAP_FRAMES], __ATOMIC_RELAXED);
+			__atomic_fetch_add(&s->reserved[HOT_AUDIO_R_SPK_GAPS], 1u, __ATOMIC_RELAXED);
+			__atomic_store_n(&s->reserved[HOT_AUDIO_R_SPK_GAP_FRAMES],
+			    old > 0xffffffffu - add ? 0xffffffffu : old + add, __ATOMIC_RELAXED);
+		}
+		spk_next_sample = t + (Float64)frames;
+	}
 }
 
 static OSStatus
 do_io_operation(__unused AudioServerPlugInDriverRef drv, __unused AudioObjectID object, AudioObjectID stream,
-    __unused UInt32 client, UInt32 operation, UInt32 frames, __unused const AudioServerPlugInIOCycleInfo *cycle,
+    __unused UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle,
     void *buffer, __unused void *secondary)
 {
 	const struct device *d = device_of(stream);
@@ -1206,6 +1260,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef drv, __unused AudioObjectID 
 		int fd = ensure_sink_fd();
 
 		shm_write_speaker(buffer, frames);
+		speaker_stats(cycle, frames);
 		if (fd < 0 || write(fd, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {
 			refused += frames;
 		}

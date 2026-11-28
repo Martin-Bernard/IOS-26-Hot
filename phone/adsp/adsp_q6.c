@@ -626,6 +626,122 @@ q6_send_period_write(uint32_t idx)
 static int32_t  hot_ceiling = 5827; /* -15 dBFS */
 static int32_t  hot_peak;
 static uint64_t hot_frames_ios;
+
+/*
+ * son5: jitter buffer between HotAudio.driver and the 8 x 20 ms ASM queue. son3/son4 took whatever the ring held at
+ * each WRITE_DONE and padded the rest of the 20 ms period with zeros: with no cushion, every late HAL cycle became a
+ * hole (121 "underruns" for 12.9 s of iOS sound in son4, ~19 % of the periods, as regular in 5 journals). Now:
+ *  - nothing is taken until the ring holds jb_target frames (adaptive: largest HAL write + 40 ms, 60..200 ms, or
+ *    /var/local/adspd-buffer-ms; 0 there = son4 behaviour), then full periods only;
+ *  - ring short while iOS still writes = one silent period WITHOUT consuming, back to buffering (counted "underruns");
+ *  - iOS quiet for jb_idle_ms (end of a sound): the tail is played out, padded (counted "tails", not underruns);
+ *  - more than jb_target + 200 ms queued (clock drift, bursts): oldest frames dropped down to jb_target ("trims").
+ */
+#define JB_MIN_FRAMES     2880u   /* 60 ms */
+#define JB_MAX_FRAMES     9600u   /* 200 ms */
+#define JB_SLACK_FRAMES   1920u   /* 40 ms above the largest HAL write */
+#define JB_TRIM_FRAMES    9600u   /* 200 ms above the target before dropping */
+static bool     jb_off, jb_playing, jb_fixed;
+static uint32_t jb_target = 3840u;
+static uint32_t jb_last_w, jb_chunk_max, jb_level_min = 0xffffffffu, jb_level_max;
+static uint64_t jb_last_w_ms, jb_gap_max_ms, jb_starved, jb_refills, jb_tails, jb_trims, jb_trim_frames, jb_old_partial;
+/* producer rate per burst of iOS writes, measured against now_ms (the ASM queue drains at the ADSP 48 kHz clock) */
+static uint64_t jb_burst_t0, jb_burst_t1, jb_best_ms, jb_best_rate;
+static uint32_t jb_burst_w0, jb_burst_w1;
+static uint32_t jb_r0[7];        /* plugin counters at step 3 start */
+static int      jb_haptic_fd = -1;
+static uint32_t jb_act_seen, jb_act_forwarded, jb_act_peak_max;
+static uint64_t jb_guard_max_ms;
+
+static uint32_t
+jb_idle_ms(void)
+{
+	/* two of the largest HAL writes (at 48 kHz) + 100 ms without a new frame = iOS stopped writing */
+	return 100u + 2u * (jb_chunk_max * 1000u / HAKIOS_AUDIO_RATE);
+}
+
+static void
+jb_observe(uint64_t cur)
+{
+	uint32_t w, d;
+
+	if (g_shm == NULL) {
+		return;
+	}
+	w = __atomic_load_n(&g_shm->write_frames, __ATOMIC_ACQUIRE);
+	d = w - jb_last_w;
+	if (d == 0) {
+		return;
+	}
+	if (d <= HOT_AUDIO_RING_FRAMES) {
+		uint64_t gap = cur - jb_last_w_ms;
+		if (gap > 500u || jb_burst_t0 == 0) {
+			/* new burst: close the previous one (rate over its writes after the first) */
+			if (jb_burst_t1 > jb_burst_t0 + 500u && jb_burst_t1 - jb_burst_t0 > jb_best_ms) {
+				jb_best_ms = jb_burst_t1 - jb_burst_t0;
+				jb_best_rate = (uint64_t)(jb_burst_w1 - jb_burst_w0) * 1000u / jb_best_ms;
+			}
+			jb_burst_t0 = jb_burst_t1 = cur;
+			jb_burst_w0 = jb_burst_w1 = w;
+		} else {
+			if (gap > jb_gap_max_ms) {
+				jb_gap_max_ms = gap;
+			}
+			if (d > jb_chunk_max) {
+				jb_chunk_max = d;
+				if (!jb_fixed) {
+					uint32_t t = jb_chunk_max + JB_SLACK_FRAMES;
+					jb_target = t < JB_MIN_FRAMES ? JB_MIN_FRAMES : (t > JB_MAX_FRAMES ? JB_MAX_FRAMES : t);
+				}
+			}
+			jb_burst_t1 = cur;
+			jb_burst_w1 = w;
+		}
+	}
+	jb_last_w = w;
+	jb_last_w_ms = cur;
+}
+
+/* son5: Actuator events of a son5 HotAudio.driver that cannot write /dev/hakios-haptic itself (sandbox) -> kernel */
+static void
+jb_haptic_forward(void)
+{
+	static int16_t blk[240]; /* 5 ms at 48 kHz */
+	uint32_t ev, st, peak;
+
+	if (g_shm == NULL || __atomic_load_n(&g_shm->reserved[HOT_AUDIO_R_MAGIC], __ATOMIC_ACQUIRE) != HOT_AUDIO_STATS_MAGIC) {
+		return;
+	}
+	ev = __atomic_load_n(&g_shm->reserved[HOT_AUDIO_R_ACT_EVENTS], __ATOMIC_ACQUIRE);
+	if (ev == jb_act_seen) {
+		return;
+	}
+	jb_act_seen = ev;
+	st = __atomic_load_n(&g_shm->reserved[HOT_AUDIO_R_ACT_STATE], __ATOMIC_ACQUIRE);
+	peak = st & 0xffffu;
+	if (peak > jb_act_peak_max) {
+		jb_act_peak_max = peak;
+	}
+	if ((st & HOT_AUDIO_ACT_FD_OK) != 0 || peak == 0) {
+		return; /* the plugin drove the vibrator itself */
+	}
+	if (jb_haptic_fd < 0) {
+		jb_haptic_fd = open("/dev/hakios-haptic", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+		if (jb_haptic_fd < 0) {
+			return;
+		}
+	}
+	for (unsigned i = 0; i < 240u; i++) {
+		blk[i] = (int16_t)((i & 1u) ? -(int32_t)(peak > 32767u ? 32767u : peak) : (int32_t)(peak > 32767u ? 32767u : peak));
+	}
+	if (write(jb_haptic_fd, blk, sizeof(blk)) > 0) {
+		jb_act_forwarded++;
+		if (jb_act_forwarded <= 12u) {
+			adsp_log_level(2, "davinci haptics: iOS Actuator event -> /dev/hakios-haptic via adspd (#%u, peak %u, plugin open errno %u)",
+			    jb_act_forwarded, peak, (st >> 16) & 0xffu);
+		}
+	}
+}
 #endif
 
 static bool
@@ -691,10 +807,66 @@ fill_period_pcm(int16_t *dst_stereo, uint32_t frames)
 		__atomic_store_n(&g_shm->read_frames, r, __ATOMIC_RELEASE);
 		avail = 0;
 	}
+#ifdef ADSPD_BOARD_DAVINCI
+	uint32_t take;
+	if (avail > 0 && avail < frames && (jb_off || jb_playing)) {
+		jb_old_partial++; /* what son4 counted as an underrun */
+	}
+	if (jb_off) {
+		take = avail < frames ? avail : frames;
+		if (take < frames && avail > 0) {
+			g_status.underruns++;
+		}
+	} else {
+		uint64_t cur = now_ms();
+		bool idle;
+
+		jb_observe(cur);
+		idle = jb_last_w_ms == 0 || cur - jb_last_w_ms >= jb_idle_ms();
+		if (!jb_playing) {
+			if (avail >= jb_target || (avail > 0 && idle)) {
+				jb_playing = true;
+				jb_refills++;
+			} else {
+				memset(dst_stereo, 0, (size_t)frames * HAKIOS_AUDIO_FRAME);
+				return false;
+			}
+		}
+		if (avail > jb_target + JB_TRIM_FRAMES) {
+			uint32_t drop = avail - jb_target;
+			r += drop;
+			avail -= drop;
+			jb_trims++;
+			jb_trim_frames += drop;
+		}
+		if (avail >= frames) {
+			take = frames;
+			if (avail < jb_level_min) jb_level_min = avail;
+			if (avail > jb_level_max) jb_level_max = avail;
+		} else if (idle) {
+			take = avail; /* end of a sound: play the tail out */
+			if (avail > 0) {
+				jb_tails++;
+			}
+			jb_playing = false;
+		} else {
+			/* starved while iOS still writes: one silent period, nothing consumed, cushion rebuilt */
+			jb_starved++;
+			g_status.underruns++;
+			jb_playing = false;
+			if (r != __atomic_load_n(&g_shm->read_frames, __ATOMIC_RELAXED)) {
+				__atomic_store_n(&g_shm->read_frames, r, __ATOMIC_RELEASE);
+			}
+			memset(dst_stereo, 0, (size_t)frames * HAKIOS_AUDIO_FRAME);
+			return false;
+		}
+	}
+#else
 	uint32_t take = avail < frames ? avail : frames;
 	if (take < frames && avail > 0) {
 		g_status.underruns++;
 	}
+#endif
 
 	for (uint32_t i = 0; i < take; i++) {
 		uint32_t idx = ((r + i) & mask) * 2u;
@@ -1726,6 +1898,37 @@ adsp_q6_davinci_hot_start(unsigned ceiling_db)
 		/* start from "now": do not play what HotAudio queued before the stream existed */
 		uint32_t w = __atomic_load_n(&g_shm->write_frames, __ATOMIC_ACQUIRE);
 		__atomic_store_n(&g_shm->read_frames, w, __ATOMIC_RELEASE);
+		jb_last_w = w;
+		for (unsigned i = 0; i < 7u; i++) {
+			jb_r0[i] = __atomic_load_n(&g_shm->reserved[i], __ATOMIC_ACQUIRE);
+		}
+		jb_act_seen = jb_r0[HOT_AUDIO_R_ACT_EVENTS];
+	}
+	{
+		/* son5: /var/local/adspd-buffer-ms = fixed cushion (20..400 ms), 0 = son4 behaviour (no cushion) */
+		char t[16] = "";
+		int fd = open("/var/local/adspd-buffer-ms", O_RDONLY | O_CLOEXEC);
+		if (fd >= 0) {
+			ssize_t n = read(fd, t, sizeof(t) - 1);
+			close(fd);
+			if (n > 0) {
+				unsigned ms;
+				t[n] = '\0';
+				ms = (unsigned)strtoul(t, NULL, 10);
+				if (ms == 0u) {
+					jb_off = true;
+				} else {
+					if (ms < 20u) ms = 20u;
+					if (ms > 400u) ms = 400u;
+					jb_fixed = true;
+					jb_target = ms * (HAKIOS_AUDIO_RATE / 1000u);
+				}
+			}
+		}
+		adsp_log_level(2, "davinci step 3: jitter buffer %s (target %u ms%s, tail after %u ms quiet, trim above +%u ms)",
+		    jb_off ? "OFF (/var/local/adspd-buffer-ms = 0: son4 behaviour)" : "on",
+		    jb_target * 1000u / HAKIOS_AUDIO_RATE, jb_fixed ? ", fixed by /var/local/adspd-buffer-ms" :
+		    ", adaptive: largest HAL write + 40 ms, 60..200 ms", jb_idle_ms(), JB_TRIM_FRAMES * 1000u / HAKIOS_AUDIO_RATE);
 	}
 	hot_frames_ios = 0;
 	hot_peak = 0;
@@ -1759,13 +1962,20 @@ adsp_q6_davinci_hot_service(void)
 	}
 	adsp_q6_tick();
 	cur = now_ms();
+	jb_observe(cur);
+	jb_haptic_forward();
 	if (g_status.amp_enabled) {
 		if (cur - hot_last_guard >= 250u) {
+			uint64_t g0;
 			hot_last_guard = cur;
+			g0 = now_ms();
 			if (davinci_amp_guard("hot") != 0) {
 				g_status.amp_enabled = false;
 				hot_amp_allowed = false;
 				adsp_log_level(2, "davinci step 3: TFA9874 alarm: amplifier off for the rest of this boot");
+			}
+			if (now_ms() - g0 > jb_guard_max_ms) {
+				jb_guard_max_ms = now_ms() - g0;
 			}
 		}
 		if (g_status.amp_enabled && cur - hot_amp_on_since > DAVINCI_HOT_AMP_MAX_MS) {
@@ -1793,6 +2003,46 @@ adsp_q6_davinci_hot_report(void)
 	    g_shm != NULL ? __atomic_load_n(&g_shm->write_frames, __ATOMIC_ACQUIRE) : 0u,
 	    g_shm != NULL ? __atomic_load_n(&g_shm->speaker_running, __ATOMIC_ACQUIRE) : 0u,
 	    g_shm != NULL ? __atomic_load_n(&g_shm->volume_q16, __ATOMIC_ACQUIRE) : 0u);
+	/* son5: jitter buffer, producer (HAL) timing and plugin telemetry */
+	{
+		uint64_t best_ms = jb_best_ms, best_rate = jb_best_rate;
+		uint32_t rr[7] = { 0 };
+		bool p5 = false;
+
+		if (jb_burst_t1 > jb_burst_t0 + 500u && jb_burst_t1 - jb_burst_t0 > best_ms) {
+			best_ms = jb_burst_t1 - jb_burst_t0;
+			best_rate = (uint64_t)(jb_burst_w1 - jb_burst_w0) * 1000u / best_ms;
+		}
+		if (g_shm != NULL) {
+			for (unsigned i = 0; i < 7u; i++) {
+				rr[i] = __atomic_load_n(&g_shm->reserved[i], __ATOMIC_ACQUIRE);
+			}
+			p5 = rr[HOT_AUDIO_R_MAGIC] == HOT_AUDIO_STATS_MAGIC;
+		}
+		adsp_log_level(2, "davinci step 3 buffer: %s target %u ms, underruns %llu (iOS writing, ring empty), refills %llu, "
+		    "tails %llu, trims %llu (%llu frames), level %u..%u ms, son4-style partial periods %llu; HAL writes: largest %u frames, "
+		    "longest gap %llu ms, producer %llu frames/s over %llu ms (ADSP clock 48000); amp guard max %llu ms",
+		    jb_off ? "OFF" : "on", jb_target * 1000u / HAKIOS_AUDIO_RATE, (unsigned long long)jb_starved,
+		    (unsigned long long)jb_refills, (unsigned long long)jb_tails, (unsigned long long)jb_trims,
+		    (unsigned long long)jb_trim_frames, jb_level_min == 0xffffffffu ? 0u : jb_level_min * 1000u / HAKIOS_AUDIO_RATE,
+		    jb_level_max * 1000u / HAKIOS_AUDIO_RATE, (unsigned long long)jb_old_partial, jb_chunk_max,
+		    (unsigned long long)jb_gap_max_ms, (unsigned long long)best_rate, (unsigned long long)best_ms,
+		    (unsigned long long)jb_guard_max_ms);
+		if (p5) {
+			adsp_log_level(2, "davinci step 3 plugin: HotAudio son5 telemetry: Speaker WriteMix %u calls, frames last %u max %u, "
+			    "HAL cycle discontinuities %u (%u frames); Actuator events %u, last peak %u, max peak %u, plugin writes "
+			    "/dev/hakios-haptic %s (errno %u), forwarded by adspd %u",
+			    rr[HOT_AUDIO_R_SPK_CALLS] - jb_r0[HOT_AUDIO_R_SPK_CALLS], rr[HOT_AUDIO_R_SPK_FRAMES] & 0xffffu,
+			    rr[HOT_AUDIO_R_SPK_FRAMES] >> 16, rr[HOT_AUDIO_R_SPK_GAPS] - jb_r0[HOT_AUDIO_R_SPK_GAPS],
+			    rr[HOT_AUDIO_R_SPK_GAP_FRAMES] - jb_r0[HOT_AUDIO_R_SPK_GAP_FRAMES],
+			    rr[HOT_AUDIO_R_ACT_EVENTS] - jb_r0[HOT_AUDIO_R_ACT_EVENTS], rr[HOT_AUDIO_R_ACT_STATE] & 0xffffu,
+			    jb_act_peak_max, (rr[HOT_AUDIO_R_ACT_STATE] & HOT_AUDIO_ACT_FD_OK) ? "yes" : "no",
+			    (rr[HOT_AUDIO_R_ACT_STATE] >> 16) & 0xffu, jb_act_forwarded);
+		} else {
+			adsp_log_level(2, "davinci step 3 plugin: no son5 telemetry (HotAudio.driver before son5, or no Speaker/Actuator IO "
+			    "since adspd started)");
+		}
+	}
 	hot_peak = 0;
 }
 #endif

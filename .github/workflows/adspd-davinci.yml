@@ -5,10 +5,10 @@ name: adspd-davinci
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-son]
+    branches: [davinci-son, davinci-son5]
     paths:
       - "phone/adsp/**"
-      - "phone/audio/hot_audio.h"
+      - "phone/audio/**"
       - ".github/workflows/adspd-davinci.yml"
 
 concurrency:
@@ -54,7 +54,25 @@ jobs:
           strings phone/adsp/out/adspd-davinci | grep -F 'OTPOK=%u'
           strings phone/adsp/out/adspd-davinci | grep -F 'battery safeguard enabled'
           strings phone/adsp/out/adspd-davinci | grep -F 'speaker_running %u'
+          strings phone/adsp/out/adspd-davinci | grep -F 'davinci step 3 buffer:'
+          strings phone/adsp/out/adspd-davinci | grep -F 'davinci step 3: jitter buffer %s'
+          strings phone/adsp/out/adspd-davinci | grep -F '/var/local/adspd-buffer-ms'
+          strings phone/adsp/out/adspd-davinci | grep -F '/var/local/adspd-beep'
+          strings phone/adsp/out/adspd-davinci | grep -F 'boot beep off by default'
+          strings phone/adsp/out/adspd-davinci | grep -F 'davinci step 3 plugin: HotAudio son5 telemetry'
+          strings phone/adsp/out/adspd-davinci | grep -F 'davinci haptics: iOS Actuator event'
           shasum -a 256 phone/adsp/out/adspd-davinci | tee phone/adsp/out/adspd-davinci.sha256
+
+      - name: Build HotAudio.driver (son5 telemetry + haptic hand-off)
+        run: |
+          sh phone/audio/build.sh 2>&1 | tee hotaudio-build.log
+          if grep -F 'warning:' hotaudio-build.log; then echo "HotAudio.driver: compiler warnings"; exit 1; fi
+          file phone/audio/out/HotAudio.driver/HotAudio
+          codesign -dv phone/audio/out/HotAudio.driver 2>&1 | head -5
+          strings phone/audio/out/HotAudio.driver/HotAudio | grep -F '/dev/hakios-haptic'
+          strings phone/audio/out/HotAudio.driver/HotAudio | grep -F '/tmp/hot-audio.shm'
+          nm phone/audio/out/HotAudio.driver/HotAudio | grep -F 'HotAudio_Create'
+          cd phone/audio/out && find HotAudio.driver -type f | sort | xargs shasum -a 256 | tee HotAudio.driver.sha256
 
       - uses: actions/upload-artifact@v4
         with:
@@ -62,4 +80,12 @@ jobs:
           path: |
             phone/adsp/out/adspd-davinci
             phone/adsp/out/adspd-davinci.sha256
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HotAudio.driver
+          path: |
+            phone/audio/out/HotAudio.driver
+            phone/audio/out/HotAudio.driver.sha256
           if-no-files-found: error
