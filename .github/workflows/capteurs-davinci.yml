@@ -37,6 +37,7 @@ jobs:
 
       - name: Build sensord
         run: |
+          set -o pipefail
           sh phone/sensors/build-davinci.sh 2>&1 | tee sensord-build.log
           if grep -q 'warning:' sensord-build.log; then echo "sensord: compiler warnings"; fi
           file phone/sensors/out/sensord
@@ -49,6 +50,7 @@ jobs:
 
       - name: Build adspd-davinci (with QRTR relay)
         run: |
+          set -o pipefail
           sh phone/adsp/build-davinci.sh 2>&1 | tee adspd-build.log
           file phone/adsp/out/adspd-davinci
           strings phone/adsp/out/adspd-davinci | grep -F 'INIT_ATTACH_SNS'

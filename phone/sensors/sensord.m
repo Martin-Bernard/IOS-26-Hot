@@ -786,10 +786,8 @@ open_application(const char *bid)
 			opts = [(Class<SensFBS>)O optionsWithDictionary:@{ @"__UnlockDevice": @YES, @"__ActivateSuspended": @NO }];
 		}
 		if (svc && [svc respondsToSelector:@selector(openApplication:withOptions:completion:)]) {
-			char bidc[128];
-			snprintf(bidc, sizeof(bidc), "%s", bid);
 			[svc openApplication:b withOptions:opts completion:^(id proc, NSError *err) {
-				slog(2, "test: FBSOpenApplicationService %s -> %s", bidc, err ? [[err description] UTF8String] : "OPENED");
+				slog(2, "test: FBSOpenApplicationService %s -> %s", b.UTF8String, err ? [[err description] UTF8String] : "OPENED");
 			}];
 			return;
 		}
