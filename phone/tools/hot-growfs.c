@@ -21,14 +21,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/disk.h>
-#include <sys/fsctl.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <time.h>
 #include <unistd.h>
 
+/* <sys/fsctl.h> and <sys/disk.h> are not in both SDKs (macOS lacks the first, iOS the second) */
+int fsctl(const char *, unsigned long, void *, unsigned int);
+#define DKIOCGETBLOCKSIZE       _IOR('d', 24, uint32_t)    /* sys/disk.h */
+#define DKIOCGETBLOCKCOUNT      _IOR('d', 25, uint64_t)
 #define HFSIOC_RESIZE_PROGRESS  _IOR('h', 1, u_int32_t)   /* hfs/core/hfs_fsctl.h */
 #define HFSIOC_RESIZE_VOLUME    _IOW('h', 2, u_int64_t)
 

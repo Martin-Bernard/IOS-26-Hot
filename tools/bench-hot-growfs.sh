@@ -20,8 +20,8 @@ DEV=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage v.img | awk 'NR==1{
 MP=$(mount | awk -v d="$DEV" '$1 == d {print $3}')
 [ -n "$MP" ] || { mount; echo "ECHEC: volume not mounted"; exit 1; }
 mount | grep "$DEV"
-dd if=/dev/urandom of="$MP/data.bin" bs=1048576 count=64 2>/dev/null
-S0=$(shasum -a 256 "$MP/data.bin" | cut -d' ' -f1)
+sudo dd if=/dev/urandom of="$MP/data.bin" bs=1048576 count=64 2>/dev/null
+S0=$(sudo shasum -a 256 "$MP/data.bin" | cut -d' ' -f1)
 df -k "$MP"
 echo "== 1. past the device, no clamp: HFS must refuse (ENOSPC)"
 set +e; sudo HOT_GROWFS_NOCLAMP=1 HOT_GROWFS_NOCONSOLE=1 ./hot-growfs 2000000000 "$MP"; r=$?; set -e
@@ -36,9 +36,9 @@ echo "volume $GOT bytes, expected $WANT"
 echo "== 3. idempotent"
 sudo HOT_GROWFS_NOCONSOLE=1 ./hot-growfs 64000000000 "$MP" | tee again.txt
 grep -q 'already grown' again.txt || { echo "ECHEC: second run not a no-op"; exit 1; }
-dd if=/dev/urandom of="$MP/after.bin" bs=1048576 count=600 2>/dev/null   # uses the added space
+sudo dd if=/dev/urandom of="$MP/after.bin" bs=1048576 count=600 2>/dev/null   # uses the added space
 sync
-[ "$(shasum -a 256 "$MP/data.bin" | cut -d' ' -f1)" = "$S0" ] || { echo "ECHEC: data changed"; exit 1; }
+[ "$(sudo shasum -a 256 "$MP/data.bin" | cut -d' ' -f1)" = "$S0" ] || { echo "ECHEC: data changed"; exit 1; }
 df -k "$MP"
 hdiutil detach "$DEV"
 DEV=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage v.img | awk 'NR==1{print $1}')
