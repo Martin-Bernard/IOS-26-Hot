@@ -31,9 +31,16 @@ print(f'{p}: signature {dsz} -> {new} o (SuperBlob {real} o), file {len(b)} -> {
 EOF
 }
 cc -o out/v/a-ld                           ; cp out/v/a-ld out/v/b-ld-cs ; codesign -f -s - out/v/b-ld-cs
+# smaller codesign reservation, if this codesign knows the option
+cp out/v/a-ld out/v/e-ld-ss-cs; codesign -f -s - --signature-size 1024 out/v/e-ld-ss-cs 2>&1 || rm -f out/v/e-ld-ss-cs
+# __TEXT layout probes: header padding, older deployment target, trivial program
+cc -Wl,-headerpad,0x40 -o out/v/f-hp; cp out/v/f-hp out/v/g-hp-cs; codesign -f -s - out/v/g-hp-cs
+CL="$(xcrun -f clang) -arch arm64 -isysroot $(xcrun --sdk iphoneos --show-sdk-path)"
+$CL -miphoneos-version-min=12.0 $CFLAGS -o out/v/h-ios12 btd.c 2>&1 && { cp out/v/h-ios12 out/v/i-ios12-cs; codesign -f -s - out/v/i-ios12-cs; } || true
+printf 'int main(void){return 0;}\n' > out/t.c; $CL -miphoneos-version-min=16.0 -Oz -o out/v/z-trivial out/t.c
 cc -Wl,-ld_classic -o out/v/c-classic 2>/dev/null || true
 [ -f out/v/c-classic ] && { cp out/v/c-classic out/v/d-classic-cs; codesign -f -s - out/v/d-classic-cs; }
-for v in b-ld-cs d-classic-cs; do [ -f out/v/$v ] && { cp out/v/$v out/v/$v-trim; trim out/v/$v-trim; }; done
+for v in b-ld-cs d-classic-cs g-hp-cs i-ios12-cs; do [ -f out/v/$v ] && { cp out/v/$v out/v/$v-trim; trim out/v/$v-trim; }; done
 best=
 for f in out/v/*; do
   sz=$(stat -f %z "$f"); ok=no; codesign -v "$f" 2>/dev/null && ok=yes
