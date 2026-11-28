@@ -1,0 +1,104 @@
+name: ssh-davinci
+
+# davinci (Mi 9T, 0195 usb): only the SSH shell tools of userland.yml (same recipes, same ios-cc):
+# dash (/bin/sh), dropbearmulti (root, public key only) and toybox, for the cust partition.
+# USB networking itself (CDC-NCM, 192.168.7.2, TCP 2223 file server) is in the kernel (xnu.yml).
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ssh-davinci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode and Homebrew tools
+        run: |
+          DEV_DIR=$(xcode-select -p 2>/dev/null || true)
+          if [ -z "$DEV_DIR" ] || [ ! -d "$DEV_DIR" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=/Applications/Xcode.app
+            sudo xcode-select -s "$XC"
+            DEV_DIR="$XC/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          brew install gnu-sed autoconf automake
+          chmod +x work/userland/bin/ios-cc
+
+      - name: Build dash + dropbearmulti + toybox (recipes of userland.yml)
+        run: |
+          set -e
+          mkdir -p work/userland/stage work/userland/src
+          CC_IOS="$PWD/work/userland/bin/ios-cc"
+          (
+            set -e
+            git clone --depth 1 --branch v0.5.12 https://git.kernel.org/pub/scm/utils/dash/dash.git work/userland/src/dash-0.5.12
+            cd work/userland/src/dash-0.5.12
+            ./autogen.sh
+            CC="$CC_IOS" CC_FOR_BUILD=/usr/bin/clang ac_cv_func_strchrnul=no ac_cv_func_stat64=no ac_cv_func_open64=no \
+              ./configure --host=aarch64-apple-darwin
+            make -j4
+            strip -x src/dash
+            codesign -f -s - src/dash
+            cp src/dash ../../stage/dash
+          )
+          (
+            set -e
+            curl -sfL https://github.com/mkj/dropbear/archive/refs/tags/DROPBEAR_2024.86.tar.gz | tar xzf - -C work/userland/src
+            cd work/userland/src/dropbear-DROPBEAR_2024.86
+            cat > localoptions.h <<'EOF'
+          #define DROPBEAR_SVR_PASSWORD_AUTH 0
+          #define DROPBEAR_SVR_PAM_AUTH 0
+          #define DROPBEAR_SVR_PUBKEY_AUTH 1
+          #define DROPBEAR_SVR_MULTIUSER 0
+          #define DROPBEAR_PATH_SSH_PROGRAM "/var/local/bin/dbclient"
+          #define DEFAULT_PATH "/var/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          EOF
+            python3 - <<'PY'
+          cs = open("src/common-session.c").read()
+          cs = cs.replace("#if !DROPBEAR_SVR_MULTIUSER", "#if 0 /* IOSONPIXEL_SINGLE_ROOT */")
+          open("src/common-session.c", "w").write(cs)
+          sa = open("src/svr-auth.c").read()
+          sa = sa.replace("setusershell();", "goto goodshell; setusershell();")
+          open("src/svr-auth.c", "w").write(sa)
+          PY
+            autoconf && autoheader
+            CC="$CC_IOS" ac_cv_func_strchrnul=no ac_cv_func_getpass=yes ac_cv_func_utmpname=no ac_cv_func_utmpxname=no \
+              ./configure --host=aarch64-apple-darwin --disable-zlib --disable-syslog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx --disable-pututline --disable-pututxline --disable-lastlog
+            make -j4 PROGRAMS="dropbear dbclient dropbearkey scp" MULTI=1
+            strip -x dropbearmulti
+            codesign -f -s - dropbearmulti
+            cp dropbearmulti ../../stage/dropbearmulti
+          )
+          (
+            set -e
+            curl -sfL https://github.com/landley/toybox/archive/refs/tags/0.8.11.tar.gz | tar xzf - -C work/userland/src
+            cd work/userland/src/toybox-0.8.11
+            python3 - <<'PY'
+          s = open("lib/portability.c").read()
+          s = s.replace("#if defined(__APPLE__)\n#include <sys/disk.h>", "#if 0 && defined(__APPLE__)\n#include <sys/disk.h>")
+          open("lib/portability.c", "w").write(s)
+          PY
+            export PATH="/opt/homebrew/opt/gnu-sed/libexec/gnubin:$PATH"
+            HOSTCC=/usr/bin/clang CC="$CC_IOS" make macos_defconfig
+            HOSTCC=/usr/bin/clang CC="$CC_IOS" NOSTRIP=1 make -j4 toybox
+            strip -x toybox
+            codesign -f -s - toybox
+            cp toybox ../../stage/toybox
+          ) || echo "WARN: toybox build failed (optional)"
+          cd work/userland/stage
+          file dash dropbearmulti toybox 2>/dev/null || file dash dropbearmulti
+          shasum -a 256 * | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ssh-davinci
+          path: work/userland/stage/
+          if-no-files-found: error
