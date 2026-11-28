@@ -25,6 +25,9 @@
 #import <CoreLocation/CoreLocation.h>
 #import <objc/message.h>
 #include <sys/sysctl.h>
+#include <mach-o/dyld.h>
+#include <signal.h>
+#include <spawn.h>
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
@@ -170,8 +173,11 @@ static void on_fix(const char *l)
 	last_sent = CFAbsoluteTimeGetCurrent();
 }
 
-/* Location Services on + Maps allowed while in use (what Settings does), on a background queue: the class methods
- * wait for locationd. Selectors looked up at run time: absent ones are said, never called. */
+/* Location Services on + Maps/Weather allowed while in use (what Settings does). Run in a CHILD process
+ * (`gnss-ios --auth`, 30 s at most): a hang or a crash in CoreLocation never stops the feeder of locationd. Selectors looked
+ * up at run time: absent ones are said, never called. Its lines go to the same pipe (wland relays them). */
+extern char **environ;
+
 static void authorize(void)
 {
 	char args[1024] = "";
@@ -181,7 +187,23 @@ static void authorize(void)
 		say("authorization: left alone (davincigpsauth=0)");
 		return;
 	}
-	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+	char self[1024];
+	uint32_t sn = sizeof(self);
+	if (_NSGetExecutablePath(self, &sn)) {
+		say("authorization: own path unknown: not done");
+		return;
+	}
+	char *av[] = { self, "--auth", NULL };
+	pid_t pid;
+	int e = posix_spawn(&pid, self, NULL, NULL, av, environ);
+	if (e)
+		say("authorization: child not started: %s", strerror(e));
+}
+
+static void authorize_child(void)
+{
+	alarm(30);
+	{
 		Class C = [CLLocationManager class];
 		BOOL on = [CLLocationManager locationServicesEnabled];
 		SEL sen = NSSelectorFromString(@"setLocationServicesEnabled:");
@@ -209,13 +231,18 @@ static void authorize(void)
 				    [C respondsToSelector:sset] ? "" : "; setAuthorizationStatusByType:forBundleIdentifier: absent");
 			}
 		}
-	});
+	}
 }
 
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
 		setvbuf(stdout, NULL, _IOLBF, 0);
+		if (argc > 1 && !strcmp(argv[1], "--auth")) {
+			authorize_child();
+			return 0;
+		}
+		signal(SIGCHLD, SIG_IGN);	/* the --auth child is reaped by the kernel */
 		const char *path = argc > 1 ? argv[1] : "/private/var/run/gnss-ios.sock";
 		int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
 		struct sockaddr_un a;
