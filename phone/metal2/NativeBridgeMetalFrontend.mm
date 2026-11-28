@@ -23,6 +23,7 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <mach/mach.h>
+#include <unistd.h>
 #include "bridge/NativeMetalObjects.h"
 #include "NativeBridgeMetalFrontend.h"
 
@@ -40,6 +41,18 @@ static std::atomic<uint64_t> gCommits,gCommitFailures,gPipelines,gProblems,gComp
 // What the render server actually asks of the GPU (int-141: 59 commits in 200 s, and a desktop that behaves like CPU compositing): render passes,
 // draws, the pixels of their first colour attachment, compute dispatches, blits and the largest pass (pixels).
 static std::atomic<uint64_t> gPasses,gDraws,gPassPixels,gDispatches,gBlits,gBiggestPass,gFullScreenPasses;
+
+// davinci perf5: the draws of each distinct render pass of >= 2 Mpx (fragment function, vertices x instances, scissor),
+// logged once to /var/local/mtl2.log as "PASS" lines while /var/local/mtl2-telemetry exists (read once per process),
+// and the most frequent of them in the telemetry ("I" rows): which draw a scrolling frame's 25 ms full-screen pass holds.
+struct InventoryEntry {uint64_t count=0;uint32_t draws=0;};
+static std::mutex gInventoryLock;
+static std::unordered_map<uint64_t,InventoryEntry> gInventory;
+static bool inventoryOn() {
+ static int on=-1;
+ if(on<0)on=access("/var/local/mtl2-telemetry",F_OK)==0;
+ return on==1;
+}
 // Where the time goes on the CPU side of the bridge: pipeline, library and function creation (count, total and slowest, in microseconds), and the
 // last commits with what each held and how long the GPU took (commit to completion).
 static uint64_t nowUs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;}
@@ -736,6 +749,7 @@ static std::string quartzCoreCallers();
 @end
 @interface NBRenderPipeline : NBObject
 @property(nonatomic) NmbRenderPipeline *handle;
+@property(nonatomic,copy) NSString *inventoryName;   // its fragment function's name (perf5 pass inventory)
 @end
 @implementation NBRenderPipeline
 - (void)dealloc {nmb_render_pipeline_release(_handle);}
@@ -1004,12 +1018,65 @@ static void waitForResource(id resource) {
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h {(void)w;(void)h;}
 @end
 
-@interface NBRenderEncoder : NBEncoder
+@interface NBRenderEncoder : NBEncoder {
+ @public
+ bool _inventory;                  // a pass of >= 2 Mpx while the inventory is on (perf5)
+ uint32_t _inventoryDraws,_inventoryRun;
+ uint64_t _inventoryHash;
+ std::string _inventoryText,_inventoryItem;
+ NSString *_inventoryFragment;
+ char _inventoryScissor[48];
+}
 @end
 @implementation NBRenderEncoder
+// One draw of the inventoried pass: "fragment[/i]NxI[@x,y,WxH]", runs of the same item as "*k"; the signature hashes the
+// fragment names only.
+- (void)inventoryDraw:(NSUInteger)n instances:(NSUInteger)i indexed:(bool)indexed {
+ if(!_inventory)return;
+ _inventoryDraws++;
+ const char *name=_inventoryFragment?_inventoryFragment.UTF8String:"?";
+ if(!_inventoryHash)_inventoryHash=1469598103934665603ull;
+ for(const char *c=name;*c;c++)_inventoryHash=(_inventoryHash^(uint8_t)*c)*1099511628211ull;
+ _inventoryHash=(_inventoryHash^';')*1099511628211ull;
+ char item[200];
+ snprintf(item,sizeof item,"%s%s%lux%lu%s",name,indexed?"/i":"",(unsigned long)n,(unsigned long)i,_inventoryScissor);
+ if(_inventoryItem==item){_inventoryRun++;return;}
+ [self inventoryFlushRun];
+ _inventoryItem=item;_inventoryRun=1;
+}
+- (void)inventoryFlushRun {
+ if(_inventoryItem.empty())return;
+ if(!_inventoryText.empty())_inventoryText+=' ';
+ _inventoryText+=_inventoryItem;
+ if(_inventoryRun>1)_inventoryText+="*"+std::to_string(_inventoryRun);
+ _inventoryItem.clear();_inventoryRun=0;
+}
+- (void)endEncoding {
+ if(_inventory) {
+  _inventory=false;
+  [self inventoryFlushRun];
+  bool first=false;size_t distinct=0;
+  {
+   std::lock_guard<std::mutex> lock(gInventoryLock);
+   InventoryEntry &e=gInventory[_inventoryHash];
+   first=e.count++==0;e.draws=_inventoryDraws;distinct=gInventory.size();
+  }
+  if(first && distinct<=64) {
+   // At most 8 lines of 480 characters a signature.
+   for(size_t at=0,part=0;at<_inventoryText.size() && part<8;at+=480,part++) {
+    char line[560];
+    snprintf(line,sizeof line,"PASS %016llx d%u p%zu %s",(unsigned long long)_inventoryHash,_inventoryDraws,part,_inventoryText.substr(at,480).c_str());
+    sm2_logs(line);
+   }
+   if(_inventoryText.empty()){char line[64];snprintf(line,sizeof line,"PASS %016llx d0",(unsigned long long)_inventoryHash);sm2_logs(line);}
+  }
+ }
+ [super endEncoding];
+}
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
  if(self.refused)return;
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
+ if(_inventory)_inventoryFragment=[(NBRenderPipeline *)state inventoryName];
  [self.commandBuffer.resourceOwners addObject:state];
  [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
 }
@@ -1067,6 +1134,7 @@ static void waitForResource(id resource) {
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)c {if(v && c)[self setViewport:v[0]];}
 - (void)setScissorRect:(MTLScissorRect)r {
  if(self.refused)return;
+ if(_inventory)snprintf(_inventoryScissor,sizeof _inventoryScissor,"@%lu,%lu,%lux%lu",(unsigned long)r.x,(unsigned long)r.y,(unsigned long)r.width,(unsigned long)r.height);
  const uint64_t values[4]={r.x,r.y,r.width,r.height};
  [self check:nmb_render_set_scissor(self.handle,values) what:"setScissorRect"];
 }
@@ -1116,6 +1184,7 @@ static void waitForResource(id resource) {
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
  if(self.refused)return;
  gDraws++;self.commandBuffer->encodedWork.draws++;
+ [self inventoryDraw:n instances:i indexed:false];
  [self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"];
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
@@ -1130,6 +1199,7 @@ static void waitForResource(id resource) {
  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
  [self.commandBuffer.resourceOwners addObject:b];
  gDraws++;self.commandBuffer->encodedWork.draws++;
+ [self inventoryDraw:n instances:i indexed:true];
  [self check:nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi) what:"drawIndexedPrimitives"];
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
@@ -1382,6 +1452,7 @@ static void scheduled(void *context);
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)d {if(drawable)[self addCompletedHandler:^(id<MTLCommandBuffer>){[drawable presentAfterMinimumDuration:d];}];}
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
  NmbRenderPassDescriptor pass={};
+ uint64_t passPixels=0;
  {
   id<MTLTexture> first=d.colorAttachments[0].texture;
   if(first) {
@@ -1389,6 +1460,7 @@ static void scheduled(void *context);
    gPasses++;gPassPixels+=pixels;encodedWork.passes++;encodedWork.pixels+=pixels;
    uint64_t seen=gBiggestPass.load();while(pixels>seen && !gBiggestPass.compare_exchange_weak(seen,pixels)){}
    if(pixels>=2000000)gFullScreenPasses++;
+   passPixels=pixels;
   }
  }
  auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out)->bool {
@@ -1412,7 +1484,9 @@ static void scheduled(void *context);
   [_resourceOwners addObject:d.visibilityResultBuffer];
   pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
  }
- return [self encoder:[NBRenderEncoder new] handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
+ NBRenderEncoder *renderEncoder=[NBRenderEncoder new];
+ if(passPixels>=2000000 && inventoryOn())renderEncoder->_inventory=true;
+ return [self encoder:renderEncoder handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
@@ -2338,7 +2412,7 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
  NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,&b->raw,&creation);delete b;gTimePipeline.add(pipelineBegan);
  if(logJournal)journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),NBCost::now().since(costBegan));
  if(!handle)return failWith<id<MTLRenderPipelineState>>(error,@"render pipeline",nil);
- NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
+ NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.inventoryName=d.fragmentFunction?d.fragmentFunction.name:@"-";gPipelines++;if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
 }
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {
  if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}
@@ -2715,6 +2789,16 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
    (unsigned long long)work[6]);
   char warning[200];size_t n=nmb_last_warning(warning,sizeof warning);
   if(n){row("W %.86s",warning);if(n>86)row("Wb %.86s",warning+86);}
+ }
+ {
+  // davinci perf5: the runtime's render areas (0103) and the most frequent full-screen passes (PASS lines name their draws).
+  uint64_t area[5]={};
+  if(nmb_render_area_stats(area))row("A area on%llu n%llu narrowed%llu wholekpx%llu keptkpx%llu",(unsigned long long)area[4],
+   (unsigned long long)area[0],(unsigned long long)area[1],(unsigned long long)(area[2]>>10),(unsigned long long)(area[3]>>10));
+  std::vector<std::pair<uint64_t,InventoryEntry>> top;
+  {std::lock_guard<std::mutex> lock(gInventoryLock);top.assign(gInventory.begin(),gInventory.end());}
+  std::sort(top.begin(),top.end(),[](const auto &a,const auto &b){return a.second.count>b.second.count;});
+  for(size_t k=0;k<top.size() && k<8;k++)row("I%016llx n%llu d%u",(unsigned long long)top[k].first,(unsigned long long)top[k].second.count,top[k].second.draws);
  }
  {
   std::lock_guard<std::mutex> lock(gProblemLock);

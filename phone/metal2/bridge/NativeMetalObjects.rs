@@ -259,6 +259,20 @@ pub extern "C" fn nmb_device_work_stats(device: *const NmbDevice, out: *mut u64)
     })
 }
 
+/// The runtime's render areas (davinci 0103, `written_area.rs`) into the caller's five words: passes
+/// seen, passes narrowed to the box their draws write the kept colors in, pixels of their whole
+/// render areas, pixels of the render areas given, and 1 where narrowing is on (`M2V_RENDER_AREA=1`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_area_stats(out: *mut u64) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    // SAFETY: the header's five words.
+    let out = unsafe { std::slice::from_raw_parts_mut(out, 5) };
+    out.copy_from_slice(&metal2vulkan_runtime::render_area_stats());
+    true
+}
+
 /// Separate artifact and driver-record counters, mirroring the C ABI.
 #[repr(C)]
 pub struct NmbShaderCacheStats {

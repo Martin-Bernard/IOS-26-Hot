@@ -1,0 +1,106 @@
+name: hotmetal2-davinci
+
+# HotMetal2 for the Mi 9T (davinci) alone: the metal2vulkan bridge (pin + phone/metal2/bridge/patches) and the plugin's binary,
+# in the v0.8.1 release's bundle (its Turnip dylib and Info.plist unchanged, verified against the release), signed ad hoc as
+# phone/metal2/build.sh signs it. No Turnip build: the cust partition keeps the release's libvulkan_freedreno.dylib.
+on:
+  workflow_dispatch:
+  push:
+    branches: [davinci-perf]
+    paths:
+      - "phone/metal2/**"
+      - "tools/build-m2v-bridge.sh"
+      - ".github/workflows/hotmetal2-davinci.yml"
+
+concurrency:
+  group: hotmetal2-davinci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache metal2vulkan Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            work/m2v-bridge/target
+          key: m2v-cargo-davinci-720ef1ce-${{ runner.os }}-${{ hashFiles('phone/metal2/bridge/**', 'tools/build-m2v-bridge.sh') }}
+          restore-keys: |
+            m2v-cargo-davinci-720ef1ce-${{ runner.os }}-
+
+      - name: Setup Xcode and llvm-as
+        run: |
+          DEV_DIR=$(xcode-select -p 2>/dev/null || true)
+          if [ -z "$DEV_DIR" ] || [ ! -d "$DEV_DIR" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=/Applications/Xcode.app
+            sudo xcode-select -s "$XC"
+            DEV_DIR="$XC/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          brew install llvm
+          if [ ! -x /opt/homebrew/opt/llvm/bin/llvm-as ]; then
+            sudo mkdir -p /opt/homebrew/opt/llvm/bin
+            sudo ln -sf "$(brew --prefix llvm)/bin/llvm-as" /opt/homebrew/opt/llvm/bin/llvm-as
+          fi
+          chmod +x work/userland/bin/ios-cc tools/*.sh
+
+      - name: Build metal2vulkan bridge (libnative_metal_bridge.a)
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
+          git init -q work/metal2vulkan
+          git -C work/metal2vulkan fetch --depth 1 https://github.com/steelbrain/metal2vulkan.git 720ef1ce9ae2a2068999a8675717418b9416283e
+          git -C work/metal2vulkan checkout -q FETCH_HEAD
+          for p in phone/metal2/bridge/patches/*.patch; do
+            echo "apply $p"
+            git -C work/metal2vulkan apply "$PWD/$p"
+          done
+          find work/metal2vulkan -not -path '*/.git/*' -exec touch -t 202501010000 {} +
+          sh tools/build-m2v-bridge.sh ios
+
+      - name: Build HotMetal2 into the v0.8.1 release bundle
+        run: |
+          set -e
+          ROOT=$PWD
+          CC=$ROOT/work/userland/bin/ios-cc
+          BRIDGE=$ROOT/work/m2v-bridge/ios/libnative_metal_bridge.a
+          curl -sfL -o rel.tgz https://github.com/nithinyadavamaraboina-online/IOS-26-Hot/releases/download/v0.8.1-ios26/ios-userland-hot-v0.8.1.tar.gz
+          echo "707a11f4034f9411b3d09f73e58061c44a1c6e0034c451350601afa9456f8473  rel.tgz" | shasum -a 256 -c
+          mkdir -p rel dist
+          tar xzf rel.tgz -C rel ./Extensions/HotMetal2.bundle
+          B=$ROOT/dist/HotMetal2.bundle
+          cp -R rel/Extensions/HotMetal2.bundle "$B"
+          rm -f "$B/HotMetal2"
+          (cd phone/metal2 && "$CC" -x objective-c++ -std=c++17 -fobjc-arc -O2 -g -Wall -Wno-deprecated-declarations -Wno-unused-function -bundle \
+            -o "$B/HotMetal2" HotMetal2.mm NativeBridgeMetalFrontend.mm -x none "$BRIDGE" -Wl,-dead_strip -lc++ \
+            -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation 2>&1 |
+            grep -v "was built for newer 'iOS' version" || true)
+          test -f "$B/HotMetal2"
+          rm -rf dist/HotMetal2.dSYM
+          if [ -d "$B/HotMetal2.dSYM" ]; then mv "$B/HotMetal2.dSYM" dist/; else dsymutil "$B/HotMetal2" -o dist/HotMetal2.dSYM || true; fi
+          strip -x "$B/HotMetal2"
+          codesign -f -s - "$B"
+          codesign -dv "$B" 2>&1 | head -5
+          nm -m "$B/HotMetal2" | grep "weak external" | grep -v "dynamically looked up" || true
+          cmp rel/Extensions/HotMetal2.bundle/libvulkan_freedreno.dylib "$B/libvulkan_freedreno.dylib"
+          cmp rel/Extensions/HotMetal2.bundle/Info.plist "$B/Info.plist"
+          strings -a "$B/HotMetal2" | grep -c "PASS %016llx" || { echo "pass inventory missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "M2V_RENDER_AREA" || { echo "render area switch missing"; exit 1; }
+          if cmp -s rel/Extensions/HotMetal2.bundle/_CodeSignature/CodeResources "$B/_CodeSignature/CodeResources"; then echo "CodeResources: same as the release"; else echo "CodeResources: changed"; fi
+          ls -la "$B" "$B/_CodeSignature"
+          (cd dist && shasum -a 256 HotMetal2.bundle/HotMetal2 HotMetal2.bundle/Info.plist HotMetal2.bundle/libvulkan_freedreno.dylib HotMetal2.bundle/_CodeSignature/CodeResources | tee SHA256SUMS)
+          tar czf hotmetal2-davinci.tar.gz -C dist .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hotmetal2-davinci
+          path: hotmetal2-davinci.tar.gz

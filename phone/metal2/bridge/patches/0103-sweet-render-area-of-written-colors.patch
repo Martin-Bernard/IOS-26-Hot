@@ -1,0 +1,229 @@
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 4781491..1aef6b0 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -191,6 +191,7 @@ mod visibility;
+ mod word_fill;
+ mod work_counts;
+ mod wrapped_buffer;
++mod written_area;
+ mod ycbcr;
+ 
+ #[cfg(test)]
+@@ -313,4 +314,5 @@ pub use visibility::{VisibilityProblem, VisibilityResultMode};
+ #[doc(hidden)]
+ pub use work_counts::WorkCounts;
+ pub use wrapped_buffer::{VkBufferMemory, WrappedBufferProblem};
++pub use written_area::render_area_stats;
+ pub use ycbcr::{IoSurfaceYCbCr, SurfaceYCbCrMatrix};
+diff --git a/crates/metal2vulkan-runtime/src/linear_attachment.rs b/crates/metal2vulkan-runtime/src/linear_attachment.rs
+index 56508e9..c0a33a2 100644
+--- a/crates/metal2vulkan-runtime/src/linear_attachment.rs
++++ b/crates/metal2vulkan-runtime/src/linear_attachment.rs
+@@ -127,6 +127,12 @@ impl Coverage {
+         self.unbounded = true;
+     }
+ 
++    /// Whether the host bounds every draw's pixels: no execution of render commands, tile
++    /// dispatch, draw through a rasterization-rate map or of a state it does not read.
++    pub(super) fn bounded(&self) -> bool {
++        !self.unbounded
++    }
++
+     /// The box the draws write color `index` in: `None` where no draw writes it, or the draws
+     /// are not bounded, which write over the whole render area.
+     pub(super) fn of(&self, index: usize) -> Option<[u32; 4]> {
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 5cd377c..4e84e7c 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3864,11 +3864,13 @@ impl RenderCommandEncoder {
+                 unsafe { raw.end_command_buffer(draws) }.map_err(vulkan)?;
+             }
+         }
+-        let [width, height] = layout.extent;
+-        let render_area = vk::Rect2D {
+-            offset: vk::Offset2D { x: 0, y: 0 },
+-            extent: vk::Extent2D { width, height },
+-        };
++        // The render area: the box the draws write the colors the pass keeps in, where every
++        // kept attachment loads (`written_area.rs`), else the whole of it.
++        let render_area = crate::written_area::render_area(
++            &layout,
++            &coverage,
++            dispatches.is_empty() && executions.is_empty() && imageblock.is_none(),
++        );
+         if let Some(first) = &first_texel_copies {
+             core.shadow_copies(first);
+         }
+diff --git a/crates/metal2vulkan-runtime/src/written_area.rs b/crates/metal2vulkan-runtime/src/written_area.rs
+new file mode 100644
+index 0000000..d7d227d
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/written_area.rs
+@@ -0,0 +1,165 @@
++//! A render pass's render area narrowed to the box its draws write the colors it stores in
++//! (IOS-26-Hot, davinci 0103).
++//!
++//! **Why.** On a tiler (Turnip on the Adreno 618) a render pass instance loads and stores each
++//! attachment over its render area, bin after bin. Core Animation, without tile shaders, ends its
++//! target's pass at every backdrop it captures and resumes it afterwards, loaded and stored over
++//! the whole screen, to draw a bar's worth of layers: on the Mi 9T a scrolling Settings frame has
++//! ~5 such passes of 1125x2436, each reloading and storing 22 MB (RAPPORT-perf4, ~14 ms of the ~49
++//! ms of GPU a frame). A full-screen draw that writes only the memoryless attachment (CA's
++//! `attachment_clear`, write mask 0 on the target) keeps Turnip's conditional loads in every bin,
++//! so the render area is the lever.
++//!
++//! **Rule.** Vulkan restricts load, store and resolve operations to the render area and leaves
++//! every texel past it untouched. Where every attachment the pass keeps (a color stored with
++//! `Store`, the depth or stencil stored) is loaded with `Load`, and the host bounds every pixel the
++//! draws write of those colors (`linear_attachment::Coverage`: each draw's Vulkan scissors within
++//! its viewports, by the colors its state writes), the attachments' texels past the box those
++//! pixels span are what the pass loaded: a render area of that box, rounded out to
++//! [`ALIGN`] pixels, keeps every texel Metal keeps. Attachments the pass does not keep (memoryless,
++//! `DontCare` store) may hold anything past it, which no texel kept reads: a draw reads them only
++//! at its own pixels. Anything else keeps the whole render area: a pass of more layers or samples,
++//! with a resolve, sample planes, a stand-in, tile memory, a visibility buffer, custom sample
++//! positions, a stored depth/stencil, a stored color cleared or `DontCare`-loaded, or a draw the
++//! host does not bound (an execution of render commands, a tile dispatch, a rasterization-rate
++//! map).
++//!
++//! Off unless `M2V_RENDER_AREA=1` is in the process's environment (IOS-26-Hot: the line of
++//! `/var/local/mtl2-env-<process>`), so a plugin built with it renders as before until an image
++//! asks (A/B on the same build); [`render_area_stats`] counts the passes and pixels for the
++//! plugin's telemetry either way.
++
++use crate::clear_reach::stores;
++use crate::linear_attachment::Coverage;
++use crate::render_pass::PassLayout;
++use crate::render_values::LoadAction;
++use ash::vk;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::OnceLock;
++
++/// The side, in pixels, a narrowed render area is rounded out to: a multiple of the a6xx and a7xx
++/// GMEM alignment (16x4), so Turnip keeps its blit path for the loads and stores.
++const ALIGN: u32 = 32;
++
++/// The passes [`render_area`] saw, those it narrowed, the pixels of their whole render areas, and
++/// the pixels of the render areas it gave them.
++static PASSES: AtomicU64 = AtomicU64::new(0);
++static NARROWED: AtomicU64 = AtomicU64::new(0);
++static WHOLE_PIXELS: AtomicU64 = AtomicU64::new(0);
++static KEPT_PIXELS: AtomicU64 = AtomicU64::new(0);
++
++/// Whether narrowing is on: where `M2V_RENDER_AREA` is `1`.
++fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("M2V_RENDER_AREA").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// The counts behind the plugin's telemetry: passes seen, passes narrowed, pixels of their whole
++/// render areas, pixels of the render areas given, and 1 where narrowing is on
++/// (`M2V_RENDER_AREA=1`).
++pub fn render_area_stats() -> [u64; 5] {
++    [
++        PASSES.load(Relaxed),
++        NARROWED.load(Relaxed),
++        WHOLE_PIXELS.load(Relaxed),
++        KEPT_PIXELS.load(Relaxed),
++        u64::from(enabled()),
++    ]
++}
++
++/// The render area of `layout`'s pass, whose draws write the colors `coverage` bounds: the box
++/// they write the colors the pass keeps in (the module docs), else the whole render area.
++/// `plain` is false where the pass has a step the rule does not cover (tile memory, a tile
++/// dispatch, an execution of render commands).
++pub(crate) fn render_area(layout: &PassLayout, coverage: &Coverage, plain: bool) -> vk::Rect2D {
++    let [width, height] = layout.extent;
++    let whole = u64::from(width) * u64::from(height);
++    PASSES.fetch_add(1, Relaxed);
++    WHOLE_PIXELS.fetch_add(whole, Relaxed);
++    let narrowed = (plain && enabled())
++        .then(|| written_box(layout, coverage))
++        .flatten();
++    let [x0, y0, x1, y1] = match narrowed {
++        Some(area) => {
++            NARROWED.fetch_add(1, Relaxed);
++            area
++        }
++        None => [0, 0, width, height],
++    };
++    KEPT_PIXELS.fetch_add(u64::from(x1 - x0) * u64::from(y1 - y0), Relaxed);
++    vk::Rect2D {
++        offset: vk::Offset2D {
++            x: x0 as i32,
++            y: y0 as i32,
++        },
++        extent: vk::Extent2D {
++            width: x1 - x0,
++            height: y1 - y0,
++        },
++    }
++}
++
++/// The box `[x0, y0, x1, y1)` the pass's draws write its kept colors in, rounded out to [`ALIGN`]
++/// and clipped to the render area: `None` where the rule keeps the whole render area, or the box
++/// is it, or no draw writes a kept color.
++fn written_box(layout: &PassLayout, coverage: &Coverage) -> Option<[u32; 4]> {
++    let [width, height] = layout.extent;
++    let plain = coverage.bounded()
++        && width > 0
++        && height > 0
++        && layout.layers == 1
++        && layout.samples == 1
++        && layout.visibility.is_none()
++        && layout.sample_positions.is_empty()
++        && layout.fails_command_buffer.is_none()
++        && layout.tile.sample_length == 0
++        && layout.tile.threadgroup_memory_length == 0;
++    if !plain {
++        return None;
++    }
++    if let Some(ds) = &layout.depth_stencil {
++        let kept = |aspect: Option<crate::render_pass::AspectTarget>| {
++            aspect.is_some_and(|a| stores(a.store) && !a.memoryless)
++        };
++        if ds.resolve.is_some()
++            || ds.separate.is_some()
++            || ds.stand_in.is_some()
++            || ds.keep_depth
++            || ds.keep_stencil
++            || kept(ds.depth)
++            || kept(ds.stencil)
++        {
++            return None;
++        }
++    }
++    let mut written: Option<[u32; 4]> = None;
++    for (index, color) in layout.colors.iter().enumerate() {
++        let Some(color) = color else {
++            continue;
++        };
++        if color.resolve.is_some() || color.copied_resolve.is_some() || color.planes.is_some() {
++            return None;
++        }
++        if color.memoryless || !stores(color.store) {
++            continue;
++        }
++        if color.load != LoadAction::Load || color.stand_in.is_some() {
++            return None;
++        }
++        if let Some([a0, a1, a2, a3]) = coverage.of(index) {
++            written = Some(match written {
++                Some([b0, b1, b2, b3]) => [a0.min(b0), a1.min(b1), a2.max(b2), a3.max(b3)],
++                None => [a0, a1, a2, a3],
++            });
++        }
++    }
++    let [x0, y0, x1, y1] = written?;
++    let area = [
++        (x0 / ALIGN * ALIGN).min(width),
++        (y0 / ALIGN * ALIGN).min(height),
++        x1.div_ceil(ALIGN).saturating_mul(ALIGN).min(width),
++        y1.div_ceil(ALIGN).saturating_mul(ALIGN).min(height),
++    ];
++    let empty = area[0] >= area[2] || area[1] >= area[3];
++    (!empty && area != [0, 0, width, height]).then_some(area)
++}
