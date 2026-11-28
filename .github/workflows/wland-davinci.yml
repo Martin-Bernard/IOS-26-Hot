@@ -5,7 +5,7 @@ name: wland-davinci
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-wifi, davinci-v10w, davinci-gps]
+    branches: [davinci-wifi, davinci-v10w, davinci-gps, davinci-wifiui]
     paths:
       - "phone/wifi/**"
       - "phone/gnss-ios/**"
@@ -48,6 +48,7 @@ jobs:
           strings phone/wifi/out/wland-davinci | grep -F 'UTC time injected'
           strings phone/wifi/out/wland-davinci | grep -F 'RPMh %s (%s) -> %d'
           strings phone/wifi/out/wland-davinci | grep -F '/private/var/local/bin/gnss-ios'
+          strings phone/wifi/out/wland-davinci | grep -F 'WIFI UI: '
           shasum -a 256 phone/wifi/out/wland-davinci | tee phone/wifi/out/wland-davinci.sha256
 
       - name: Build gnss-ios (gps2 feeder of locationd)

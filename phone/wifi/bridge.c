@@ -14,6 +14,8 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <stddef.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -334,6 +336,196 @@ static void bridge_rx(const uint8_t *frame, uint32_t len)
 	}
 }
 
+/*
+ * wifiui1: a join wland makes ITSELF (the remembered network, v9 join_poll; the keychain, v10w AUTO) reached en0 as a
+ * link (FW_LINK -> KEV_DL_LINK_ON) but never iOS's Wi-Fi side: the kernel posts Apple80211's events (ASSOC_DONE 9,
+ * SSID/BSSID_CHANGED 2/3, LINK_CHANGED 4, KEV_IEEE80211) only after a join of ITS station (redwood_sta.c), and
+ * flame_sta.c's link hook only turns FW_LINK into the en0 link state. wifid, which had asked for nothing, never heard
+ * of the network: Settings said "Not Connected" (journal n2: wland's join at 80.5 s, no kernel "WIFI: link UP" line;
+ * wifid 0 scans / 0 joins in 300 s). So wland now hands its join to the kernel's station the way Settings does: an
+ * Apple80211 ASSOCIATE (SIOCSA80211, type 20, 908 bytes) on en0 with the SSID, the access point and the PMK (cipher 6)
+ * of the link that is up. The station asks wland (FW_JOIN), bridge answers "joined already" at once (radio untouched,
+ * wifid's flags untouched: v9/AUTO keep their rejoin), the station takes the network with the scan record sent just
+ * before (channel, RSSI, Privacy, RSN element) and posts the events: wifid reads SSID/BSSID/CURRENT_NETWORK/RSSI.
+ * If wifid asks to leave within 30 s of that (a network it does not want), wland obeys, announces no more this boot
+ * and its own rejoin goes on as before (the Wi-Fi is never lost to this). The PMK never reaches a log line.
+ */
+#define UI_SIOCSA80211	0x802869c8UL	/* _IOW('i', 200, struct apple80211req) */
+struct ui_req {
+	char ifname[16];
+	int32_t type, value;
+	uint32_t length;
+	void *data;
+};
+struct ui_assoc {			/* ASSOCIATE (20) as iOS 26 has it (kernel redwood_apple80211.c, 0145) */
+	uint32_t version;
+	uint16_t mode, unused_0;
+	uint32_t auth_lower, auth_upper;
+	uint32_t ssid_length;
+	uint8_t ssid[32];
+	uint8_t bssid[6], unused_1[2];
+	uint32_t key_version, key_length, key_cipher;
+	uint16_t key_flags, key_index;
+	uint8_t key[64];
+	uint8_t rest[768];
+};
+_Static_assert(sizeof(struct ui_req) == 40, "struct apple80211req: 40 bytes (0x28 in SIOCSA80211)");
+_Static_assert(sizeof(struct ui_assoc) == 908 && offsetof(struct ui_assoc, ssid_length) == 0x10 &&
+    offsetof(struct ui_assoc, bssid) == 0x34 && offsetof(struct ui_assoc, key_cipher) == 0x44 &&
+    offsetof(struct ui_assoc, key) == 0x4c && offsetof(struct ui_assoc, rest) == 0x8c, "ASSOCIATE as iOS 26 has it");
+
+enum { UI_IDLE, UI_LIST, UI_ASK, UI_WAIT, UI_DONE };
+static struct {
+	int state, tries, refused, in_on_join;
+	unsigned announced;
+	uint64_t at, asked_ms, done_ms;
+	uint8_t ssid[32];
+	unsigned ssid_len;
+} ui;
+
+static void bridge_list(int32_t status);
+
+/* the link came up (or went down); up and not from wifid's join: announce it in a second */
+static void ui_link(int up)
+{
+	if (!up) {
+		if (ui.state != UI_DONE)
+			ui.state = UI_IDLE;
+		return;
+	}
+	if (ui.in_on_join || join_pending || ui.refused || !hello_sent)
+		return;				/* wifid's own join (it knows), or announcing is off */
+	ui.state = UI_LIST;
+	ui.tries = 0;
+	ui.at = link_ms() + 1000;
+}
+
+static int ui_ask(void)
+{
+	struct ui_assoc a;
+	struct ui_req r;
+	uint8_t pmk[32];
+	memset(&a, 0, sizeof(a));
+	memset(&r, 0, sizeof(r));
+	ui.ssid_len = radio_ssid(ui.ssid, a.bssid);
+	if (!ui.ssid_len || ui.ssid_len > 32 || !radio_joined())
+		return ENOTCONN;
+	a.version = 1;
+	a.mode = 1;
+	a.auth_lower = 1;			/* open system, then WPA2-PSK as wifid asks (0x1/0x8) */
+	a.ssid_length = ui.ssid_len;
+	memcpy(a.ssid, ui.ssid, ui.ssid_len);
+	if (radio_pmk(pmk)) {
+		a.auth_upper = 8;
+		a.key_version = 1;
+		a.key_length = 32;
+		a.key_cipher = 6;		/* the PMK itself (the kernel's CIPHER_PMK) */
+		memcpy(a.key, pmk, 32);
+		memset(pmk, 0, sizeof(pmk));
+	}
+	snprintf(r.ifname, sizeof(r.ifname), "en0");
+	r.type = 20;
+	r.length = sizeof(a);
+	r.data = &a;
+	int s = socket(AF_INET, SOCK_DGRAM, 0), rc = 0;
+	if (s < 0)
+		rc = errno;
+	else {
+		if (ioctl(s, UI_SIOCSA80211, &r) != 0)
+			rc = errno;
+		close(s);
+	}
+	memset(&a, 0, sizeof(a));
+	return rc;
+}
+
+static void ui_poll(uint64_t now)
+{
+	char ssid[33];
+	if (ui.state != UI_LIST && ui.state != UI_ASK && ui.state != UI_WAIT)
+		return;
+	if (ui.state != UI_WAIT && now < ui.at)
+		return;
+	if (!radio_joined()) {
+		ui.state = UI_IDLE;
+		return;
+	}
+	if (ui.state == UI_LIST) {
+		if (scan_pending) {
+			ui.at = now + 1000;	/* wifid's scan answers with the list */
+			return;
+		}
+		bridge_list(0);			/* the kernel gets the joined network's record (channel, RSSI, RSN) */
+		ui.state = UI_ASK;
+		ui.at = now + 500;
+		return;
+	}
+	if (ui.state == UI_ASK) {
+		int rc = ui_ask();
+		memcpy(ssid, ui.ssid, ui.ssid_len);
+		ssid[ui.ssid_len] = 0;
+		ui.tries++;
+		printf("[%6llu] WIFI UI: '%s' joined by wland: told to the kernel station for wifid (ASSOCIATE en0, try %d) -> %d\n",
+		       (unsigned long long)now, ssid, ui.tries, rc);
+		if (rc == 0) {
+			ui.state = UI_WAIT;
+			ui.asked_ms = now;
+			ui.at = now + 15000;
+		} else if (ui.tries < 3) {
+			ui.at = now + 5000;
+		} else {
+			ui.state = UI_IDLE;
+		}
+		return;
+	}
+	if (now > ui.at) {			/* UI_WAIT: the station did not come to it */
+		memcpy(ssid, ui.ssid, ui.ssid_len);
+		ssid[ui.ssid_len] = 0;
+		printf("[%6llu] WIFI UI: '%s': no FW_JOIN from the kernel station %llu ms after the request (try %d)\n",
+		       (unsigned long long)now, ssid, (unsigned long long)(now - ui.asked_ms), ui.tries);
+		ui.state = ui.tries < 3 ? UI_ASK : UI_IDLE;
+		ui.at = now;
+	}
+}
+
+/* FW_JOIN: 1 when it is the station taking wland's own join (answered here), 0 for one of wifid's */
+static int ui_own_join(const struct fw_join *j)
+{
+	uint8_t cur[32];
+	char ssid[33];
+	unsigned cl = radio_ssid(cur, NULL);
+	if (ui.state != UI_WAIT || j->ssid_len != ui.ssid_len || memcmp(j->ssid, ui.ssid, ui.ssid_len))
+		return 0;
+	memcpy(ssid, ui.ssid, ui.ssid_len);
+	ssid[ui.ssid_len] = 0;
+	if (!radio_joined() || cl != j->ssid_len || memcmp(cur, j->ssid, cl)) {
+		ui.state = UI_IDLE;
+		printf("[%6llu] WIFI UI: '%s': the station asked after the link went (%llu ms): answered ENOTCONN\n",
+		       (unsigned long long)link_ms(), ssid, (unsigned long long)(link_ms() - ui.asked_ms));
+		bridge_status(FW_JOIN_DONE, ENOTCONN);
+		return 1;
+	}
+	ui.state = UI_DONE;
+	ui.done_ms = link_ms();
+	ui.announced++;
+	printf("[%6llu] WIFI UI: '%s' taken by the kernel station in %llu ms (radio untouched): LINK_CHANGED to wifid (#%u)\n",
+	       (unsigned long long)ui.done_ms, ssid, (unsigned long long)(ui.done_ms - ui.asked_ms), ui.announced);
+	bridge_status(FW_JOIN_DONE, 0);
+	return 1;
+}
+
+/* FW_LEAVE right after an announcement: wifid does not want a network it does not know */
+static int ui_refused_leave(void)
+{
+	if (ui.state != UI_DONE || bridge_wifid_join || link_ms() - ui.done_ms > 30000)
+		return 0;
+	ui.refused = 1;
+	ui.state = UI_IDLE;
+	printf("[%6llu] WIFI UI: wifid left %llu ms after the announcement: obeyed, no more this boot, wland rejoins\n",
+	       (unsigned long long)link_ms(), (unsigned long long)(link_ms() - ui.done_ms));
+	return 1;
+}
+
 static void bridge_link(int up)
 {
 	struct fw_link l;
@@ -348,6 +540,7 @@ static void bridge_link(int up)
 		nw.link_ms = 0;
 	}
 	bridge_send(FW_LINK, &l, sizeof(l));
+	ui_link(up);
 }
 
 static int bss_has_ssid(const struct radio_bss *r)
@@ -555,7 +748,9 @@ static void on_join(const struct fw_join *j)
 	if (radio_joined() && cl == j->ssid_len && !memcmp(cur, j->ssid, cl)) {
 		printf("[%6llu] bridge: join '%s': joined already\n", (unsigned long long)link_ms(), ssid);
 		bridge_wifid_join = 1;
+		ui.in_on_join = 1;		/* wifid asked: it knows (no announcement) */
 		bridge_link(1);
+		ui.in_on_join = 0;
 		bridge_status(FW_JOIN_DONE, 0);
 		return;
 	}
@@ -632,6 +827,8 @@ void bridge_poll(void)
 			}
 			break;
 		case FW_JOIN:
+			if (h.len >= sizeof(struct fw_join) && ui_own_join((const struct fw_join *)p))
+				break;		/* wifiui1: wland's own join, taken by the station (not wifid's) */
 			bridge_n_join++;
 			if (h.len >= sizeof(struct fw_join))
 				on_join((const struct fw_join *)p);
@@ -640,6 +837,11 @@ void bridge_poll(void)
 			break;
 		case FW_LEAVE:
 			bridge_n_leave++;
+			if (ui_refused_leave()) {
+				radio_disconnect();	/* wland's rejoin (v9/AUTO) is not stopped: bridge_joins/left untouched */
+				bridge_status(FW_LEFT, 0);
+				break;
+			}
 			bridge_joins = 1;
 			if (radio_joined() || radio_join_result() == -1 || join_pending)
 				bridge_left = 1;	/* (a leave while idle does not stop the remembered network) */
@@ -659,6 +861,7 @@ void bridge_poll(void)
 	}
 	watch_poll();
 	uint64_t now = link_ms();
+	ui_poll(now);
 	if (scan_pending && (radio_scans() > scans_at || now > scan_deadline)) {
 		scan_pending = 0;
 		bridge_list(0);			/* (after the deadline: what is known so far) */
