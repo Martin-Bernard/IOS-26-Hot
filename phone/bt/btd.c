@@ -28,6 +28,8 @@
  *   7. (version 3) stays alive as the HCI relay for Apple's bluetoothd: real BD_ADDR by 0xFC14, H4 served on
  *      /private/var/run/btd-hci.sock, libbtshim inserted into bluetoothd and BlueTool through kern.exec_inject
  *      (see "7. relay" below and phone/bt/btshim.c).
+ *   8. (version 7) answers bluetoothd's Broadcom vendor commands WITH return parameters (vsc_retlen): a bare status
+ *      made 0xFDDA's parser assert (abort, bt6); and restarts libbtshim's launch counter at every boot.
  * Boot-args: davincibt=0 (do nothing), davincibtdelay=N (seconds before starting, default 30),
  * davincibtrelay=0 (stop after stage 1, as btd 2), davincibtaddr=aa:bb:cc:dd:ee:ff (BD_ADDR to set),
  * davincibtfw=0 (never download the firmware), davincibtflow=0 (CTS ignored, stays at 115200),
@@ -1534,6 +1536,55 @@ static int status_only_new(u16 op)
 	       op == 0x2079 || op == 0x2085 || op == 0x2086;
 }
 
+/* btd 7: return parameters of the Broadcom vendor commands. bluetoothd 26.5.2 sends them through OI_HCI_VendorCmd
+ * (0x10001ff20) from its BCM vendor table (0x100ad4ed0, copied to 0x100b4b930 for a vendor id 1..1999), each with an
+ * event parser that reads its return parameters from a byte stream. bt6 answered every VSC with a bare status:
+ * the 3rd one, 0xFDDA _BCM_ReadProprietaryLocalFeatures, has _BCM_ProprietaryLocalFeaturesEventParser (0x10025d5e0)
+ * assert "ByteStream_NumReadBytesAvail(*pBs) >= 4" (AssertFail 0x1000fb708 -> abort: the CRASH sig 6 of bt6).
+ * Every BCM parser checks ">= N" (never "=="), the status-only parser 0x100022948 ignores extra bytes, the byte-stream
+ * parser 0x10008ca54 wants >= 2, and the longest parser outside two diagnostics reads 16 bytes: so each VSC gets
+ * status 0 + 16 zero bytes, except the lengths below. Zero = "feature absent", true for this chip. */
+static u8 g_advinst;
+static unsigned vsc_retlen(u16 op, const u8 *par, unsigned plen, u8 *ret)
+{
+	/* if-chain rather than a switch: no jump table (btd keeps no pointer tables) */
+	if (op == 0xfdda) /* ReadProprietaryLocalFeatures: u32 HDR features = 0 ("Proprietary (HDR) Local Read Features=0") */
+		return 4;
+	if (op == 0xfe3b) /* LEMeta GetLPCoreStatistics (_BCM_LowPowerCoreStatsEventParser: 212 bytes) */
+		return 212;
+	if (op == 0xfdf0) /* Olympic ReadEnhancedProfilingStats (197 bytes) */
+		return 197;
+	if (op == 0xfc4d) { /* ReadControllerRam(u32 address, u8 length): the requested length, >= 2 (byte-stream parser) */
+		unsigned l = plen >= 5 ? par[4] : 16;
+		return l < 2 ? 2 : l > 240 ? 240 : l;
+	}
+	if (op == 0xfd48) { /* CreateMultipleAdvInstance: u8 instance handle, 1..15 like a real controller */
+		g_advinst = (u8)(g_advinst % 15 + 1);
+		ret[0] = g_advinst;
+		return 1;
+	}
+	return 16;
+}
+
+/* per (opcode, first parameter byte) log budget for simulated VSCs: 0xFCE2/0xFCE9/0xFD23/0xFE2C/0xFFF2 multiplex
+ * many commands behind their first parameter byte */
+static u32 g_vlog_key[64];
+static u8 g_vlog_n[64];
+static int vsc_log_budget(u16 op, u8 sub)
+{
+	u32 key = (u32)op << 8 | sub;
+	for (unsigned k = 0; k < 64; k++) {
+		if (g_vlog_n[k] && g_vlog_key[k] == key)
+			return g_vlog_n[k] < 3 ? ++g_vlog_n[k] : 0;
+		if (!g_vlog_n[k]) {
+			g_vlog_key[k] = key;
+			g_vlog_n[k] = 1;
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static void cli_close(int i, const char *why)
 {
 	lbegin();
@@ -1762,7 +1813,7 @@ static void host_packet(int i, u8 *p, unsigned n)
 		g_n_inq++;
 		say("SCAN : INQUIRY demandee par bluetoothd (recherche d appareils classiques)");
 	}
-	if (log_budget(op) || vendor) {
+	if (!vendor && log_budget(op)) {
 		lbegin();
 		ls("HCI <- c");
 		ld(i + 1);
@@ -1775,7 +1826,7 @@ static void host_packet(int i, u8 *p, unsigned n)
 			ls(" :");
 			lbytes(p + 4, p[3] < 12 ? p[3] : 12);
 		}
-		ls(vendor ? ") -> SIMULE ici (CC statut 0, rien envoye a la puce)" : ") -> puce");
+		ls(") -> puce");
 		lend();
 	}
 	if (op == 0x0c5b && g_sc18 >= 0 && !(g_sc18 & 0x08)) {
@@ -1786,9 +1837,34 @@ static void host_packet(int i, u8 *p, unsigned n)
 		return;
 	}
 	if (vendor) {
-		u8 cc[7] = { 0x04, 0x0e, 0x04, 0x01, (u8)op, (u8)(op >> 8), 0x00 };
+		u8 cc[7 + 248];
+		unsigned plen = n > 4 ? (n - 4 < p[3] ? n - 4 : p[3]) : 0;
+		for (unsigned k = 0; k < sizeof(cc); k++)
+			cc[k] = 0;
+		unsigned rl = vsc_retlen(op, p + 4, plen, cc + 7);
+		cc[0] = 0x04, cc[1] = 0x0e, cc[2] = (u8)(4 + rl), cc[3] = 0x01, cc[4] = (u8)op, cc[5] = (u8)(op >> 8), cc[6] = 0x00;
 		g_n_fake++;
-		cli_send(i, cc, 7);
+		if (vsc_log_budget(op, plen ? p[4] : 0)) {
+			lbegin();
+			ls("HCI <- c");
+			ld(i + 1);
+			ls(" : ");
+			lop(op);
+			ls(" (");
+			ld(p[3]);
+			ls(" o");
+			if (p[3]) {
+				ls(" :");
+				lbytes(p + 4, p[3] < 12 ? p[3] : 12);
+			}
+			ls(") -> SIMULE ici : CC statut 0 + ");
+			ld(rl);
+			ls(" o de retour");
+			if (rl && cc[7])
+				ls(" (non nuls)");
+			lend();
+		}
+		cli_send(i, cc, 7 + rl);
 		return;
 	}
 	if (g_pn == 16) { /* answers lost: forget the oldest */
@@ -2040,8 +2116,18 @@ static int relay(void)
 	ls(path);
 	ls(" (0666) @");
 	ld(g_baud);
-	ls(" ; commandes fabricant 0xFCxx simulees, le reste vers la puce");
+	ls(" ; commandes fabricant simulees AVEC parametres de retour (btd 7), le reste vers la puce");
 	lend();
+	/* btd 7: the libbtshim launch counter lives in /private/var/run, which survives reboots on this port (bt6 read
+	 * "launch 99" at its first bluetoothd, hence 40 os_log lines instead of 400): restart it at every boot */
+	{
+		long u = sc6(SYS_unlink, (long)"/private/var/run/btshim-runs", 0, 0, 0, 0, 0);
+		lbegin();
+		ls("libbtshim : compteur de lancements /private/var/run/btshim-runs remis a zero (unlink -> ");
+		ld(u < 0 ? -u : 0);
+		ls(")");
+		lend();
+	}
 	inject_shim();
 
 	u64 tsum = now_us() + 10000000;
@@ -2188,7 +2274,7 @@ int main(int argc, char **argv)
 	if (baud_code((u32)obaud) < 0 || !hciflow)
 		obaud = 115200;
 	lbegin();
-	ls("btd davinci 6 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 6 : 0x0C5B annoncee et simulee) : davincibt=");
+	ls("btd davinci 7 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 7 : 0x0C5B simulee, VSC Broadcom avec parametres de retour) : davincibt=");
 	ld(en);
 	ls(", debit de travail ");
 	ld(obaud);

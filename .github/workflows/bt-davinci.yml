@@ -1,6 +1,6 @@
 name: bt-davinci
 
-# btd 6 for the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990) + libbtshim.dylib: phone/bt/build-davinci.sh -> phone/bt/out/.
+# btd 7 for the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990) + libbtshim.dylib: phone/bt/build-davinci.sh -> phone/bt/out/.
 on:
   workflow_dispatch:
   push:
@@ -46,8 +46,9 @@ jobs:
           nm -m $B | head -40 || true
           otool -L $B
           echo "imported symbols:"; nm -u $B | tee phone/bt/out/btd.imports
-          strings $B | grep -F 'btd davinci 6 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 6 : 0x0C5B annoncee et simulee)'
+          strings $B | grep -F 'btd davinci 7 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 7 : 0x0C5B simulee, VSC Broadcom avec parametres de retour)'
           strings $B | grep -F 'Write_Default_Erroneous_Data_Reporting 0x0C5B annoncee'
+          strings $B | grep -F ') -> SIMULE ici : CC statut 0 + '
           strings $B | grep -F '/private/var/run/btd-hci.sock'
           SZ=$(stat -f %z $B); echo "size $SZ"
           [ "$SZ" -le 131072 ] || { echo "btd unexpectedly big: $SZ"; exit 1; }
@@ -59,15 +60,15 @@ jobs:
           otool -L $L
           otool -l $L | grep -B2 -A6 '__interpose'
           echo "libbtshim imports:"; nm -u $L | tee phone/bt/out/libbtshim.imports
-          for s in _access _close _connect _getsockopt _ioctl _setsockopt _dup2 _setenv _unsetenv _IOServiceNameMatching _IOServiceGetMatchingService _IORegistryEntrySearchCFProperty _IORegistryEntryCreateCFProperty _IORegistryGetRootEntry _IOObjectRelease _CFDataCreate _xpc_connection_send_message_with_reply_sync _xpc_connection_send_message_with_reply _xpc_connection_get_name _xpc_dictionary_create _xpc_dictionary_set_int64 _xpc_dictionary_set_string _xpc_get_type _dispatch_async __os_log_impl __os_log_error_impl __os_log_fault_impl __exit _exit _abort_with_payload __dyld_get_image_vmaddr_slide _pthread_get_stackaddr_np; do grep -qx "$s" phone/bt/out/libbtshim.imports || { echo "missing import $s"; exit 1; }; done
-          strings $L | grep -F 'btshim 6 loaded'
+          for s in _access _close _connect _getsockopt _ioctl _setsockopt _dup2 _setenv _unsetenv _IOServiceNameMatching _IOServiceGetMatchingService _IORegistryEntrySearchCFProperty _IORegistryEntryCreateCFProperty _IORegistryGetRootEntry _IOObjectRelease _CFDataCreate _xpc_connection_send_message_with_reply_sync _xpc_connection_send_message_with_reply _xpc_connection_get_name _xpc_dictionary_create _xpc_dictionary_set_int64 _xpc_dictionary_set_string _xpc_get_type _dispatch_async __os_log_impl __os_log_error_impl __os_log_fault_impl __exit _exit _abort _abort_with_payload __dyld_get_image_vmaddr_slide _pthread_get_stackaddr_np; do grep -qx "$s" phone/bt/out/libbtshim.imports || { echo "missing import $s"; exit 1; }; done
+          strings $L | grep -F 'btshim 7 loaded'
           strings $L | grep -xF '/private/var/run/btshim-runs'
           strings $L | grep -xF 'com.apple.BlueTool'
           strings $L | grep -xF 'BCM4378B1_23.5.549.4090_PCIE_Hei_OS_MUR_20260107.bin'
           strings $L | grep -F 'local-mac-address' | head -3
           otool -l $L | grep -A4 'sectname __interpose' | grep -E 'size'
           ISZ=$(otool -l $L | grep -A4 'sectname __interpose' | awk '/size/{print $2}')
-          [ $((ISZ)) -eq $((19 * 16)) ] || { echo "__interpose size $ISZ, expected 19 tuples"; exit 1; }
+          [ $((ISZ)) -eq $((20 * 16)) ] || { echo "__interpose size $ISZ, expected 20 tuples"; exit 1; }
           strings $L | grep -xF 'H4:POSIX:com.apple.uart.bluetooth,3000000'
           strings $L | grep -xF '/private/var/run/btd-hci.sock'
           [ "$(otool -l $L | grep -c 'sectname __interpose')" = 1 ] || { echo "no __interpose section"; exit 1; }

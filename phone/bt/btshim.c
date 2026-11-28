@@ -43,6 +43,8 @@
  *     _os_log_impl / _os_log_error_impl / _os_log_fault_impl (format + decoded arguments + calling address in
  *     bluetoothd, 400 lines per process for the first 3 launches counted in /private/var/run/btshim-runs, then 40)
  *     and _exit / exit / abort_with_payload (code or reason, caller and 4 frames, static bluetoothd addresses).
+ *   - btshim 7: abort() traced too (bt6 died in AssertFail -> abort after a VSC answered without its return
+ *     parameters); os_log errors/faults get their own budget; btd 7 restarts the launch counter at every boot.
  *     The cause found by reading bluetoothd (Write_Default_Erroneous_Data_Reporting refused for a missing
  *     Supported_Commands bit) is fixed in btd 6.
  * Every step is one "BT: shim[pid name]: ..." line on stderr; launchd points it at /dev/null, which kernel 0048 copies
@@ -497,11 +499,19 @@ static void frames(char *o, size_t ol, const void *fp0)
 	}
 }
 
+static volatile int g_n_oslog_err;
 static void oslog_line(const char *lvl, const char *fmt, const uint8_t *buf, uint32_t size, const void *ra)
 {
-	int n = __sync_add_and_fetch(&g_n_oslog, 1);
-	if (n > (g_runs <= 3 ? 400 : 40))
-		return;
+	/* btshim 7: errors and faults have their own budget (150, 30 after the 3rd launch), the rest 400 / 40 */
+	if (lvl[0] == 'E' || lvl[0] == 'F') {
+		int n = __sync_add_and_fetch(&g_n_oslog_err, 1);
+		if (n > (g_runs <= 3 ? 150 : 30))
+			return;
+	} else {
+		int n = __sync_add_and_fetch(&g_n_oslog, 1);
+		if (n > (g_runs <= 3 ? 400 : 40))
+			return;
+	}
 	char a[160];
 	size_t al = 0;
 	a[0] = 0;
@@ -590,6 +600,17 @@ static void my_abort_with_payload(uint32_t ns, uint64_t code, void *payload, uin
 }
 DYLD_INTERPOSE(my_abort_with_payload, abort_with_payload)
 
+/* btshim 7: abort() (bt6: bluetoothd's AssertFail 0x1000fb708 ends in abort, seen only as a kernel CRASH sig 6 line):
+ * the caller and 5 frames, static bluetoothd addresses (0x1000fb750 = AssertFail, the next frame = the asserting parser) */
+static void my_abort(void)
+{
+	char f[96];
+	frames(f, sizeof(f), __builtin_frame_address(0));
+	say("abort() called from %llx ; frames%s", st_addr(__builtin_return_address(0)), f);
+	abort();
+}
+DYLD_INTERPOSE(my_abort, abort)
+
 static void count_runs(void)
 {
 	int fd = open(BTSHIM_RUNS, O_RDWR | O_CREAT, 0644);
@@ -645,6 +666,6 @@ __attribute__((constructor)) static void btshim_init(void)
 		setenv("BT_HCI_TRANSPORT", BTSHIM_TRANSPORT, 1);
 	if (strcmp(getprogname(), "bluetoothd") == 0)
 		count_runs();
-	say("btshim 6 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit traced",
+	say("btshim 7 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit + abort traced",
 	    addr, from, envw, getenv("BT_HCI_TRANSPORT"), g_runs);
 }
