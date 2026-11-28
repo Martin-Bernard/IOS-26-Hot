@@ -62,8 +62,6 @@
 #include <termios.h>
 #include <unistd.h>
 #include <mach/mach.h>
-#include <mach-o/dyld.h>
-#include <os/log.h>
 #include <pthread.h>
 #include <dispatch/dispatch.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -461,6 +459,11 @@ static int parse_addr(const char *t, uint8_t *o)
 }
 
 /* ---- btshim 6: what bluetoothd logs, and how it ends ---- */
+/* declared here rather than through <os/log.h> / <mach-o/dyld.h> (they clash with the private xpc prototypes above) */
+extern void _os_log_impl(void *dso, void *log, uint8_t type, const char *format, uint8_t *buf, uint32_t size);
+extern void _os_log_error_impl(void *dso, void *log, uint8_t type, const char *format, uint8_t *buf, uint32_t size);
+extern void _os_log_fault_impl(void *dso, void *log, uint8_t type, const char *format, uint8_t *buf, uint32_t size);
+extern intptr_t _dyld_get_image_vmaddr_slide(uint32_t image_index);
 extern void abort_with_payload(uint32_t reason_namespace, uint64_t reason_code, void *payload, uint32_t payload_size,
 			       const char *reason_string, uint64_t reason_flags) __attribute__((noreturn));
 #define BTSHIM_RUNS "/private/var/run/btshim-runs"
@@ -534,15 +537,15 @@ static void oslog_line(const char *lvl, const char *fmt, const uint8_t *buf, uin
 	say("log %s @%llx: %.140s |%s", lvl, st_addr(ra), fmt ? fmt : "(null)", a);
 }
 
-static void my_os_log_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, uint8_t *buf, uint32_t size)
+static void my_os_log_impl(void *dso, void *log, uint8_t type, const char *format, uint8_t *buf, uint32_t size)
 {
-	oslog_line(type == OS_LOG_TYPE_ERROR ? "E" : type == OS_LOG_TYPE_FAULT ? "F" : type == OS_LOG_TYPE_INFO ? "i" :
-		   type == OS_LOG_TYPE_DEBUG ? "d" : "-", format, buf, size, __builtin_return_address(0));
+	oslog_line(type == 0x10 ? "E" : type == 0x11 ? "F" : type == 0x01 ? "i" : type == 0x02 ? "d" : "-", format, buf, size,
+		   __builtin_return_address(0));
 	_os_log_impl(dso, log, type, format, buf, size);
 }
 DYLD_INTERPOSE(my_os_log_impl, _os_log_impl)
 
-static void my_os_log_error_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, uint8_t *buf,
+static void my_os_log_error_impl(void *dso, void *log, uint8_t type, const char *format, uint8_t *buf,
 				 uint32_t size)
 {
 	oslog_line("E", format, buf, size, __builtin_return_address(0));
@@ -550,7 +553,7 @@ static void my_os_log_error_impl(void *dso, os_log_t log, os_log_type_t type, co
 }
 DYLD_INTERPOSE(my_os_log_error_impl, _os_log_error_impl)
 
-static void my_os_log_fault_impl(void *dso, os_log_t log, os_log_type_t type, const char *format, uint8_t *buf,
+static void my_os_log_fault_impl(void *dso, void *log, uint8_t type, const char *format, uint8_t *buf,
 				 uint32_t size)
 {
 	oslog_line("F", format, buf, size, __builtin_return_address(0));
