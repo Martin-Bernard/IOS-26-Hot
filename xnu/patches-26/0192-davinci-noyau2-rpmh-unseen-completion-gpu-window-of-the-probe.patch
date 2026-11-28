@@ -1,0 +1,397 @@
+diff --git a/bsd/dev/sweet_gpu.c b/bsd/dev/sweet_gpu.c
+index dcdcac4..087d387 100644
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -1374,32 +1374,65 @@ sweet_gpu_pool_free(uint64_t pa, uint64_t bytes)
+ #define WIN_SIZE        0x100000000ULL
+ #define WIN_COUNT       64
+ static uint64_t win_used;               /* bit n: window n taken */
++static int win_last_pid[WIN_COUNT];     /* 0192: process that held window n last (0: nobody yet) */
++static uint64_t win_last_abs[WIN_COUNT];        /* 0192: when it gave it back */
+ 
++/*
++ * 0192: a process gets back the window it held last if that one is free. Turnip reads its GPU address range
++ * once, through the connection vkEnumeratePhysicalDevices opens and closes (tu_knl_darwin_load), and keeps it
++ * for the device, which opens a connection of its own (darwin_device_init). Handed another window, the device
++ * maps every buffer outside its connection's range: BoMap kIOReturnBadArgument -> "BoMap failed" ->
++ * VK_ERROR_OUT_OF_DEVICE_MEMORY, iconservicesagent's "device refused ... OutOfMemory(Device)" (perf2, perf2r,
++ * perf3t, perf3us, p1). Then windows nobody held, then the one given back longest ago, so that a process
++ * reopening finds its own.
++ */
++int sweet_gpu_window_alloc(int pid, uint64_t *base, uint64_t *size, bool *same);
+ int
+-sweet_gpu_window_alloc(uint64_t *base, uint64_t *size)
++sweet_gpu_window_alloc(int pid, uint64_t *base, uint64_t *size, bool *same)
+ {
+ 	lck_mtx_lock(&sweet_gpu_lock);
+-	for (unsigned n = 0; n < WIN_COUNT; n++) {
+-		if (!(win_used & (1ULL << n))) {
+-			win_used |= 1ULL << n;
+-			lck_mtx_unlock(&sweet_gpu_lock);
+-			*base = WIN_BASE + n * WIN_SIZE;
+-			*size = WIN_SIZE;
+-			return 0;
++	int pick = -1;
++	for (unsigned n = 0; pick < 0 && pid > 0 && n < WIN_COUNT; n++) {
++		if (!(win_used & (1ULL << n)) && win_last_pid[n] == pid) {
++			pick = (int)n;
++		}
++	}
++	for (unsigned n = 0; pick < 0 && n < WIN_COUNT; n++) {
++		if (!(win_used & (1ULL << n)) && win_last_pid[n] == 0) {
++			pick = (int)n;
++		}
++	}
++	if (pick < 0) {
++		for (unsigned n = 0; n < WIN_COUNT; n++) {
++			if (!(win_used & (1ULL << n)) && (pick < 0 || win_last_abs[n] < win_last_abs[pick])) {
++				pick = (int)n;
++			}
+ 		}
+ 	}
++	if (pick < 0) {
++		lck_mtx_unlock(&sweet_gpu_lock);
++		return -1;
++	}
++	*same = pid > 0 && win_last_pid[pick] == pid;
++	win_used |= 1ULL << pick;
++	win_last_pid[pick] = pid;
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+-	return -1;
++	*base = WIN_BASE + (uint64_t)pick * WIN_SIZE;
++	*size = WIN_SIZE;
++	return 0;
+ }
+ 
++void sweet_gpu_window_free(uint64_t base);
+ void
+ sweet_gpu_window_free(uint64_t base)
+ {
+ 	if (base < WIN_BASE || base >= WIN_BASE + WIN_COUNT * WIN_SIZE) {
+ 		return;
+ 	}
++	unsigned n = (unsigned)((base - WIN_BASE) / WIN_SIZE);
+ 	lck_mtx_lock(&sweet_gpu_lock);
+-	win_used &= ~(1ULL << ((base - WIN_BASE) / WIN_SIZE));
++	win_used &= ~(1ULL << n);
++	win_last_abs[n] = mach_absolute_time();
+ 	lck_mtx_unlock(&sweet_gpu_lock);
+ }
+ 
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index ab9e8a6..6893b2f 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -1,9 +1,13 @@
+ /*
+  * SWEET PM6150L L11C bring-up; see report.md for DT and source evidence.
+  * Sole XNU apps-DRV owner, called from thread context with deep idle disabled.
+- * No sleep/wake programming, SPMI writes, GIC handler, or timeout recovery.
++ * No sleep/wake programming, SPMI writes or GIC handler. A completion that was not seen is
++ * resent once (0192); a TCS still busy at the timeout is left alone, not the whole driver.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
++#if defined(SWEET_RPMH_HOST)
++#include "rpmh_host.h"          /* 0192 host bench (noyau2/banc-rpmh): register model, delay, printf */
++#else
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
+@@ -11,6 +15,7 @@
+ #include <machine/machine_routines.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++#endif
+ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ 
+ /* Live downstream DT has two positional reg entries, no reg-names. */
+@@ -47,6 +52,8 @@ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ #define RH_ARC          3u
+ #define RH_BCM          5u
+ #define RH_TIMEOUT_US   100000u
++#define RH_MASKED_POLLS 256u     /* 0192: samples taken with interrupts masked right after the trigger */
++#define RH_UNOBSERVED   1000     /* 0192: rh_send_once: completed but not seen to run; TCS released */
+ 
+ static vm_offset_t rh_rsc, rh_tcs, rh_dict, rh_db;
+ static uint32_t rh_db_size;
+@@ -55,7 +62,9 @@ static unsigned rh_lock;
+ static bool rh_poisoned;
+ static bool rh_ready;
+ static unsigned rh_logged;
++static unsigned rh_unseen_logged;
+ 
++#if !defined(SWEET_RPMH_HOST)
+ static uint32_t
+ rh_read(vm_offset_t base, uint32_t off)
+ {
+@@ -71,6 +80,7 @@ rh_write(vm_offset_t base, uint32_t off, uint32_t value)
+ 	*(volatile uint32_t *)(base + off) = value;
+ 	__asm__ volatile("dsb osh" ::: "memory");
+ }
++#endif
+ 
+ static bool
+ rh_sync(uint32_t off, uint32_t value)
+@@ -226,10 +236,35 @@ rh_free(unsigned t)
+ 	    !(rh_read(rh_tcs, RH_IRQ_STATUS) & (1u << t));
+ }
+ 
++static bool
++rh_cmd_done(uint32_t status)
++{
++	return status != 0xffffffffu && (status & (RH_ISSUED | RH_COMPLETE)) == (RH_ISSUED | RH_COMPLETE);
++}
++
++/* Completed TCS: clear trigger before mode, free only our commands, give back this TCS's IRQ enable. */
+ static int
+-rh_send_cmds(uint32_t address, unsigned n, const uint32_t *offsets, const uint32_t *values)
++rh_release(unsigned t, uint32_t irq_en)
++{
++	uint32_t b = t * RH_TCS_STRIDE, bit = 1u << t;
++	if (!rh_sync(b + RH_CONTROL, RH_AMC_EN) || !rh_sync(b + RH_CONTROL, 0) ||
++	    !rh_sync(b + RH_ENABLE, 0) || !rh_sync(b + RH_WAIT, 0)) {
++		rh_poisoned = true;
++		return EIO;
++	}
++	rh_write(rh_tcs, RH_IRQ_CLEAR, bit); /* W1C: never clear other TCS bits */
++	if ((rh_read(rh_tcs, RH_IRQ_STATUS) & bit) ||
++	    !rh_sync(RH_IRQ_EN, (rh_read(rh_tcs, RH_IRQ_EN) & ~bit) | (irq_en & bit))) {
++		rh_poisoned = true;
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++rh_send_once(uint32_t address, unsigned n, const uint32_t *offsets, const uint32_t *values, bool resend)
+ {
+-	bool verbose = rh_logged < 4u;
++	bool verbose = rh_logged < 4u || resend;
+ 	if (verbose) {
+ 		rh_logged++;
+ 	}
+@@ -278,71 +313,123 @@ rh_send_cmds(uint32_t address, unsigned n, const uint32_t *offsets, const uint32
+ 		}
+ 		return EBUSY;
+ 	}
+-	/* From here an uncertain write/timeout quarantines our slot for this boot. */
+-	rh_poisoned = true;
++	/*
++	 * 0192: a register that does not read back still stops every access (rh_poisoned); a timeout does
++	 * not any more. Before 0192 every timeout poisoned the driver, and each one in the journals (ldoa9
++	 * perf3u, cx.lvl a1, mss.lvl perf1) ended in the state of a success: TCS idle, every command
++	 * ISSUED+COMPLETE, IRQ status 0 (it stays 0 while our IRQ enable bit is masked: irq=0 in every logged
++	 * vote of 49 boots, so completion was only ever proven by seeing the TCS busy). The thread had been
++	 * interrupted or preempted between the trigger and its first read for longer than the vote lasts, saw
++	 * only the finished state, which stale CMD_STATUS can also give, and polled it for 1.9 s.
++	 */
+ 	uint32_t mask = (1u << n) - 1u;
+ 	if (verbose) {
+-		printf("SWEET RPMH: TCS%u ACTIVE %u commands at %#x (first %#x=%u) irq-enable=%#x\n", t, n, address,
+-		    offsets[0], values[0], irq_en);
++		printf("SWEET RPMH: TCS%u ACTIVE %u commands at %#x (first %#x=%u) irq-enable=%#x%s\n", t, n, address,
++		    offsets[0], values[0], irq_en, resend ? " (resend)" : "");
+ 	}
+ 	for (unsigned c = 0; c < n; ++c) {
+ 		uint32_t cmd = b + c * RH_CMD_STRIDE;
+ 		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) ||
+ 		    !rh_sync(cmd + RH_ADDR, address + offsets[c]) ||
+ 		    !rh_sync(cmd + RH_DATA, values[c])) {
++			rh_poisoned = true;
+ 			return EIO;
+ 		}
+ 	}
+ 	if (!rh_sync(b + RH_WAIT, mask) || !rh_sync(b + RH_ENABLE, mask) ||
+ 	    !rh_sync(b + RH_CONTROL, 0) || !rh_sync(b + RH_CONTROL, RH_AMC_EN)) {
++		rh_poisoned = true;
+ 		return EIO;
+ 	}
++	/* 0192: a slot that is not complete before the trigger and is complete after it was run by it. */
++	uint32_t before[4] = {0, 0, 0, 0};
++	bool fresh = false;
++	for (unsigned c = 0; c < n; ++c) {
++		before[c] = rh_read(rh_tcs, b + RH_CMD_STATUS + c * RH_CMD_STRIDE);
++		fresh |= !rh_cmd_done(before[c]);
++	}
++	/* 0192: trigger and first samples with interrupts masked: nothing can come between them any more. */
++	boolean_t intr = ml_set_interrupts_enabled(FALSE);
++	bool masked = true;
+ 	rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
+ 	uint32_t irq = 0, idle = 0, status[4] = {0, 0, 0, 0};
+ 	bool done = false, progress = false;
+-	for (unsigned us = 0; us < RH_TIMEOUT_US; ++us) {
++	unsigned us = 0;
++	for (; us < RH_TIMEOUT_US; ++us) {
+ 		irq = rh_read(rh_tcs, RH_IRQ_STATUS);
+ 		idle = rh_read(rh_tcs, b + RH_STATUS);
+ 		bool complete = true;
+ 		for (unsigned c = 0; c < n; ++c) {
+ 			status[c] = rh_read(rh_tcs, b + RH_CMD_STATUS + c * RH_CMD_STRIDE);
+-			complete &= status[c] != 0xffffffffu &&
+-			    (status[c] & (RH_ISSUED | RH_COMPLETE)) == (RH_ISSUED | RH_COMPLETE);
++			complete &= rh_cmd_done(status[c]);
+ 		}
+-		/* A fresh IRQ or observed execution transition excludes stale CMD_STATUS. */
++		/* A fresh IRQ, an observed execution transition or a slot completed by this trigger excludes stale CMD_STATUS. */
+ 		progress |= idle == 0 || !complete;
+ 		if (idle && idle != 0xffffffffu && irq != 0xffffffffu &&
+-		    ((irq & bit) || progress) && complete) {
++		    ((irq & bit) || progress || fresh) && complete) {
+ 			done = true;
+ 			break;
+ 		}
+-		delay(1);
++		if (masked && (progress || us + 1u >= RH_MASKED_POLLS)) {
++			(void)ml_set_interrupts_enabled(intr);
++			masked = false;
++		}
++		if (!masked) {
++			delay(1);
++		}
++	}
++	if (masked) {
++		(void)ml_set_interrupts_enabled(intr);
++	}
++	if (done && !progress && !(irq & bit) && rh_unseen_logged < 8u) {
++		rh_unseen_logged++;
++		printf("SWEET RPMH: TCS%u %#x done before the first sample; proven by a command slot it completed (before %#x/%#x/%#x)\n",
++		    t, address, before[0], before[1], before[2]);
+ 	}
+ 	if (verbose || !done) {
+ 		printf("SWEET RPMH: TCS%u done=%d irq=%#x idle=%#x control=%#x cmd-status=%#x/%#x/%#x\n",
+ 		    t, done, irq, idle, rh_read(rh_tcs, b + RH_CONTROL), status[0], status[1], status[2]);
+ 	}
+ 	if (!done) {
+-		printf("SWEET RPMH: timeout; TCS quarantined, IRQ remains masked; no reset/retry\n");
++		bool complete = true;
++		for (unsigned c = 0; c < n; ++c) {
++			complete &= rh_cmd_done(status[c]);
++		}
++		if (idle && idle != 0xffffffffu && irq != 0xffffffffu && complete) {
++			/* Ran (idle for the whole wait, every command ISSUED+COMPLETE) but never seen running: free it. */
++			int error = rh_release(t, irq_en);
++			printf("SWEET RPMH: TCS%u %#x idle with every command complete after %u polls, never seen busy: released%s\n",
++			    t, address, us, error ? " FAILED" : resend ? "" : ", resending once");
++			return error ? error : RH_UNOBSERVED;
++		}
++		printf("SWEET RPMH: timeout; TCS%u still busy, left quarantined (IRQ masked); the other ACTIVE TCS takes the next votes\n", t);
+ 		return ETIMEDOUT;
+ 	}
+-	/* Proven completion: clear trigger before mode, then free only our commands. */
+-	if (!rh_sync(b + RH_CONTROL, RH_AMC_EN) || !rh_sync(b + RH_CONTROL, 0) ||
+-	    !rh_sync(b + RH_ENABLE, 0) || !rh_sync(b + RH_WAIT, 0)) {
+-		return EIO;
+-	}
+-	rh_write(rh_tcs, RH_IRQ_CLEAR, bit); /* W1C: never clear other TCS bits */
+-	if ((rh_read(rh_tcs, RH_IRQ_STATUS) & bit) ||
+-	    !rh_sync(RH_IRQ_EN, (rh_read(rh_tcs, RH_IRQ_EN) & ~bit) | (irq_en & bit))) {
+-		return EIO;
++	int error = rh_release(t, irq_en);
++	if (error) {
++		return error;
+ 	}
+-	rh_poisoned = false;
+ 	if (verbose) {
+ 		printf("SWEET RPMH: ACTIVE vote complete (rail voltage requires hardware verification)\n");
+ 	}
+ 	return 0;
+ }
+ 
++static int
++rh_send_cmds(uint32_t address, unsigned n, const uint32_t *offsets, const uint32_t *values)
++{
++	int error = rh_send_once(address, n, offsets, values, false);
++	if (error == RH_UNOBSERVED) {
++		/* Votes are levels (ARC/BCM) or rail settings (VRM): sending the same one again is harmless. */
++		error = rh_send_once(address, n, offsets, values, true);
++	}
++	if (error == RH_UNOBSERVED) {
++		printf("SWEET RPMH: %#x ran twice without being seen; hardware status complete both times: accepted\n", address);
++		error = 0;
++	}
++	return error;
++}
++
+ static int
+ rh_send(uint32_t address, unsigned mv)
+ {
+diff --git a/iokit/Kernel/arm/SweetAccelerator.cpp b/iokit/Kernel/arm/SweetAccelerator.cpp
+index b568778..206c5fb 100644
+--- a/iokit/Kernel/arm/SweetAccelerator.cpp
++++ b/iokit/Kernel/arm/SweetAccelerator.cpp
+@@ -56,7 +56,7 @@ int sweet_gpu_submit_user(uint64_t ib_iova, uint32_t dwords, uint32_t timeout_ms
+ uint32_t sweet_gpu_submit_user_async(uint64_t ib_iova, uint32_t dwords);
+ int sweet_gpu_wait_fence(uint32_t fence, uint32_t timeout_ms);
+ void flush_dcache64(addr64_t addr, unsigned count, int phys);
+-int sweet_gpu_window_alloc(uint64_t *base, uint64_t *size);
++int sweet_gpu_window_alloc(int pid, uint64_t *base, uint64_t *size, bool *same);
+ void sweet_gpu_window_free(uint64_t base);
+ int sweet_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages);
+ int sweet_gpu_map_at_noflush(uint64_t iova, const uint64_t *pages, uint32_t npages);
+@@ -272,6 +272,7 @@ class SweetAcceleratorUserClient : public IOUserClient {
+ 	bool fSystem;                   /* backboardd / SpringBoard: no pool cap, and the reserve is theirs */
+ 	bool fCapLogged;
+ 	uint32_t fFailLogged;            /* 0191: refused v2 calls logged for this client (at most 6) */
++	bool fEverBO;                   /* 0192: a buffer was made or imported: its window may hold GPU mappings */
+ 	bool v2PoolAllowed(uint64_t len);
+ 
+ 	int addMemory(IOMemoryDescriptor *md, uint64_t *handle, uint64_t *va);
+@@ -313,10 +314,13 @@ SweetAcceleratorUserClient::initWithTask(task_t owningTask, void *securityID, UI
+ 		fBOCap = 256;
+ 		fBO = IONewZero(SweetV2BO, fBOCap);
+ 		fPageBuf = IONew(uint64_t, SWEET_V2_PAGEBUF);
+-		if (fBO == NULL || fPageBuf == NULL || sweet_gpu_window_alloc(&fWinBase, &fWinSize)) {
++		bool same = false;
++		if (fBO == NULL || fPageBuf == NULL || sweet_gpu_window_alloc(fPid, &fWinBase, &fWinSize, &same)) {
+ 			IOLog("SWEET MTL: v2 client: no GPU window\n");
+ 			return false;
+ 		}
++		IOLog("SWEET MTL: v2 %s[%d] open: GPU window %llu%s\n", fName, fPid,
++		    (fWinBase >> 32) - 16, same ? " (the one it held last)" : "");
+ 		fEpoch = sweet_gpu_recoveries();
+ 		fSystem = !strcmp(fName, "backboardd") || !strcmp(fName, "SpringBoard");
+ 		fV2 = true;
+@@ -372,6 +376,24 @@ SweetAcceleratorUserClient::clientClose(void)
+ {
+ 	if (fV2) {
+ 		(void)sweet_v2_reap_retired();
++		/*
++		 * 0192: a connection that never made a buffer has nothing mapped in its window, so nothing of it can be
++		 * on the GPU: give the window back now, inside IOServiceClose. free() waits for the last fence of the
++		 * whole GPU first (backboardd's work at boot: 2-40 ms), and Turnip's device connection, opened right
++		 * after its enumeration probe closes, got another window whenever that wait was still running.
++		 */
++		IOLockLock(fLock);
++		if (!fEverBO && fWinSize != 0) {
++			uint64_t win = fWinBase;
++			fWinSize = 0;
++			fWinBase = 0;
++			IOLockUnlock(fLock);
++			sweet_gpu_window_free(win);
++			IOLog("SWEET MTL: v2 %s[%d] close: no buffer, GPU window %llu given back at once\n", fName, fPid,
++			    (win >> 32) - 16);
++		} else {
++			IOLockUnlock(fLock);
++		}
+ 	}
+ 	terminate();
+ 	return kIOReturnSuccess;
+@@ -546,7 +568,9 @@ SweetAcceleratorUserClient::externalMethod(uint32_t selector, IOExternalMethodAr
+ 		} else {
+ 			r = v2Method(selector, isz ? args->structureInput : NULL, isz, o, &osz);
+ 		}
+-		if (r != kIOReturnSuccess && fFailLogged < 6) {
++		/* 0192: WaitFence answers Timeout every 100 ms slice of a normal wait (p2: the 6 lines went to it) */
++		if (r != kIOReturnSuccess && fFailLogged < 6 &&
++		    !(r == kIOReturnTimeout && (tunnel ? w[1] : selector) == NativeAdrenoMethodWaitFence)) {
+ 			/* 0191: a refused call is a VK_ERROR_* in Turnip (OutOfMemory(Device) in the MTL2 line): name it */
+ 			const uint8_t *p = tunnel ? (const uint8_t *)(w + 2) : (const uint8_t *)args->structureInput;
+ 			uint32_t psz = tunnel ? isz - 8 : isz;
+@@ -715,6 +739,7 @@ SweetAcceleratorUserClient::v2NewSlot(IOMemoryDescriptor *md, uint64_t bytes, bo
+ 	fBO[i].bytes = bytes;
+ 	fBO[i].iova = 0;
+ 	fBO[i].imported = imported;
++	fEverBO = true;
+ 	*handle = i + 1;
+ 	return kIOReturnSuccess;
+ }
