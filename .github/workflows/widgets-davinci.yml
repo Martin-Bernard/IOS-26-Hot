@@ -1,11 +1,12 @@
 name: widgets-davinci
 
-# widgets3 (Xiaomi Mi 9T "davinci"): libhot_widgets.dylib, inserted into installd, accepts the arm64e-only capability
-# mismatch that makes installd drop every app extension (widgets) on a non-PAC host: phone/widgets/build-davinci.sh.
+# widgets3/widgets4 (Xiaomi Mi 9T "davinci"): libhot_widgets.dylib, inserted into lsd and installd, accepts the arm64e-only
+# capability mismatch that makes lsd (iOS 26 system content enumeration) and installd drop every app extension (widgets) on a
+# non-PAC host: phone/widgets/build-davinci.sh.
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-widgets3]
+    branches: [davinci-widgets3, davinci-widgets4]
     paths:
       - "phone/widgets/**"
       - ".github/workflows/widgets-davinci.yml"
@@ -43,14 +44,17 @@ jobs:
           otool -L $L
           otool -l $L | grep -A4 LC_BUILD_VERSION || true
           echo "imports:"; nm -u $L | tee phone/widgets/out/libhot_widgets.imports
-          for s in _objc_getClass _sel_registerName _class_getInstanceMethod _method_setImplementation _method_getTypeEncoding _objc_autorelease _CFDictionaryCreateMutableCopy _CFDictionarySetValue _CFDictionaryRemoveValue _CFDictionaryGetValue _CFDictionaryContainsKey _CFDictionaryGetCount _kCFBooleanTrue _getprogname __dyld_register_func_for_add_image _write; do grep -qx "$s" phone/widgets/out/libhot_widgets.imports || { echo "missing import $s"; exit 1; }; done
+          for s in _objc_getClass _sel_registerName _class_getInstanceMethod _method_setImplementation _method_getTypeEncoding _objc_autorelease _CFDictionaryCreateMutableCopy _CFDictionarySetValue _CFDictionaryRemoveValue _CFDictionaryGetValue _CFDictionaryContainsKey _CFDictionaryGetCount _kCFBooleanTrue _getprogname _getpid __dyld_register_func_for_add_image _write _open; do grep -qx "$s" phone/widgets/out/libhot_widgets.imports || { echo "missing import $s"; exit 1; }; done
           strings $L | grep -xF 'MICapabilitiesManager'
           strings $L | grep -xF 'checkCapabilities:withOptions:error:'
           strings $L | grep -xF 'MismatchedCapabilities'
           strings $L | grep -xF 'CapabilitiesMatch'
           strings $L | grep -xF 'arm64e'
           strings $L | grep -xF 'installd'
-          strings $L | grep -F 'widgets3 arm64e accepted #%lu'
+          strings -n 3 $L | grep -xF 'lsd'
+          strings $L | grep -F '/private/var/tmp/hot_widgets-%s.txt'
+          strings $L | grep -F 'arm64e accepted #%lu'
+          strings $L | grep -F 'hot: %s[%d]: widgets4 %s'
           SZ=$(stat -f %z $L); echo "size $SZ"
           [ "$SZ" -le 131072 ] || { echo "libhot_widgets unexpectedly big: $SZ"; exit 1; }
           codesign -v $L

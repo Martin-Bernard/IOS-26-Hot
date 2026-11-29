@@ -1,6 +1,6 @@
 #!/bin/sh
-# widgets3: libhot_widgets.dylib for iOS arm64 into phone/widgets/out (signed ad hoc), inserted into installd by the
-# kernel (/private/var/local/inject.conf line "/usr/local/lib/libhot_widgets.dylib installd").
+# widgets3/widgets4: libhot_widgets.dylib for iOS arm64 into phone/widgets/out (signed ad hoc), inserted into lsd and installd
+# by the kernel (/private/var/local/inject.conf line "/usr/local/lib/libhot_widgets.dylib installd lsd").
 set -e
 cd "$(dirname "$0")"
 ROOT=$(cd ../.. && pwd)
