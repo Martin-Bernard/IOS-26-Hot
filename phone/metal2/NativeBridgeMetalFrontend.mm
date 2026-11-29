@@ -3384,11 +3384,14 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
    {
     noload::Counters &n=noload::counters();
     uint64_t rt[8]={0,0,0,0,0,0,0,0};nmb_sweet_overwrite_counters(rt);
-    row("L noload%d first%llu fit%llu marked%llu unfit%llu/%llu/%llu/%llu/%llu refused%llu undone%llu off%llu rt%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+    // perf14: two rows (a row stops at 90 characters: perf12's single row lost its last six counters, the ones that said
+    // why every marked load stayed a LOAD, and lit-perf12 then read a stale row).
+    row("L noload%d first%llu fit%llu marked%llu unfit%llu/%llu/%llu/%llu/%llu off%llu",
      noload::enabled()?1:0,(unsigned long long)n.first.load(),(unsigned long long)n.fit.load(),(unsigned long long)n.marked.load(),
      (unsigned long long)n.unfit[1].load(),(unsigned long long)n.unfit[2].load(),(unsigned long long)n.unfit[3].load(),
-     (unsigned long long)n.unfit[4].load(),(unsigned long long)n.unfit[5].load(),(unsigned long long)n.refusedTotal(),
-     (unsigned long long)n.undone.load(),(unsigned long long)n.off.load(),(unsigned long long)rt[0],(unsigned long long)rt[1],
+     (unsigned long long)n.unfit[4].load(),(unsigned long long)n.unfit[5].load(),(unsigned long long)n.off.load());
+    row("LR refused%llu undone%llu rt%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",(unsigned long long)n.refusedTotal(),
+     (unsigned long long)n.undone.load(),(unsigned long long)rt[0],(unsigned long long)rt[1],
      (unsigned long long)rt[2],(unsigned long long)rt[3],(unsigned long long)rt[4],(unsigned long long)rt[5],(unsigned long long)rt[6],
      (unsigned long long)rt[7]);
    }

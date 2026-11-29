@@ -6,7 +6,7 @@ name: hotmetal2-davinci
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-perf, davinci-perf12]
+    branches: [davinci-perf, davinci-perf12, davinci-perf14]
     paths:
       - "phone/metal2/**"
       - "tools/build-m2v-bridge.sh"
@@ -118,6 +118,7 @@ jobs:
           strings -a "$B/HotMetal2" | grep -c "X ok%llu other%llu x3%s" || { echo "perf10 index-read telemetry missing"; exit 1; }
           strings -a "$B/HotMetal2" | grep -c "K none%llu range%llu tail%llu whole%llu nopipe%llu" || { echo "perf11 compute write-window telemetry missing"; exit 1; }
           strings -a "$B/HotMetal2" | grep -c "L noload%d first%llu fit%llu marked%llu" || { echo "perf12 overwritten-load telemetry missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "LR refused%llu undone%llu rt%llu" || { echo "perf14 second L row missing"; exit 1; }
           strings -a "$B/HotMetal2" | grep -c "M2V_NOLOAD" || { echo "perf12 switch missing"; exit 1; }
           if cmp -s rel/Extensions/HotMetal2.bundle/_CodeSignature/CodeResources "$B/_CodeSignature/CodeResources"; then echo "CodeResources: same as the release"; else echo "CodeResources: changed"; fi
           ls -la "$B" "$B/_CodeSignature"

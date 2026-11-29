@@ -117,6 +117,17 @@ int main() {
     units++; if (unitBox(0, 0, 1125, 2435.5, 0, b) && !noload::fills(b, 1125, 2436)) unitsOk++;
     units++; if (unitBox(-8, -8, 1200, 2500, 0, b) && noload::fills(b, 1125, 2436)) unitsOk++;
     units++; if (noload::plainFormat(80) && noload::plainFormat(115) && !noload::plainFormat(552) && !noload::plainFormat(90)) unitsOk++;
+    // perf14 (metal2vulkan 0109): the runtime keeps a marked LOAD only for an attachment whose format the load pass rewrites
+    // (ExtendedRange::of, metal2vulkan's format/mod.rs: the 13 Metal codes below, from metal/generated.rs). No format the
+    // plugin marks is one of them, and every format it marks is a plain 8-bit or half 4-channel format (no unused bit).
+    {
+      const uint64_t rewritten[13] = {554, 555, 552, 553, 550, 551, 576, 578, 577, 579, 26, 66, 116};
+      bool good = true;
+      for (uint64_t pf : rewritten) good = good && !noload::plainFormat(pf);
+      for (uint64_t pf = 0; pf < 4096; pf++)
+        if (noload::plainFormat(pf)) good = good && (pf == 70 || pf == 71 || pf == 80 || pf == 81 || pf == 115);
+      units++; if (good) unitsOk++;
+    }
   }
   printf("noload: %d fills drawn, %d overwrite the whole target, rule says %d of them (missed %d), naive rule %d (missed %d), %d unread ; units %d/%d\n",
          20000 - unread, full, fit, missed, naiveFit, naiveMissed, unread, unitsOk, units);
