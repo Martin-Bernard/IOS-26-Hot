@@ -1,0 +1,180 @@
+diff --git a/iokit/Kernel/arm/SweetHapticsReady.cpp b/iokit/Kernel/arm/SweetHapticsReady.cpp
+new file mode 100644
+index 0000000..bbc3b58
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetHapticsReady.cpp
+@@ -0,0 +1,51 @@
++/*
++ * 0198 son8 (davinci): AHSFirmwareReadyNotifier, the "haptics firmware is up" marker audiomxd waits for.
++ *
++ * AudioToolbox 23F84 (AudioToolboxServerInit -> HapticServerManager, HapticServerManager.mm): the haptic server
++ * (AVHapticServer = the NSXPCListener of com.apple.audio.hapticd, a MachService of the audiomxd job) is created
++ * only when HapticServerDependencyReadinessObserver::checkAndExecuteInternal sees BOTH "VAD routed" (the haptics
++ * VAD has an active 'pact' port) and "FW ready". FW ready = IOServiceGetMatchingService(IOServiceMatching(
++ * "AHSFirmwareReadyNotifier")) at init, else an IOServiceAddMatchingNotification(IOServiceFirstMatch) on the same
++ * class ("AHSFirmwareReadyNotifier presence indicates FW is ready."). On Apple parts the haptics support driver
++ * publishes it once the actuator firmware runs; SWEET has none, so the listener was never created: launchd held
++ * the port, every CHHapticEngine (UIKit feedback, the haptic tracks of every ringtone in mediaplaybackd, system
++ * sound vibes) timed out after 1 s with NSCocoaErrorDomain 4099 (son7: 66 times in 120 s), ringtone previews
++ * stayed silent and nothing ever reached the Actuator device of HotAudio (-> /dev/hakios-haptic).
++ *
++ * Presence marker only: no user client, no property, no hardware. Boot-arg davinciahs=0 leaves it unpublished
++ * (behaviour before son8).
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
++
++class AHSFirmwareReadyNotifier : public IOService {
++	OSDeclareDefaultStructors(AHSFirmwareReadyNotifier);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AHSFirmwareReadyNotifier, IOService);
++
++bool
++AHSFirmwareReadyNotifier::start(IOService *provider)
++{
++	uint32_t on = 1;
++
++	(void)PE_parse_boot_argn("davinciahs", &on, sizeof(on));
++	if (!on) {
++		IOLog("SWEET HAPTICS: AHSFirmwareReadyNotifier not published (davinciahs=0)\n");
++		return false;
++	}
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	registerService();
++	IOLog("SWEET HAPTICS: AHSFirmwareReadyNotifier registered (haptics firmware ready marker for audiomxd hapticd)\n");
++	return true;
++}
++#endif /* SWEET */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 45c002c..9b78df5 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -97,6 +97,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = AppleMobileFileIntegrity;"
+     "   },"
++    "   {"
++    "     'IOClass'         = AHSFirmwareReadyNotifier;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AHSFirmwareReadyNotifier;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 308c159..3c65442 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -24,4 +24,5 @@ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitc
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp
++iokit/Kernel/arm/SweetHapticsReady.cpp                           optional iokitcpp
+ 
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+index 9213fae..914bce9 100644
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -60,7 +60,7 @@
+ #include <arm/rtclock.h>
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-extern void sweet_rt_pop(uint64_t late);
++extern void sweet_rt_pop(uint64_t late, uint64_t pc, uint64_t lr, unsigned int user_mode, unsigned int cpu);
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+ #include <IOKit/IOPlatformExpert.h>
+@@ -368,7 +368,9 @@ rtclock_intr(__unused unsigned int is_user_context)
+ 		    -(abstime - cdp->rtcPop),
+ 		    user_mode ? pc : VM_KERNEL_UNSLIDE(pc), user_mode);
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+-		sweet_rt_pop(abstime - cdp->rtcPop);
++		/* 0198 son8: where the CPU was when the late pop was finally taken (end of a masked section, idle...) */
++		sweet_rt_pop(abstime - cdp->rtcPop, user_mode ? 0 : VM_KERNEL_UNSLIDE(pc),
++		    (regs && !user_mode) ? VM_KERNEL_UNSLIDE(get_saved_state_lr(regs)) : 0, user_mode, cdp->cpu_number);
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+ 	}
+ 
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index e311d7c..5129581 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -365,7 +365,7 @@ extern char *proc_name_address(struct proc *p);
+  * either way); bit 1 = realtime spill/steal between the A55 (E) and A76 (P) clusters (sched_rt.c).
+  */
+ uint32_t sweet_rt_init(void);
+-void sweet_rt_pop(uint64_t late);
++void sweet_rt_pop(uint64_t late, uint64_t pc, uint64_t lr, unsigned int user_mode, unsigned int cpu);
+ bool sweet_rt_refused(thread_t thread);
+ static uint32_t sweet_rt_mode = 3;
+ static uint64_t sweet_rt_ms;
+@@ -373,6 +373,9 @@ static struct {
+ 	uint64_t win, max, tmax;
+ 	uint32_t n, ne, n1, n5, t1, refused, cpu;
+ 	char name[17], rname[17];
++	uint64_t tpc, tlr;               /* 0198 son8: worst late pop of the window, unslid kernel pc/lr (0 = user) */
++	uint32_t tcpu, tuser, t5;
++	char tname[17];
+ } sweet_rt;
+ 
+ uint32_t
+@@ -384,17 +387,27 @@ sweet_rt_init(void)
+ }
+ 
+ void
+-sweet_rt_pop(uint64_t late)
++sweet_rt_pop(uint64_t late, uint64_t pc, uint64_t lr, unsigned int user_mode, unsigned int cpu)
+ {
+ 	if (!sweet_rt_ms || late > 1000 * sweet_rt_ms) {
+ 		return; /* not armed yet, or a pop with no deadline */
+ 	}
+ 	if (late > sweet_rt.tmax) {
++		thread_t th = current_thread();
++		void *bsd_info = th ? get_bsdtask_info(get_threadtask(th)) : NULL;
+ 		sweet_rt.tmax = late;
++		sweet_rt.tpc = pc;
++		sweet_rt.tlr = lr;
++		sweet_rt.tuser = user_mode;
++		sweet_rt.tcpu = cpu;
++		strlcpy(sweet_rt.tname, bsd_info ? proc_name_address(bsd_info) : "kernel_task", sizeof(sweet_rt.tname));
+ 	}
+ 	if (late > sweet_rt_ms) {
+ 		sweet_rt.t1++;
+ 	}
++	if (late > 5 * sweet_rt_ms) {
++		sweet_rt.t5++;
++	}
+ }
+ 
+ bool
+@@ -440,13 +453,16 @@ sweet_rt_report(uint64_t now)
+ 	}
+ 	if (sweet_rt.win) {
+ 		printf("SWEET RT: 10s: rt dispatches %u (%u on A55), wake latency max %llu us (cpu %u, %s), >1ms %u, >5ms %u; "
+-		    "timer pops late max %llu us, >1ms %u; rt refused for workload id %u (last %s), davincirt=%u\n",
++		    "timer pops late max %llu us, >1ms %u; rt refused for workload id %u (last %s), davincirt=%u; "
++		    "late pop >5ms %u, worst on cpu %u at %s pc 0x%llx lr 0x%llx (%s)\n",
+ 		    sweet_rt.n, sweet_rt.ne, sweet_rt.max * 1000 / ms, sweet_rt.cpu, sweet_rt.name, sweet_rt.n1, sweet_rt.n5,
+-		    sweet_rt.tmax * 1000 / ms, sweet_rt.t1, sweet_rt.refused, sweet_rt.rname, sweet_rt_mode);
++		    sweet_rt.tmax * 1000 / ms, sweet_rt.t1, sweet_rt.refused, sweet_rt.rname, sweet_rt_mode,
++		    sweet_rt.t5, sweet_rt.tcpu, sweet_rt.tuser ? "user" : "kernel", sweet_rt.tpc, sweet_rt.tlr, sweet_rt.tname);
+ 	}
+ 	sweet_rt.win = now;
+-	sweet_rt.n = sweet_rt.ne = sweet_rt.n1 = sweet_rt.n5 = sweet_rt.t1 = 0;
+-	sweet_rt.max = sweet_rt.tmax = 0;
++	sweet_rt.n = sweet_rt.ne = sweet_rt.n1 = sweet_rt.n5 = sweet_rt.t1 = sweet_rt.t5 = 0;
++	sweet_rt.max = sweet_rt.tmax = sweet_rt.tpc = sweet_rt.tlr = 0;
++	sweet_rt.tname[0] = '\0';
+ }
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
