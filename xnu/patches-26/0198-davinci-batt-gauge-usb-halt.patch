@@ -1,0 +1,907 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 5e1de79..8a5124c 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -265,9 +265,12 @@ sweet_usb_probe(void)
+ #define DEPCMD_SETEPCONFIG      1
+ #define DEPCMD_SETTRANSFRESOURCE 2
+ #define DEPCMD_SETSTALL         4
++#define DEPCMD_CLEARSTALL       5       /* 0198: also resets the endpoint's sequence number (data toggle) */
+ #define DEPCMD_STARTTRANSFER    6
++#define DEPCMD_ENDTRANSFER      8       /* 0198 */
+ #define DEPCMD_DEPSTARTCFG      9
+ #define DEPCMD_CMDACT           (1u << 10)
++#define DEPCMD_HIPRI_FORCERM    (1u << 11)      /* 0198: End Transfer without waiting for the bus */
+ 
+ #define TRB_HWO         (1u << 0)
+ #define TRB_LST         (1u << 1)
+@@ -326,6 +329,14 @@ static struct {
+ 	uint16_t    ntb_seq;
+ 	uint32_t    rx_armed;               /* length of the armed RX TRB */
+ 	uint32_t    ntb_logged;
++	/* 0198: transfers in flight per physical endpoint (StartTransfer done, no XferComplete yet) and their
++	 * resource index (for End Transfer); lengths to start a cut transfer again; ClearFeature(HALT) counters */
++	bool        xfer_on[6];
++	uint8_t     rsc[6];
++	uint32_t    tx_len, int_len;
++	uint32_t    halt_win[6];            /* in the current 10 s window */
++	uint32_t    halt_restarts;
++	uint64_t    halt_total;
+ } ud;
+ 
+ /*
+@@ -415,7 +426,26 @@ ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl
+ 		ud_sync(buf, len);
+ 	}
+ 	uint64_t tpa = ud.dma_pa + trb;
+-	ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0);
++	if (ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0) == 0 && ep < 6) {
++		/* 0198: DEPCMD[22:16] = transfer resource index, needed by End Transfer */
++		ud.rsc[ep] = (uint8_t)((dwc_rd(DEPCMD(ep)) >> 16) & 0x7f);
++		ud.xfer_on[ep] = true;
++	}
++}
++
++/*
++ * 0198: stop the transfer in flight on a data endpoint (Linux dwc3_stop_active_transfer: End Transfer with ForceRM and
++ * the resource index StartTransfer gave, then 100 us). Its TRB keeps HWO set if it never completed.
++ */
++static void
++ud_end_transfer(unsigned ep)
++{
++	if (ep >= 6 || !ud.xfer_on[ep]) {
++		return;
++	}
++	(void)ud_epcmd(ep, DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | ((uint32_t)ud.rsc[ep] << 16), 0, 0, 0);
++	delay(100);
++	ud.xfer_on[ep] = false;
+ }
+ 
+ static void
+@@ -524,10 +554,12 @@ static void
+ ud_notify_connected(void)
+ {
+ 	uint8_t *n = (uint8_t *)(ud.dma + UD_NOTIFY);
++	ud_end_transfer(EP_INT);        /* 0198: never a 2nd StartTransfer on a busy endpoint */
+ 	n[0] = 0xa1; n[1] = 0x00;       /* NETWORK_CONNECTION */
+ 	n[2] = 1; n[3] = 0;             /* connected */
+ 	n[4] = 0; n[5] = 0;             /* interface 0 */
+ 	n[6] = 0; n[7] = 0;
++	ud.int_len = 8;
+ 	ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 8, TRBCTL_NORMAL);
+ }
+ 
+@@ -540,10 +572,149 @@ ud_notify_speed(void)
+ {
+ 	/* CONNECTION_SPEED_CHANGE, interface 0, 8 bytes: DL and UL 480 000 000 bit/s */
+ 	static const uint8_t n[16] = { 0xa1, 0x2a, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x38, 0x9c, 0x1c, 0x00, 0x38, 0x9c, 0x1c };
++	ud_end_transfer(EP_INT);        /* 0198 */
+ 	memcpy((void *)(ud.dma + UD_NOTIFY), n, sizeof(n));
++	ud.int_len = 16;
+ 	ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 16, TRBCTL_NORMAL);
+ }
+ 
++/*
++ * 0198: ClearFeature(ENDPOINT_HALT) from the host. USB 2.0 9.4.5: the endpoint's data toggle goes back to DATA0, halted
++ * or not; Windows' UsbNcm sends it after each pipe reset and resets its own side. Before, the request was only answered:
++ * no Clear Stall (the controller kept its sequence number) and the transfer the host had cut was never started again,
++ * so the next read failed and Windows reset the pipe again, every 2 ms (29/11: 6.6 M lines for 0x81 and 1.3 M for 0x82
++ * in 5 h, TX stuck on one TRB of 953 bytes). Now as Linux dwc3 (__dwc3_gadget_ep_set_halt, value 0): End Transfer, Clear
++ * Stall, then the transfer that was cut (TRB still owned by the controller) starts again from its first byte.
++ */
++static void
++ud_ep_clear_halt(unsigned ep)
++{
++	uint32_t trb = ep == EP_RX ? UD_TRB_RX : ep == EP_TX ? UD_TRB_TX : UD_TRB_INT;
++	volatile uint32_t *t = (volatile uint32_t *)(ud.dma + trb);
++	bool tx = ep == EP_TX && ud.lock != NULL;
++	if (tx) {
++		lck_mtx_lock(ud.lock);
++	}
++	bool was_on = ud.xfer_on[ep];
++	ud_end_transfer(ep);
++	(void)ud_epcmd(ep, DEPCMD_CLEARSTALL, 0, 0, 0);
++	ud_sync(trb, 16);
++	if (was_on && (t[3] & TRB_HWO)) {
++		/* not completed: no XferComplete will come for it; a completed one has its event on the way */
++		ud.halt_restarts++;
++		if (ep == EP_RX) {
++			ud_rx_arm();
++		} else if (ep == EP_TX) {
++			ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, ud.tx_len, TRBCTL_NORMAL);
++		} else {
++			ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, ud.int_len, TRBCTL_NORMAL);
++		}
++	}
++	if (tx) {
++		lck_mtx_unlock(ud.lock);
++	}
++}
++
++/*
++ * 0198: USB reset or disconnect: the host forgets the configuration, so do we (Linux: stop the active transfers, clear
++ * the stalls, function disabled; endpoints set up again at SET_CONFIGURATION). Before, only the address was cleared, and
++ * SET_CONFIGURATION after a reset (29/11 08:25 at 33 s: "configured (1)" without "NCM endpoints configured") kept the
++ * endpoints of the old session: TX never completed again, 5 h of ClearFeature(HALT).
++ */
++static void
++ud_deconfigure(const char *why)
++{
++	if (!ud.configured) {
++		return;
++	}
++	if (ud.lock != NULL) {
++		lck_mtx_lock(ud.lock);
++	}
++	ud_end_transfer(EP_RX);
++	ud_end_transfer(EP_TX);
++	ud_end_transfer(EP_INT);
++	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT)));
++	ud.configured = false;
++	ud.tx_busy = false;
++	ud.notify_conn_pending = false;
++	unsigned dropped = ud.txq_count;
++	while (ud.txq_count > 0) {
++		mbuf_freem(ud.txq[ud.txq_head]);
++		ud.txq_head = (ud.txq_head + 1) % UD_TXQ;
++		ud.txq_count--;
++	}
++	if (ud.lock != NULL) {
++		lck_mtx_unlock(ud.lock);
++	}
++	ud_link_event(false);
++	printf("USB: %s: data endpoints stopped, %u queued frames dropped; set up again at SET_CONFIGURATION (0198)\n",
++	    why, dropped);
++}
++
++/*
++ * 0198: one console line per setup packet, except repeats: the 4th and later copies of the same 8 bytes within 10 s are
++ * counted and summed up in one line every 10 s (ud_setup_log_flush), with the ClearFeature(HALT) counts per endpoint.
++ */
++#define UD_REP_SLOTS 8
++static struct {
++	uint8_t  pkt[8];
++	uint32_t shown, hidden;
++	bool     used;
++} ud_rep[UD_REP_SLOTS];
++static uint64_t ud_rep_hidden_total;
++
++static bool
++ud_setup_log_allowed(const uint8_t *st)
++{
++	unsigned i, free_slot = UD_REP_SLOTS;
++	for (i = 0; i < UD_REP_SLOTS; i++) {
++		if (!ud_rep[i].used) {
++			if (free_slot == UD_REP_SLOTS) {
++				free_slot = i;
++			}
++		} else if (memcmp(ud_rep[i].pkt, st, 8) == 0) {
++			break;
++		}
++	}
++	if (i == UD_REP_SLOTS) {
++		if (free_slot == UD_REP_SLOTS) {
++			return true;            /* 8 other packets this window: printed, not tracked */
++		}
++		i = free_slot;
++		memcpy(ud_rep[i].pkt, st, 8);
++		ud_rep[i].used = true;
++		ud_rep[i].shown = 0;
++		ud_rep[i].hidden = 0;
++	}
++	if (ud_rep[i].shown < 3) {
++		ud_rep[i].shown++;
++		return true;
++	}
++	ud_rep[i].hidden++;
++	ud_rep_hidden_total++;
++	return false;
++}
++
++static void
++ud_setup_log_flush(void)
++{
++	for (unsigned i = 0; i < UD_REP_SLOTS; i++) {
++		if (ud_rep[i].used && ud_rep[i].hidden) {
++			const uint8_t *p = ud_rep[i].pkt;
++			printf("SWEET USB: setup %02x %02x %04x %04x len %u: %u more in 10 s, not shown (%llu since boot)\n",
++			    p[0], p[1], (unsigned)(p[2] | p[3] << 8), (unsigned)(p[4] | p[5] << 8), (unsigned)(p[6] | p[7] << 8),
++			    ud_rep[i].hidden, (unsigned long long)ud_rep_hidden_total);
++		}
++		ud_rep[i].used = false;
++	}
++	if (ud.halt_win[EP_TX] || ud.halt_win[EP_INT] || ud.halt_win[EP_RX]) {
++		printf("USB: host cleared endpoint halts in 10 s: 0x81 x%u, 0x82 x%u, 0x01 x%u (%llu since boot, %u cut transfers started again)\n",
++		    ud.halt_win[EP_TX], ud.halt_win[EP_INT], ud.halt_win[EP_RX], (unsigned long long)ud.halt_total,
++		    ud.halt_restarts);
++		ud.halt_win[EP_TX] = ud.halt_win[EP_INT] = ud.halt_win[EP_RX] = 0;
++	}
++}
++
+ static inline void
+ ud_put16(uint8_t *p, uint32_t v)
+ {
+@@ -633,7 +804,9 @@ ud_setup(void)
+ 	uint32_t n = 0;
+ 	bool ok = true;
+ 
+-	printf("SWEET USB: setup %02x %02x %04x %04x len %u\n", type, req, value, index, length);
++	if (ud_setup_log_allowed(st)) {         /* 0198: repeats counted, see ud_setup_log_flush */
++		printf("SWEET USB: setup %02x %02x %04x %04x len %u\n", type, req, value, index, length);
++	}
+ 	ud.data_in = (type & 0x80) != 0;
+ 	if ((type & 0x60) == 0x20 && ud_ncm) {
+ 		/* NCM (0195): IN requests answered; OUT ones (SET_NTB_INPUT_SIZE,
+@@ -686,6 +859,16 @@ ud_setup(void)
+ 	} else if (req == 10) {         /* GET_INTERFACE */
+ 		data[0] = index == 1 ? ud.data_alt : 0; n = 1;
+ 	} else if (req == 1 || req == 3) { /* CLEAR/SET_FEATURE (halt, remote wakeup) */
++		if (req == 1 && type == 0x02 && value == 0 && ud.configured) {
++			/* 0198: ClearFeature(ENDPOINT_HALT) on a data endpoint: toggle to DATA0, cut transfer started again */
++			unsigned pep = (index & 0xff) == 0x81 ? EP_TX : (index & 0xff) == 0x82 ? EP_INT :
++			    (index & 0xff) == 0x01 ? EP_RX : 0;
++			if (pep) {
++				ud_ep_clear_halt(pep);
++				ud.halt_win[pep]++;
++				ud.halt_total++;
++			}
++		}
+ 	} else {
+ 		ok = false;
+ 	}
+@@ -993,6 +1176,7 @@ ud_tx_kick_locked(void)
+ 		}
+ 		ud.tx_busy = true;
+ 		ud.tx_frames++;
++		ud.tx_len = (uint32_t)len;      /* 0198: to start it again after a ClearFeature(HALT) */
+ 		ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, (uint32_t)len, TRBCTL_NORMAL);
+ 	}
+ }
+@@ -1149,6 +1333,7 @@ ud_event(uint32_t ev)
+ 	if (ev & 1) {                   /* device event */
+ 		uint32_t type = (ev >> 8) & 0xf;
+ 		if (type == 1) {        /* USB reset */
++			ud_deconfigure("bus reset");    /* 0198 */
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
+ 			printf("SWEET USB: bus reset\n");
+ 		} else if (type == 2) { /* connect done */
+@@ -1160,6 +1345,7 @@ ud_event(uint32_t ev)
+ 			    (1u << 8) | (1u << 10) | (1u << 25), 0);
+ 			printf("SWEET USB: connected, speed %u\n", speed);
+ 		} else if (type == 0) {
++			ud_deconfigure("disconnect");   /* 0198 */
+ 			printf("SWEET USB: disconnect\n");
+ 		}
+ 		return;
+@@ -1168,12 +1354,16 @@ ud_event(uint32_t ev)
+ 	unsigned type = (ev >> 6) & 0xf;
+ 	unsigned status = (ev >> 12) & 0xf;
+ 
++	if (type == 1 && ep < 6 && ep != EP_TX) {
++		ud.xfer_on[ep] = false;         /* 0198: XferComplete (EP_TX: under ud.lock below) */
++	}
+ 	if (ep == EP_RX && type == 1) {
+ 		ud_rx_done();
+ 		return;
+ 	}
+ 	if (ep == EP_TX && type == 1) {
+ 		lck_mtx_lock(ud.lock);
++		ud.xfer_on[EP_TX] = false;
+ 		ud.tx_busy = false;
+ 		ud_tx_kick_locked();
+ 		lck_mtx_unlock(ud.lock);
+@@ -1242,6 +1432,7 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ 		if ((++ticks % 10000) == 0) {
+ 			volatile uint32_t *rt = (volatile uint32_t *)(ud.dma + UD_TRB_RX);
+ 			volatile uint32_t *tt = (volatile uint32_t *)(ud.dma + UD_TRB_TX);
++			ud_setup_log_flush();   /* 0198 */
+ 			ud_sync(UD_TRB_RX, 16);
+ 			ud_sync(UD_TRB_TX, 16);
+ 			printf("SWEET USB: ue0 rx %llu tx %llu frames, events %llu; rx trb %08x %08x tx trb %08x %08x busy %d DSTS %08x\n",
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 0d1f167..b04cf08 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -9,6 +9,10 @@
+  * (first polls, then on every change), and the voltage curve read on the
+  * IR-compensated voltage (V - I x 100 mOhm) so that charging current does
+  * not read as a fuller battery.
++ * davinci (0198): that voltage curve read 44 % on a ~22 % battery (load sag, charge lift, then 1 point per poll).
++ * Now a gauge like Android's qcom-qg (the PM6150 QG has no SOC register either): the QG current every 2 s is
++ * counted (coulomb counting), and every 30 s an OCV of the window, looked up in the battery's own DT table, corrects
++ * the count by a Kalman weight (heavy at rest, light under load or on the flat part of the curve). Still read-only.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
+@@ -18,12 +22,219 @@
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
++#include <kern/clock.h>
++#include <string.h>
+ #include "../../../bsd/dev/rmx1931_battery.h"
+ 
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ 
++/* ==== BEGIN davinci gauge (0198): plain integer code, also built and replayed on the PC (periph/batt/test-jauge.py) ==== */
++/*
++ * OCV -> state of charge of the Mi 9T pack at 25 C, from the ROM's DT (dtbo davinci, qcom,battery-data): mean of the
++ * two 4000 mAh profiles (F10 Coslight 100 kOhm / F10 Sunwoda 68 kOhm, at most 30 mV apart; the battery ID ADC is not
++ * read). Rows: % x 100; values: 0.1 mV. dis = qcom,pc-temp-v1-lut, chg = qcom,pc-temp-v2-lut (qcom-qg lookup_soc_ocv
++ * takes v2 while charging). Generated by periph/batt/table-ocv-dt.py.
++ */
++#define DG_ROWS 56
++static const uint16_t dg_pc[DG_ROWS] = {10000, 9800, 9600, 9400, 9200, 9000, 8800, 8600, 8400, 8200, 8000, 7800, 7600,
++	7400, 7200, 7000, 6800, 6600, 6400, 6200, 6000, 5800, 5600, 5400, 5200, 5000, 4800, 4600, 4400, 4200, 4000, 3800, 3600,
++	3400, 3200, 3000, 2800, 2600, 2400, 2200, 2000, 1800, 1600, 1400, 1200, 1000, 900, 800, 700, 600, 500, 400, 300, 200,
++	100, 0};
++static const uint16_t dg_ocv_dis[DG_ROWS] = {43822, 43593, 43355, 43116, 42879, 42643, 42408, 42174, 41945, 41719,
++	41499, 41289, 41088, 40887, 40671, 40457, 40262, 40084, 39922, 39779, 39622, 39404, 39159, 38966, 38810, 38683, 38590,
++	38514, 38441, 38368, 38302, 38242, 38187, 38136, 38091, 38047, 38006, 37963, 37904, 37817, 37714, 37597, 37461, 37302,
++	37165, 37076, 37047, 37030, 37012, 36956, 36700, 36256, 35669, 34864, 33598, 30000};
++static const uint16_t dg_ocv_chg[DG_ROWS] = {43798, 43516, 43246, 42992, 42751, 42514, 42278, 42044, 41815, 41588,
++	41365, 41148, 40935, 40728, 40526, 40328, 40129, 39937, 39770, 39627, 39463, 39228, 38976, 38787, 38635, 38506, 38394,
++	38295, 38204, 38120, 38045, 37975, 37910, 37852, 37799, 37745, 37688, 37626, 37555, 37474, 37383, 37278, 37156, 37025,
++	36922, 36863, 36847, 36828, 36792, 36690, 36373, 35851, 35180, 34250, 32854, 27672};
++
++#define DG_FULL_N 1000000000LL  /* 100 % of the capacity, in 1e-9 */
++#define DG_BP_N   100000LL      /* 0.01 % in 1e-9 */
++
++struct dg_state {
++	int64_t soc_n;          /* estimate, 1e-9 of the capacity */
++	int64_t p;              /* its variance, (0.01 %)^2 */
++	int64_t moved_n;        /* |charge| counted since the last update, 1e-9 */
++	int64_t cc_n;           /* signed charge counted since the last update, 1e-9 (+ = in) */
++	int64_t sv, si, sii, svi;
++	int32_t n, imin, imax, last_ma;
++	int32_t r_mohm;         /* battery + path resistance, learned from the spread of each window */
++	int32_t cap_mah;
++	/* last update, for the log */
++	int32_t ocv01, obs_bp, sig_bp, gain_pm, vmean01, imean, r_fit, win_n, win_imin, win_imax;
++	int64_t cc_last_n;
++};
++
++/* % x 100 for an OCV in 0.1 mV (linear between the DT rows, clamped to 0..100 %). */
++static int32_t
++dg_lookup(const uint16_t *ocv, int32_t v01)
++{
++	if (v01 >= (int32_t)ocv[0]) {
++		return dg_pc[0];
++	}
++	if (v01 <= (int32_t)ocv[DG_ROWS - 1]) {
++		return 0;
++	}
++	int i = 1;
++	while (i < DG_ROWS - 1 && v01 < (int32_t)ocv[i]) {
++		i++;
++	}
++	int32_t dv = (int32_t)ocv[i - 1] - (int32_t)ocv[i];
++	int32_t dp = (int32_t)dg_pc[i - 1] - (int32_t)dg_pc[i];
++	if (dv <= 0) {
++		return dg_pc[i];
++	}
++	return (int32_t)dg_pc[i] + (v01 - (int32_t)ocv[i]) * dp / dv;
++}
++
++static void
++dg_window_reset(struct dg_state *g)
++{
++	g->n = 0;
++	g->sv = g->si = g->sii = g->svi = 0;
++	g->imin = 1 << 30;
++	g->imax = -(1 << 30);
++	g->moved_n = 0;
++	g->cc_n = 0;
++}
++
++static void
++dg_clamp(struct dg_state *g)
++{
++	if (g->soc_n < 0) {
++		g->soc_n = 0;
++	} else if (g->soc_n > DG_FULL_N) {
++		g->soc_n = DG_FULL_N;
++	}
++}
++
++/* First reading: OCV = V - I x 150 mOhm, wide uncertainty (a boot right after fastboot charging reads high). */
++static void
++dg_init(struct dg_state *g, int32_t v01, int32_t ma, int32_t cap_mah)
++{
++	g->cap_mah = cap_mah > 0 ? cap_mah : 4000;
++	g->r_mohm = 150;
++	g->last_ma = ma;
++	g->ocv01 = v01 - ma * g->r_mohm / 100;
++	g->obs_bp = dg_lookup(ma > 50 ? dg_ocv_chg : dg_ocv_dis, g->ocv01);
++	g->soc_n = (int64_t)g->obs_bp * DG_BP_N;
++	g->p = 1500LL * 1500LL;
++	g->sig_bp = 1500;
++	g->gain_pm = 1000;
++	g->vmean01 = v01;
++	g->imean = ma;
++	g->r_fit = 0;
++	g->win_n = 1;
++	g->win_imin = g->win_imax = ma;
++	g->cc_last_n = 0;
++	dg_window_reset(g);
++}
++
++/* One reading (V in 0.1 mV, I in mA, + = into the battery) dt_ms after the previous one: count the charge. */
++static void
++dg_sample(struct dg_state *g, int32_t v01, int32_t ma, int64_t dt_ms)
++{
++	if (dt_ms > 10000) {
++		dt_ms = 10000;  /* a late timer must not count minutes on one reading */
++	}
++	if (dt_ms > 0) {
++		int64_t d = ((int64_t)ma + g->last_ma) * dt_ms * 5000 / ((int64_t)g->cap_mah * 36);
++		g->soc_n += d;
++		dg_clamp(g);
++		g->cc_n += d;
++		g->moved_n += d < 0 ? -d : d;
++	}
++	g->last_ma = ma;
++	g->n++;
++	g->sv += v01;
++	g->si += ma;
++	g->sii += (int64_t)ma * ma;
++	g->svi += (int64_t)v01 * ma;
++	if (ma < g->imin) {
++		g->imin = ma;
++	}
++	if (ma > g->imax) {
++		g->imax = ma;
++	}
++}
++
++/* Every 30 s: OCV of the window -> table -> Kalman weight against the counted estimate; full = charger terminated. */
++static void
++dg_update(struct dg_state *g, int full)
++{
++	g->cc_last_n = g->cc_n;
++	g->win_n = g->n;
++	g->win_imin = g->imin;
++	g->win_imax = g->imax;
++	if (full) {
++		g->soc_n = DG_FULL_N;
++		g->p = 100LL * 100LL;
++		g->obs_bp = 10000;
++		g->sig_bp = 100;
++		g->gain_pm = 1000;
++		dg_window_reset(g);
++		return;
++	}
++	if (g->n < 4) {
++		return;         /* too few readings: keep counting, no OCV this time */
++	}
++	int64_t n = g->n;
++	int32_t vm = (int32_t)(g->sv / n);
++	int32_t im = (int32_t)(g->si / n);
++	g->r_fit = 0;
++	if (n >= 8 && g->imax - g->imin >= 150) {
++		/* V = OCV + I x R over the window: least squares slope, 0.1 mV per mA = 100 mOhm */
++		int64_t var = g->sii * n - g->si * g->si;
++		int64_t cov = g->svi * n - g->sv * g->si;
++		if (var > 0) {
++			int64_t r = cov * 100 / var;
++			if (r >= 40 && r <= 500) {
++				g->r_fit = (int32_t)r;
++				g->r_mohm = (int32_t)((3 * (int64_t)g->r_mohm + r) / 4);
++			}
++		}
++	}
++	int32_t ocv = vm - im * g->r_mohm / 100;
++	const uint16_t *tab = im > 50 ? dg_ocv_chg : dg_ocv_dis;
++	int32_t obs = dg_lookup(tab, ocv);
++	/* OCV uncertainty: 6 mV + 0.1 mV per mA of mean current (polarization), 4 mV at rest; in %, both sides of the curve */
++	int32_t sigv = 60 + (im < 0 ? -im : im);
++	if (g->imin > -40 && g->imax < 40) {
++		sigv = 40;
++	}
++	int64_t sig = (dg_lookup(tab, ocv + sigv) - dg_lookup(tab, ocv - sigv)) / 2;
++	if (sig < 100) {
++		sig = 100;      /* >= 1 %: profile, temperature (25 C assumed), aging */
++	}
++	int64_t r = sig * sig;
++	int64_t moved_bp = g->moved_n / DG_BP_N;
++	g->p += 25 + moved_bp * moved_bp / 100;        /* 0.05 % per 30 s + 10 % of the charge counted */
++	if (g->p > 100000000LL) {
++		g->p = 100000000LL;
++	}
++	int64_t err = (int64_t)obs * DG_BP_N - g->soc_n;
++	int64_t step = err * g->p / (g->p + r);
++	if (step > 300 * DG_BP_N) {
++		step = 300 * DG_BP_N;   /* at most 3 points per update */
++	} else if (step < -300 * DG_BP_N) {
++		step = -300 * DG_BP_N;
++	}
++	g->gain_pm = (int32_t)(g->p * 1000 / (g->p + r));
++	g->soc_n += step;
++	dg_clamp(g);
++	g->p = g->p * r / (g->p + r);
++	g->ocv01 = ocv;
++	g->obs_bp = obs;
++	g->sig_bp = (int32_t)sig;
++	g->vmean01 = vm;
++	g->imean = im;
++	dg_window_reset(g);
++}
++/* ==== END davinci gauge (0198) ==== */
++
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+ public:
+@@ -43,21 +254,35 @@ private:
+ 	unsigned fShownPercent, fLastMv;
+ 	int fLastMa;
+ 	bool fLastExternal, fLastCapable, fLastCharging, fLastCurrentValid;
++	/* 0198 (davinci): gauge, sampled every 2 s, published every 30 s */
++	struct dg_state fGauge;
++	bool fGaugeReady, fNetCharging;
++	unsigned fTicks, fUpdates, fGaugeLogged, fFailedTicks, fNegWindows;
++	uint64_t fLastSampleAbs;
++	uint8_t fQgSubtype;
++	uint8_t fSnap[12];
++	bool fSnapValid;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	    bool capable, bool charging, bool full, bool measured, bool currentValid);
+ 	void publishBoard(const struct rmx1931_battery_state &st);
+ 	void poll(void);
++	void pollDavinci(bool first);
++	bool sampleDavinci(int32_t *v01, int32_t *ma, unsigned *step);
++	void logChargerSnapshot(void);
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+ 	static IOReturn reportAction(OSObject *owner, void *arg0, void *, void *, void *);
+ 	static bool readWord(unsigned address, uint16_t *value);
++	static bool readByte(unsigned address, uint8_t *value);
+ 	static unsigned estimatePercent(unsigned mv);
+ };
+ OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
+ 
+ static SweetBattery *gSweetBatteryInstance;
++/* 0198: SPMI reads that failed (retried) and words seen changing under the read (retried), for the log */
++static unsigned gSweetBatterySpmiErrors, gSweetBatteryTorn;
+ 
+ extern "C" void
+ SweetBatteryReport(const struct rmx1931_battery_state *state)
+@@ -108,6 +333,13 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fLastMv = 0;
+ 	fLastMa = 0;
+ 	fLastExternal = fLastCapable = fLastCharging = fLastCurrentValid = false;
++	bzero(&fGauge, sizeof(fGauge));
++	fGaugeReady = fNetCharging = false;
++	fTicks = fUpdates = fGaugeLogged = fFailedTicks = fNegWindows = 0;
++	fLastSampleAbs = 0;
++	fQgSubtype = 0;
++	bzero(fSnap, sizeof(fSnap));
++	fSnapValid = false;
+ 	return true;
+ }
+ 
+@@ -302,25 +534,36 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	}
+ }
+ 
+-/* Keep the proven single-byte observer command. Read two matching whole
+- * words to reject most torn ADC samples without writing the QG HOLD bit.
+- * This is a bounded consistency check, not a hardware snapshot guarantee. */
++/* 0198: one byte, a failed SPMI read retried (v15b: "PMIC read stopped at step 4 ... vraw=0" = one failed read of the
++ * voltage word, which 0190's rule took as fatal for the whole 30 s poll). */
+ bool
+-SweetBattery::readWord(unsigned address, uint16_t *value)
++SweetBattery::readByte(unsigned address, uint8_t *value)
+ {
+-	uint16_t previous = 0;
+ 	for (unsigned attempt = 0; attempt < 4; ++attempt) {
+-		uint8_t lo, hi;
+-		if (sweet_spmi_read(0, address, &lo) ||
+-		    sweet_spmi_read(0, address + 1, &hi)) {
++		if (!sweet_spmi_read(0, address, value)) {
++			return true;
++		}
++		gSweetBatterySpmiErrors++;
++	}
++	return false;
++}
++
++/* Keep the proven single-byte observer command, without writing the QG HOLD bit. 0198: high, low, high again: equal
++ * highs mean the low byte belongs to them (an ADC update between the reads changes the high byte or leaves a valid
++ * pair); a moving word is read again. Was: two equal whole words in a row, which a noisy ADC under load rarely gives. */
++bool
++SweetBattery::readWord(unsigned address, uint16_t *value)
++{
++	for (unsigned attempt = 0; attempt < 6; ++attempt) {
++		uint8_t hi1, lo, hi2;
++		if (!readByte(address + 1, &hi1) || !readByte(address, &lo) || !readByte(address + 1, &hi2)) {
+ 			return false;
+ 		}
+-		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
+-		if (attempt && next == previous) {
+-			*value = next;
++		if (hi1 == hi2) {
++			*value = (uint16_t)((unsigned)lo | ((unsigned)hi2 << 8));
+ 			return true;
+ 		}
+-		previous = next;
++		gSweetBatteryTorn++;
+ 	}
+ 	return false;
+ }
+@@ -458,13 +701,250 @@ SweetBattery::poll(void)
+ 	    charging, full, true, currentValid);
+ }
+ 
++/*
++ * 0198 (davinci): one V/I reading of the QG (V in 0.1 mV, I in mA, + = into the battery). step = the read that failed,
++ * numbered as in 0190's log (2 type, 3 presence, 4 voltage, 6 voltage out of 2.8-4.6 V) + 7 = current.
++ */
++bool
++SweetBattery::sampleDavinci(int32_t *v01, int32_t *ma, unsigned *step)
++{
++	uint8_t type = 0, present = 0;
++	uint16_t rawVoltage = 0, rawCurrent = 0;
++	*step = 0;
++	if (!fReal) {
++		*step = 1;
++	} else if (!readByte(0x4804, &type) || type != 0x0d) {
++		*step = 2;
++	} else if (!readByte(0x4808, &present) || !(present & 1u)) {
++		*step = 3;
++	} else if (!readWord(0x48c0, &rawVoltage) || rawVoltage == 0x8000) {
++		*step = 4;
++	} else if ((fQgSubtype != 3 && fQgSubtype != 4) || !readWord(0x48c2, &rawCurrent) || rawCurrent == 0x8000) {
++		*step = 7;
++	}
++	if (*step) {
++		return false;
++	}
++	unsigned mv01 = (unsigned)(((uint64_t)rawVoltage * 194637u) / 100000u);
++	if (mv01 < 28000 || mv01 > 46000) {
++		*step = 6;
++		return false;
++	}
++	int signedRaw = (rawCurrent & 0x8000u) ? (int)rawCurrent - 65536 : (int)rawCurrent;
++	*v01 = (int32_t)mv01;
++	/* Linux qcom-qg: negative = charging; here + = charging. 152.588 uA per LSB (5 A ADC), x2 for the 10 A one. */
++	*ma = (int32_t)(-((int64_t)signedRaw * (fQgSubtype == 3 ? 152588 : 305176)) / 1000000);
++	return true;
++}
++
++/*
++ * 0198 (davinci): what the charger negotiated, read-only, logged at start and when it changes (<= 40 lines): APSD result
++ * (SDP = PC port, 500 mA by USB 2.0; CDP = PC port that allows 1.5 A; DCP = wall charger), the input current limit the
++ * SMB5 applies (ICL status, AICL, configured), and the QG's own rest-voltage captures (PON OCV, S3 good OCV).
++ */
++void
++SweetBattery::logChargerSnapshot(void)
++{
++	static const uint16_t regs[12] = {0x1307, 0x1308, 0x1106, 0x1107, 0x1108, 0x110a, 0x1370, 0x1366, 0x1340, 0x1342,
++		                          0x4809, 0x4808};
++	uint8_t v[12];
++	for (unsigned i = 0; i < 12; ++i) {
++		if (!readByte(regs[i], &v[i])) {
++			return;
++		}
++	}
++	if (fSnapValid && !memcmp(v, fSnap, sizeof(v))) {
++		return;
++	}
++	bool firstSnap = !fSnapValid;
++	memcpy(fSnap, v, sizeof(v));
++	fSnapValid = true;
++	static unsigned logged;
++	if (logged >= 40) {
++		return;
++	}
++	logged++;
++	const char *apsd = (v[1] & 0x40) ? "QC3" : (v[1] & 0x20) ? "QC2" : (v[1] & 0x10) ? "FLOAT" : (v[1] & 0x08) ? "DCP" :
++	    (v[1] & 0x04) ? "CDP" : (v[1] & 0x02) ? "OCP" : (v[1] & 0x01) ? "SDP" : "none";
++	IOLog("SWEET BATTERY: charger apsd-status %#x result %#x (%s) icl %umA (max %umA, aicl %umA, aicl-sts %#x, cfg %umA, opt %#x, "
++	    "suspend %#x, override %#x); QG status1 %#x status2 %#x (good ocv %d)\n", v[0], v[1], apsd, v[3] * 50u, v[2] * 50u,
++	    v[4] * 50u, v[5], v[6] * 50u, v[7], v[8], v[9], v[11], v[10], (v[10] & 2) ? 1 : 0);
++	if (firstSnap) {
++		uint16_t ponV = 0, ponI = 0, goodV = 0, goodI = 0, sleepV = 0;
++		(void)readWord(0x4870, &ponV);
++		(void)readWord(0x4872, &ponI);
++		(void)readWord(0x4874, &goodV);
++		(void)readWord(0x4876, &goodI);
++		(void)readWord(0x48cc, &sleepV);
++		int pi = (ponI & 0x8000u) ? (int)ponI - 65536 : (int)ponI;
++		int gi = (goodI & 0x8000u) ? (int)goodI - 65536 : (int)goodI;
++		int scale = fQgSubtype == 3 ? 152588 : 305176;
++		IOLog("SWEET BATTERY: QG captures (read-only, times unknown): pon-ocv %umV %dmA, s3-good-ocv %umV %dmA, last-s3-sleep %umV\n",
++		    (unsigned)(((uint64_t)ponV * 194637u) / 1000000u), (int)(-((int64_t)pi * scale) / 1000000),
++		    (unsigned)(((uint64_t)goodV * 194637u) / 1000000u), (int)(-((int64_t)gi * scale) / 1000000),
++		    (unsigned)(((uint64_t)sleepV * 194637u) / 1000000u));
++	}
++}
++
++/*
++ * 0198 (davinci): every 2 s one reading into the gauge; every 15th (30 s) the window's OCV update, the charger state and
++ * the publication. Charging as published = charger running AND the battery not losing charge: on a PC port (500 mA in)
++ * the charger stays in fast charge while the load takes more (v15b: "charging=1" at -478 mA), and iOS showed a bolt on a
++ * draining battery. Hysteresis: off after 2 windows below -100 mA on average, on again above -20 mA.
++ */
++void
++SweetBattery::pollDavinci(bool first)
++{
++	if (fHasBoardGauge) {
++		return;
++	}
++	if (!fReal) {
++		poll();         /* static fallback, as before */
++		return;
++	}
++	int32_t v01 = 0, ma = 0;
++	unsigned step = 0;
++	uint64_t now = 0;
++	clock_get_uptime(&now);
++	if (first) {
++		uint8_t subtype = 0;
++		if (readByte(0x4805, &subtype)) {
++			fQgSubtype = subtype;
++		}
++		IOLog("SWEET BATTERY: gauge 0198: QG current counted every 2 s + OCV of each 30 s window in the DT table "
++		    "(f10 Coslight/Sunwoda 4000 mAh, 25 C), Kalman weight, read-only; QG subtype %u\n", fQgSubtype);
++	}
++	if (sampleDavinci(&v01, &ma, &step)) {
++		if (!fGaugeReady) {
++			dg_init(&fGauge, v01, ma, (int32_t)fDesignMah);
++			fGaugeReady = true;
++		} else {
++			uint64_t ns = 0;
++			absolutetime_to_nanoseconds(now - fLastSampleAbs, &ns);
++			dg_sample(&fGauge, v01, ma, (int64_t)(ns / 1000000ull));
++		}
++		fLastSampleAbs = now;
++	} else {
++		fFailedTicks++;
++	}
++	fTicks++;
++	if (!first && (fTicks % 15) != 0) {
++		return;
++	}
++	unsigned window = first ? 1 : 15;
++	unsigned failed = fFailedTicks;
++	fFailedTicks = 0;
++	uint8_t usb = 0, path = 0, charger = 0, error = 0, temperature = 0;
++	bool chgOk = readByte(0x1310, &usb) && readByte(0x110b, &path) && readByte(0x1006, &charger) &&
++	    readByte(0x1007, &error) && readByte(0x100d, &temperature);
++	if (!fGaugeReady || !chgOk || failed >= window) {
++		fUpdates++;
++		if (fGaugeLogged < 1000 && (fUpdates <= 3 || fLastFlags != -2)) {
++			fGaugeLogged++;
++			IOLog("SWEET BATTERY: poll %u: PMIC read stopped at step %u (%u of %u readings failed, spmi errors %u, torn words %u); %s\n",
++			    fUpdates, chgOk ? step : 5u, failed, window, gSweetBatterySpmiErrors, gSweetBatteryTorn,
++			    fShownPercent <= 100 ? "last reading kept" : "static fallback");
++		}
++		fLastFlags = -2;
++		if (fShownPercent <= 100) {
++			publish(fShownPercent, fLastMv, fLastMa, fLastExternal, fLastCapable, fLastCharging, false, true,
++			    fLastCurrentValid);
++		} else {
++			publish(100, 4200, 0, true, true, false, true, false, false);
++		}
++		return;
++	}
++	logChargerSnapshot();
++	bool external = (usb & 0x10u) != 0;
++	bool capable = external && (path & 0x10u) && (path & 1u) && !(path & 0x40u);
++	unsigned state = charger & 7u;
++	bool hwCharging = capable && state >= 1 && state <= 4 && !(error & 2u) && !(temperature & 0x0cu);
++	bool full = external && state == 5 && !(error & 2u);
++	if (!first) {
++		dg_update(&fGauge, full ? 1 : 0);
++		fUpdates++;
++	}
++	int32_t im = fGauge.imean;
++	if (!hwCharging) {
++		fNetCharging = false;
++		fNegWindows = 0;
++	} else if (first) {
++		fNetCharging = im > -100;
++	} else if (im > -20) {
++		fNetCharging = true;
++		fNegWindows = 0;
++	} else if (im < -100 && ++fNegWindows >= 2) {
++		fNetCharging = false;
++	}
++	bool charging = hwCharging && fNetCharging;
++	int64_t estBp = fGauge.soc_n / DG_BP_N;
++	unsigned percent = (unsigned)((fGauge.soc_n + 5000000) / 10000000);
++	if (percent < 1) {
++		percent = 1;
++	}
++	if (percent > 100) {
++		percent = 100;
++	}
++	if (external && !full && percent > 99) {
++		percent = 99;
++	}
++	if (full) {
++		percent = 100;
++	} else if (fShownPercent <= 100) {
++		if (fUpdates > 10) {    /* after 5 min: at most 2 points per 30 s */
++			if (percent > fShownPercent + 2) {
++				percent = fShownPercent + 2;
++			} else if (percent + 2 < fShownPercent) {
++				percent = fShownPercent - 2;
++			}
++		}
++		/* one point against the current is rounding noise: hold */
++		if ((percent == fShownPercent + 1 && im < -30) || (percent + 1 == fShownPercent && im > 30)) {
++			percent = fShownPercent;
++		}
++	}
++	int flags = (external ? 1 : 0) | (charging ? 2 : 0) | (full ? 4 : 0) | (hwCharging ? 8 : 0);
++	if (fGaugeLogged < 1000 && (first || fUpdates <= 10 || percent != fLastPercent || flags != fLastFlags ||
++	    (fUpdates % 20) == 0)) {
++		fGaugeLogged++;
++		int64_t cc = fGauge.cc_last_n * (int64_t)fGauge.cap_mah / 10000000;     /* 0.01 mAh */
++		uint64_t acc = (uint64_t)(cc < 0 ? -cc : cc);
++		IOLog("SWEET BATTERY: poll %u: %u%% (est %u.%02u%%, ocv %umV -> %u.%02u%% +-%u.%02u gain %u.%u%%, R %umOhm fit %u, "
++		    "I %dmA [%d..%d] V %umV n %u, cc %s%u.%02umAh) usb=%#x path=%#x chg=%#x err=%#x temp=%#x -> external=%d "
++		    "charging=%d (charger %d) full=%d\n",
++		    fUpdates, percent, (unsigned)(estBp / 100), (unsigned)(estBp % 100), (unsigned)(fGauge.ocv01 / 10),
++		    (unsigned)(fGauge.obs_bp / 100), (unsigned)(fGauge.obs_bp % 100), (unsigned)(fGauge.sig_bp / 100),
++		    (unsigned)(fGauge.sig_bp % 100), (unsigned)(fGauge.gain_pm / 10), (unsigned)(fGauge.gain_pm % 10),
++		    (unsigned)fGauge.r_mohm, (unsigned)fGauge.r_fit, (int)fGauge.imean, (int)fGauge.win_imin,
++		    (int)fGauge.win_imax, (unsigned)(fGauge.vmean01 / 10), (unsigned)fGauge.win_n, cc < 0 ? "-" : "+",
++		    (unsigned)(acc / 100), (unsigned)(acc % 100), usb, path, charger, error, temperature, external, charging,
++		    hwCharging, full);
++	}
++	unsigned mv = (unsigned)(fGauge.vmean01 / 10);
++	fLastPercent = percent;
++	fLastFlags = flags;
++	fShownPercent = percent;
++	fLastMv = mv;
++	fLastMa = (int)im;
++	fLastExternal = external;
++	fLastCapable = capable;
++	fLastCharging = charging;
++	fLastCurrentValid = true;
++	publish(percent, mv, (int)im, external, capable, charging, full, true, true);
++}
++
+ void
+ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+-		self->poll();
+-		sender->setTimeoutMS(30000);
++		if (self->fDesignMah == 4000) {
++			self->pollDavinci(false);
++			sender->setTimeoutMS(2000);
++		} else {
++			self->poll();
++			sender->setTimeoutMS(30000);
++		}
+ 	}
+ }
+ 
+@@ -484,13 +964,17 @@ SweetBattery::start(IOService *provider)
+ 	}
+ 	fReal = real == 1 && sweet_spmi_init() == 0;
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+-	poll();
++	if (fDesignMah == 4000) {
++		pollDavinci(true);      /* 0198: gauge, first reading */
++	} else {
++		poll();
++	}
+ 	if (fReal) {
+ 		fTimer = IOTimerEventSource::timerEventSource(this, &SweetBattery::timerFired);
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
+-			fTimer->setTimeoutMS(30000);
++			fTimer->setTimeoutMS(fDesignMah == 4000 ? 2000 : 30000);
+ 		} else {
+ 			fReal = false;
+ 			poll();
