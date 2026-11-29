@@ -876,11 +876,24 @@ struct sb_pending {
 	char name[160];
 };
 
+static long g_boot_s = -1;
+
+/* btd's relay clients so far this boot: -1 = no file yet, -2 = file left by an earlier boot (btd rewrites it at ~44 s) */
 static int relay_clients(void)
 {
+	if (g_boot_s < 0) {
+		struct timeval bt;
+		size_t bl = sizeof(bt);
+		g_boot_s = sysctlbyname("kern.boottime", &bt, &bl, NULL, 0) == 0 ? (long)bt.tv_sec : 0;
+	}
 	int fd = open(BTSHIM_RUNS, O_RDONLY);
 	if (fd < 0)
 		return -1;
+	struct stat st;
+	if (fstat(fd, &st) == 0 && (long)st.st_mtime < g_boot_s) {
+		close(fd);
+		return -2;
+	}
 	char b[16];
 	ssize_t n = read(fd, b, sizeof(b) - 1);
 	close(fd);
