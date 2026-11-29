@@ -12,8 +12,10 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <IOKit/IOKitLib.h>
+#include <atomic>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <notify.h>
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -179,6 +181,61 @@ static bool listed(void)
 @interface _MTLDevice : NSObject
 @end
 
+/*
+ * davinci rendu3 (Mi 9T): the Control Center showed no module at all (only its "+" and power buttons and the status pills), with
+ * or without live glass. -[CCSModuleRepository _queue_filterModuleMetadataByGestalt:] (ControlCenterServices, iOS 26.5.2 23F84)
+ * asks MGCopyMultipleAnswers for every UIRequiredDeviceCapabilities entry of the module bundles and keeps a module only when its
+ * set -isSubsetOfSet: the YES answers. All 54 bundles of /System/Library/ControlCenter/Bundles require "arm64e"
+ * (apps/rendu3/racine-cc), and MobileGestalt answers arm64e = (CPUArchitecture == "arm64e") = NXGetLocalArchInfo(), the host
+ * subtype of this arm64 kernel (the SM7150 has no PAC): NO (installd says the same, MismatchedCapabilities = { arm64e = 0; },
+ * widgets3), although every arm64e binary of the root runs here (PAC emulated by the kernel). In SpringBoard only,
+ * -[CCSModuleMetadata requiredDeviceCapabilities] answers its set without "arm64e" (every other capability still goes to
+ * MobileGestalt: camera-flash, NFC, low power...), then the repositories filter again through the Darwin notification they
+ * listen to (com.apple.springboard.appIconVisibilityPreferencesChanged -> __SBIconVisibilityNotificationRecieved ->
+ * -[CCSModuleRepository _updateAvailableModuleMetadata]). HOT_CC_ARM64E=0 in /var/local/mtl2-env: unchanged.
+ */
+static IMP gCCSCapsOrig;
+static std::atomic<int> gCCSCapsStripped;
+static id sm2_ccs_required_caps(id self, SEL cmd)
+{
+	id caps = gCCSCapsOrig ? ((id (*)(id, SEL))gCCSCapsOrig)(self, cmd) : nil;
+	if (![caps isKindOfClass:[NSSet class]] || ![(NSSet *)caps containsObject:@"arm64e"])
+		return caps;
+	NSMutableSet *rest = [(NSSet *)caps mutableCopy];
+	[rest removeObject:@"arm64e"];
+	gCCSCapsStripped.fetch_add(1, std::memory_order_relaxed);
+	return rest;
+}
+
+static void sm2_cc_modules(void)
+{
+	const char *off = getenv("HOT_CC_ARM64E");
+	if (off && !strcmp(off, "0")) {
+		sm2_log("cc: Control Center module capabilities unchanged (HOT_CC_ARM64E=0)");
+		return;
+	}
+	Class cls = objc_getClass("CCSModuleMetadata");
+	Method m = cls ? class_getInstanceMethod(cls, sel_registerName("requiredDeviceCapabilities")) : NULL;
+	if (!m) {
+		sm2_log("cc: -[CCSModuleMetadata requiredDeviceCapabilities] not found (class %s): Control Center unchanged", cls ? "found" : "absent");
+		return;
+	}
+	gCCSCapsOrig = method_setImplementation(m, (IMP)sm2_ccs_required_caps);
+	sm2_log("cc: -[CCSModuleMetadata requiredDeviceCapabilities] answers without arm64e (MobileGestalt: arm64e NO on this arm64 kernel, "
+		"the modules' arm64e code runs); Control Center modules filtered again");
+	static const int when[] = { 1, 20 };
+	for (int i = 0; i < 2; i++) {
+		const int s = when[i];
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)s * (int64_t)NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			const int before = gCCSCapsStripped.load(std::memory_order_relaxed);
+			uint32_t rc = notify_post("com.apple.springboard.appIconVisibilityPreferencesChanged");
+			sleep(3);
+			sm2_log("cc: refilter %d posted at +%d s (notify %u): %d module capability sets answered without arm64e before, %d 3 s after",
+				i + 1, s, rc, before, gCCSCapsStripped.load(std::memory_order_relaxed));
+		});
+	}
+}
+
 @interface HotMTL2Device : _MTLDevice
 - (id)initWithAcceleratorPort:(mach_port_t)port;
 @end
@@ -283,6 +340,9 @@ static bool listed(void)
 		if (vk)
 			dladdr(vk, &tu);
 		sm2_log("images: HotMetal2 %p, libvulkan_freedreno %p", self.dli_fbase, tu.dli_fbase);
+		/* davinci rendu3: Control Center modules (sm2_cc_modules above) */
+		if (device && !strcmp(getprogname(), "SpringBoard"))
+			sm2_cc_modules();
 		/* backboardd: idle background shader priming (+90 s, QOS_CLASS_BACKGROUND) + optional 10 s telemetry */
 		if (device && !strcmp(getprogname(), "backboardd")) {
 			hot_prime_shaders_start((id<MTLDevice>)device, "/var/local/mtl2-primelist", 90);

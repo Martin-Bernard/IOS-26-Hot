@@ -344,11 +344,13 @@ struct PooledTexture {
  NmbTexture *handle;
  NmbTextureDescriptor req;
  uint64_t bytes;
+ uint64_t since; // davinci rendu3: when it entered the pool (CLOCK_UPTIME_RAW ns)
 };
 static std::mutex gTexturePoolLock;
 static std::vector<PooledTexture> gTexturePool;
 static uint64_t gTexturePoolBytes;
 static std::atomic<uint64_t> gTexturePoolHits,gTexturePoolMisses;
+static void startTexturePoolIdleRelease(void);
 static void texturePoolLimits(uint64_t *capBytes,size_t *capCount) {
  const char *prog=getprogname();
  if(prog && !strcmp(prog,"backboardd")){*capBytes=192ull<<20;*capCount=32;}
@@ -399,10 +401,64 @@ static void recycleStandaloneTexture(NmbTexture *handle,const NmbTextureDescript
    gTexturePoolBytes-=gTexturePool.front().bytes;
    gTexturePool.erase(gTexturePool.begin());
   }
-  gTexturePool.push_back({handle,req,bytes});
+  gTexturePool.push_back({handle,req,bytes,clock_gettime_nsec_np(CLOCK_UPTIME_RAW)});
   gTexturePoolBytes+=bytes;
  }
  for(NmbTexture *old:evicted)nmb_texture_release(old);
+ startTexturePoolIdleRelease();
+}
+// davinci rendu3 (Mi 9T): the pool kept up to 192 MB (backboardd) / 64 MB (SpringBoard) of render targets for good once a
+// burst of live glass had filled it (Control Center: backboardd peak 535 MB of the 944 MB GPU pool, journal
+// 20261129-004653-rendu1), and the kernel refused Maps its 24 MB block 25 s later ("the compositor's reserve": 169 MB free, 160
+// kept for backboardd/SpringBoard) -> OutOfMemory(Device), no map. A pooled texture is reused within a frame or two while
+// something animates; one left unused for HOT_TEXPOOL_IDLE_MS (default 1000; 0 = keep as before) goes back to the GPU pool.
+static void releaseIdlePooledTextures(uint64_t idleNs) {
+ static uint64_t sinceLog,lastLogNs,totalBytes;
+ static unsigned lines;
+ std::vector<NmbTexture *> doomed;
+ uint64_t freed=0,left=0;size_t leftCount=0;
+ const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+ {
+  std::lock_guard<std::mutex> lock(gTexturePoolLock);
+  for(size_t i=0;i<gTexturePool.size();) {
+   if(now-gTexturePool[i].since>=idleNs) {
+    doomed.push_back(gTexturePool[i].handle);freed+=gTexturePool[i].bytes;gTexturePoolBytes-=gTexturePool[i].bytes;
+    gTexturePool.erase(gTexturePool.begin()+(ptrdiff_t)i);
+   } else i++;
+  }
+  left=gTexturePoolBytes;leftCount=gTexturePool.size();
+ }
+ for(NmbTexture *h:doomed)nmb_texture_release(h);
+ if(!freed)return;
+ sinceLog+=freed;totalBytes+=freed;
+ if(lines<40 && sinceLog>=(16ull<<20) && now-lastLogNs>=5000000000ull) {
+  char line[240];
+  snprintf(line,sizeof line,"texpool: %zu idle texture(s) %llu MB back to the GPU pool after %llu ms unused (%llu MB since the last line, %llu MB in all ; %zu / %llu MB left)",
+   doomed.size(),(unsigned long long)(freed>>20),(unsigned long long)(idleNs/1000000),(unsigned long long)(sinceLog>>20),
+   (unsigned long long)(totalBytes>>20),leftCount,(unsigned long long)(left>>20));
+  sm2_logs(line);lines++;sinceLog=0;lastLogNs=now;
+ }
+}
+static void startTexturePoolIdleRelease(void) {
+ static dispatch_once_t once;
+ dispatch_once(&once,^{
+  uint64_t capBytes=0;size_t capCount=0;
+  texturePoolLimits(&capBytes,&capCount);
+  if(!capBytes)return;
+  const char *v=getenv("HOT_TEXPOOL_IDLE_MS");
+  long ms=v && *v?atol(v):1000;
+  char line[200];
+  if(ms<=0){snprintf(line,sizeof line,"texpool: idle textures kept (HOT_TEXPOOL_IDLE_MS=%s), cap %llu MB / %zu",v,(unsigned long long)(capBytes>>20),capCount);sm2_logs(line);return;}
+  if(ms<100)ms=100;
+  const uint64_t idleNs=(uint64_t)ms*1000000ull;
+  dispatch_source_t t=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));
+  dispatch_source_set_timer(t,dispatch_time(DISPATCH_TIME_NOW,(int64_t)(idleNs/2)),idleNs/2,idleNs/8);
+  dispatch_source_set_event_handler(t,^{releaseIdlePooledTextures(idleNs);});
+  dispatch_resume(t);
+  static dispatch_source_t keep;keep=t;
+  snprintf(line,sizeof line,"texpool: a texture unused for %ld ms goes back to the GPU pool (cap %llu MB / %zu ; HOT_TEXPOOL_IDLE_MS)",ms,(unsigned long long)(capBytes>>20),capCount);
+  sm2_logs(line);
+ });
 }
 @implementation NBTexture
 - (void)dealloc {
@@ -3091,7 +3147,26 @@ static uint64_t askAnswer(SEL cmd,NSUInteger arg);
  return {0,(NSUInteger)MAX((NSUInteger)4096,(NSUInteger)getpagesize())};
 }
 - (NSUInteger)currentAllocatedSize {return 0;}
-- (uint64_t)recommendedMaxWorkingSetSize {return 512ull*1024*1024;}
+// davinci rendu3: one budget per kind of process, read from the kernel's rule (SweetAccelerator v2PoolAllowed, boot-args
+// sweetgpucap 256 MB / sweetgpureserve 160 MB): backboardd and SpringBoard are not capped (512 MB as before); any other
+// process gets at most 256 MB of the 944 MB pool, so 512 MB told Maps' VectorKit it could cache twice what the kernel gives it.
+// 192 MB = its cap less one 24 MB pooled block and Turnip's own command and descriptor memory.
+- (uint64_t)recommendedMaxWorkingSetSize {
+ static uint64_t budget;
+ static dispatch_once_t once;
+ dispatch_once(&once,^{
+  const char *p=getprogname();
+  const bool compositor=p && (!strcmp(p,"backboardd") || !strcmp(p,"SpringBoard"));
+  budget=compositor?512ull<<20:192ull<<20;
+  const char *v=getenv("HOT_MTL2_WORKING_SET_MB");
+  if(v && atol(v)>=32)budget=(uint64_t)atol(v)<<20;
+  char line[160];
+  snprintf(line,sizeof line,"memory budget: recommendedMaxWorkingSetSize %llu MB (%s)",(unsigned long long)(budget>>20),
+   compositor?"compositor, not capped by the kernel":"app: kernel cap 256 MB of the GPU pool");
+  sm2_logs(line);
+ });
+ return budget;
+}
 - (uint64_t)sharedMemorySize {return 512ull*1024*1024;}
 - (uint64_t)dedicatedMemorySize {return 0;}
 - (BOOL)supportsSampleCount:(NSUInteger)count {return [(id<MTLDevice>)self supportsTextureSampleCount:count];}

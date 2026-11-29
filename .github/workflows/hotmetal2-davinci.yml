@@ -6,7 +6,7 @@ name: hotmetal2-davinci
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-perf, davinci-perf12]
+    branches: [davinci-perf, davinci-perf12, davinci-rendu3]
     paths:
       - "phone/metal2/**"
       - "tools/build-m2v-bridge.sh"
@@ -124,6 +124,12 @@ jobs:
           strings -a "$B/HotMetal2" | grep -c "maxTextureHeight2D" || { echo "photos1 limits table missing"; exit 1; }
           strings -a "$B/HotMetal2" | grep -c "probe surface %u present %d %zux%zu" || { echo "rendu2 drawable probe missing"; exit 1; }
           strings -a "$B/HotMetal2" | grep -c "HOT_MTL2_PROBE" || { echo "rendu2 probe switch missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "texpool: a texture unused for %ld ms goes back to the GPU pool" || { echo "rendu3 texture pool idle release missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "HOT_TEXPOOL_IDLE_MS" || { echo "rendu3 texture pool switch missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "memory budget: recommendedMaxWorkingSetSize %llu MB" || { echo "rendu3 memory budget missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "com.apple.springboard.appIconVisibilityPreferencesChanged" || { echo "rendu3 Control Center refilter missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "cc: refilter %d posted at" || { echo "rendu3 Control Center journal missing"; exit 1; }
+          strings -a "$B/HotMetal2" | grep -c "HOT_CC_ARM64E" || { echo "rendu3 Control Center switch missing"; exit 1; }
           if cmp -s rel/Extensions/HotMetal2.bundle/_CodeSignature/CodeResources "$B/_CodeSignature/CodeResources"; then echo "CodeResources: same as the release"; else echo "CodeResources: changed"; fi
           ls -la "$B" "$B/_CodeSignature"
           (cd dist && shasum -a 256 HotMetal2.bundle/HotMetal2 HotMetal2.bundle/Info.plist HotMetal2.bundle/libvulkan_freedreno.dylib HotMetal2.bundle/_CodeSignature/CodeResources | tee SHA256SUMS)
