@@ -5,7 +5,7 @@ name: capteurs-davinci
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-capteurs, davinci-capteurs4]
+    branches: [davinci-capteurs, davinci-capteurs4, davinci-capteurs5]
     paths:
       - "phone/sensors/**"
       - "phone/adsp/**"
@@ -48,6 +48,13 @@ jobs:
           strings phone/sensors/out/sensord | grep -F 'SENSORS: '
           strings phone/sensors/out/sensord | grep -F 'com.apple.backboardd.rawOrientation'
           shasum -a 256 phone/sensors/out/sensord | tee phone/sensors/out/sensord.sha256
+          file phone/sensors/out/libsbrot.dylib
+          otool -L phone/sensors/out/libsbrot.dylib
+          strings phone/sensors/out/libsbrot.dylib | grep -F 'SBTraitsEmbeddedDisplayPipelineManager'
+          strings phone/sensors/out/libsbrot.dylib | grep -F 'com.apple.backboardd.rawOrientation'
+          strings phone/sensors/out/libsbrot.dylib | grep -F 'accelerometer:didChangeDeviceOrientation:'
+          strings phone/sensors/out/libsbrot.dylib | grep -F '/private/var/local/sbrot-SpringBoard.log'
+          shasum -a 256 phone/sensors/out/libsbrot.dylib | tee phone/sensors/out/libsbrot.dylib.sha256
 
       - name: Build adspd-davinci (with QRTR relay)
         run: |
@@ -66,6 +73,8 @@ jobs:
           path: |
             phone/sensors/out/sensord
             phone/sensors/out/sensord.sha256
+            phone/sensors/out/libsbrot.dylib
+            phone/sensors/out/libsbrot.dylib.sha256
             phone/adsp/out/adspd-davinci
             phone/adsp/out/adspd-davinci.sha256
             sensord-build.log

@@ -11,3 +11,11 @@ mkdir -p out
 strip -x out/sensord
 codesign -f -s - --entitlements sensord-ents.plist out/sensord
 ls -la out/sensord
+# capteurs5: libsbrot.dylib, inserted into SpringBoard by the cust's /private/var/local/inject.conf: SpringBoard's
+# orientation gate (_isBacklightOn never true on this panel -> BKSAccelerometer orientation events off) and a fallback
+# delivery of com.apple.backboardd.rawOrientation to accelerometer:didChangeDeviceOrientation: (see sbrot.c).
+../../work/userland/bin/ios-cc -O2 -Wall -Wextra -Wno-unused-parameter -dynamiclib \
+	-install_name /private/var/local/lib/libsbrot.dylib -Wl,-dead_strip -o out/libsbrot.dylib sbrot.c -lobjc
+strip -x out/libsbrot.dylib
+codesign -f -s - out/libsbrot.dylib
+ls -la out/libsbrot.dylib
