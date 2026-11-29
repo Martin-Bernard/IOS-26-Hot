@@ -19,7 +19,8 @@
  *     NFC, low power... -- still goes to MobileGestalt).
  *  2. -[CCSModuleRepository _queue_filterModuleMetadataByGestalt:] is wrapped to journal "N module(s) in, M kept" (the proof).
  *  3. /var/mobile/Library/ControlCenter: every file is listed and dumped (XML) to /private/var/tmp/hot_cc-avant.txt before
- *     SpringBoard's main(), again to /private/var/tmp/hot_cc-apres.txt at +150 s; a ModuleConfiguration*.plist that names no
+ *     SpringBoard's main(), again to /private/var/tmp/hot_cc-apres.txt at +150 s; a ControlsIconState.plist (the iOS 26 layout,
+ *     +[CCSModuleSettingsProvider _configurationDirectoryURL]) or ModuleConfiguration*.plist that names no
  *     module at all (no "com.apple." string: saved while every module was filtered out) is renamed <name>.rendu4-vide so the
  *     Control Center builds its default layout again. A file that names modules is never touched.
  *  4. +60 s / +150 s: -[CCSModuleRepository loadableModuleIdentifiers] count of the repository seen by the filter.
@@ -222,6 +223,8 @@ cc_image_added(const struct mach_header *mh, intptr_t slide)
 }
 
 /* 3. /var/mobile/Library/ControlCenter */
+static char cc_sample[200];
+
 static unsigned long
 cc_count_strings(CFTypeRef v, unsigned long *all)
 {
@@ -235,6 +238,12 @@ cc_count_strings(CFTypeRef v, unsigned long *all)
 		(*all)++;
 		if (CFStringGetCString((CFStringRef)v, b, sizeof(b), kCFStringEncodingUTF8) && strstr(b, "com.apple.") != NULL) {
 			n++;
+			if (strlen(cc_sample) + strlen(b) + 3 < sizeof(cc_sample)) {
+				if (cc_sample[0] != '\0') {
+					strlcat(cc_sample, ", ", sizeof(cc_sample));
+				}
+				strlcat(cc_sample, b, sizeof(cc_sample));
+			}
 		}
 	} else if (t == CFArrayGetTypeID()) {
 		CFIndex c = CFArrayGetCount((CFArrayRef)v);
@@ -327,7 +336,9 @@ cc_dump(const char *out_path, const char *when, int fix)
 			say("%s ControlCenter/%s: %lld o, not a property list", when, e->d_name, (long long)st.st_size);
 			continue;
 		}
-		unsigned long all = 0, ids = cc_count_strings(pl, &all);
+		unsigned long all = 0, ids;
+		cc_sample[0] = '\0';
+		ids = cc_count_strings(pl, &all);
 		long keys = CFGetTypeID(pl) == CFDictionaryGetTypeID() ? (long)CFDictionaryGetCount((CFDictionaryRef)pl) : -1;
 		CFDataRef xml = CFPropertyListCreateData(kCFAllocatorDefault, pl, kCFPropertyListXMLFormat_v1_0, 0, NULL);
 		if (xml != NULL) {
@@ -338,14 +349,17 @@ cc_dump(const char *out_path, const char *when, int fix)
 		}
 		CFRelease(pl);
 		int moved = 0;
-		if (fix && ids == 0 && strncmp(e->d_name, "ModuleConfiguration", 19) == 0 && strstr(e->d_name, ".plist") != NULL &&
-		    strstr(e->d_name, ".rendu4-vide") == NULL) {
+		/* iOS 26: +[CCSModuleSettingsProvider _configurationDirectoryURL] holds ControlsIconState.plist (the Control Center's
+		 * icon-list layout, ControlCenterUI) and the older ModuleConfiguration.plist (_configurationFileURL). */
+		int layout = strcmp(e->d_name, "ControlsIconState.plist") == 0 ||
+		    (strncmp(e->d_name, "ModuleConfiguration", 19) == 0 && strstr(e->d_name, ".plist") != NULL);
+		if (fix && ids == 0 && layout && strstr(e->d_name, ".rendu4-vide") == NULL) {
 			char q[560];
 			snprintf(q, sizeof(q), "%s.rendu4-vide", p);
 			moved = rename(p, q) == 0 ? 1 : -errno;
 		}
-		say("%s ControlCenter/%s: %lld o, %ld top-level keys, %lu strings, %lu com.apple ids%s%s", when, e->d_name,
-		    (long long)st.st_size, keys, all, ids,
+		say("%s ControlCenter/%s: %lld o, %ld top-level keys, %lu strings, %lu com.apple ids (%.120s)%s%s", when, e->d_name,
+		    (long long)st.st_size, keys, all, ids, cc_sample,
 		    moved == 1 ? " -> EMPTY layout renamed .rendu4-vide (default layout rebuilt)" : "",
 		    moved < 0 ? " -> empty layout, rename FAILED" : "");
 	}

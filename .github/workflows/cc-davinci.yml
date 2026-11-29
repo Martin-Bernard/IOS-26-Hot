@@ -64,6 +64,7 @@ jobs:
           strings $L | grep -F 'MobileGestalt filter #%lu'
           strings $L | grep -F 'hook live before the first filter'
           strings $L | grep -F '.rendu4-vide'
+          strings $L | grep -xF 'ControlsIconState.plist'
           strings $L | grep -F '/var/local/hot-cc-off'
           SZ=$(stat -f %z $L); echo "size $SZ"
           [ "$SZ" -le 131072 ] || { echo "libhot_cc unexpectedly big: $SZ"; exit 1; }
