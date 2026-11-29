@@ -1,0 +1,79 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b1cb71c..e17ace7 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -610,18 +610,69 @@ AppleCLCD::copyRow(uint32_t x, uint32_t y, const uint32_t *src, uint32_t n)
+  * first time, the panel switches to the GPU's row stride and is cleared, so
+  * the bars stay black. False: use the CPU copy.
+  */
++/*
++ * davinci (rendu2, 0196): which layer of a SwapEnd the GPU presents. iOS 26's SwapEnd sets more than one bit of
++ * the enabled mask while a single layer carries a surface: the first swap, the redraw after display on, and every
++ * swap while Maps is in front (swap 2070 on, journal 20261128-220728: only "layer 0 surface 2/3" in the CPU copy's
++ * own lines). The GPU path refused those frames ("not exactly one layer"), so the panel went back to the CPU copy
++ * (black under Maps once backboardd draws with Metal) and present() reset the touch fit (sweet_display_fit_*) to
++ * the crop: the home swipe lost its edge bit (0186) and the next tap landed in Maps. The CPU copy has always
++ * skipped enabled layers without a surface id and bits past SWEET_FB_LAYERS; the GPU path now does the same.
++ * Returns the number of enabled layers (< SWEET_FB_LAYERS) with a surface id, *layer = the last of them.
++ */
++static uint32_t
++sweet_fb_surface_layers(const uint8_t *rec, uint32_t mask, uint32_t *layer)
++{
++	uint32_t n = 0;
++	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++		if ((mask & (1u << l)) && get32(rec, 0x54 + 4 * l) != 0) {
++			*layer = l;
++			n++;
++		}
++	}
++	return n;
++}
++
++/* 0196: each distinct mask that is not a single bit, logged once (8 at most), with its 4 surface ids. */
++static uint32_t sweet_fb_masks_seen[8];
++static uint32_t sweet_fb_masks_count;
++
++static void
++sweet_fb_log_mask(const uint8_t *rec, uint32_t mask, uint32_t n)
++{
++	for (uint32_t i = 0; i < sweet_fb_masks_count; i++) {
++		if (sweet_fb_masks_seen[i] == mask) {
++			return;
++		}
++	}
++	if (sweet_fb_masks_count >= 8u) {
++		return;
++	}
++	sweet_fb_masks_seen[sweet_fb_masks_count++] = mask;
++	IOLog("SWEET FB: swap %u enabled mask 0x%x, surfaces %u,%u,%u,%u: %u layer(s) with a surface -> %s (0196)\n",
++	    get32(rec, 0x50), mask, get32(rec, 0x54), get32(rec, 0x58), get32(rec, 0x5c), get32(rec, 0x60), n,
++	    n == 1 ? "presented by the GPU" : "CPU copy");
++}
++
+ bool
+ AppleCLCD::presentGPU(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104), layer = 0;
+-	if (mask == 0 || (mask & (mask - 1))) {
++	if (mask == 0) {
+ 		return gpu_fallback(0, "not exactly one layer");
+ 	}
+-	while (!(mask & (1u << layer))) {
+-		layer++;
++	uint32_t withSurface = sweet_fb_surface_layers(rec, mask, &layer);
++	if (mask & (mask - 1)) {
++		sweet_fb_log_mask(rec, mask, withSurface);
+ 	}
+-	if (layer >= SWEET_FB_LAYERS) {
+-		return gpu_fallback(1, "layer out of range");
++	if (withSurface == 0) {
++		if ((mask & ((1u << SWEET_FB_LAYERS) - 1)) == 0) {
++			return gpu_fallback(1, "layer out of range");
++		}
++		return gpu_fallback(2, "no surface (or the panel's own)");
++	}
++	if (withSurface > 1) {
++		return gpu_fallback(0, "not exactly one layer");
+ 	}
+ 	uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 	SweetSurface *s = id ? sweet_surface_copy(id) : NULL;
