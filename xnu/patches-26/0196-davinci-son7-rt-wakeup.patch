@@ -1,0 +1,213 @@
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+index 58ad17e..9213fae 100644
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -59,6 +59,10 @@
+ #endif
+ #include <arm/rtclock.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern void sweet_rt_pop(uint64_t late);
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ #include <IOKit/IOPlatformExpert.h>
+ #include <libkern/OSAtomic.h>
+ 
+@@ -363,6 +367,9 @@ rtclock_intr(__unused unsigned int is_user_context)
+ 		KDBG_RELEASE(DECR_TRAP_LATENCY | DBG_FUNC_NONE,
+ 		    -(abstime - cdp->rtcPop),
+ 		    user_mode ? pc : VM_KERNEL_UNSLIDE(pc), user_mode);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_rt_pop(abstime - cdp->rtcPop);
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+ 	}
+ 
+ 	/* call the generic etimer */
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index b2aae03..e311d7c 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -357,6 +357,99 @@ uint64_t    perfcontrol_failsafe_starvation_threshold;
+ extern char *proc_name_address(struct proc *p);
+ #endif /* __arm64__ */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * 0196 son7 (davinci): realtime wake-up instrument, one "SWEET RT:" line per 10 s from the sched maintenance
++ * thread (window counters reset after each line). Boot-arg davincirt (default 3): bit 0 = a time-constraint
++ * request is no longer refused for a thread in a work interval whose workload ID lacks rt-allowed (counted
++ * either way); bit 1 = realtime spill/steal between the A55 (E) and A76 (P) clusters (sched_rt.c).
++ */
++uint32_t sweet_rt_init(void);
++void sweet_rt_pop(uint64_t late);
++bool sweet_rt_refused(thread_t thread);
++static uint32_t sweet_rt_mode = 3;
++static uint64_t sweet_rt_ms;
++static struct {
++	uint64_t win, max, tmax;
++	uint32_t n, ne, n1, n5, t1, refused, cpu;
++	char name[17], rname[17];
++} sweet_rt;
++
++uint32_t
++sweet_rt_init(void)
++{
++	(void)PE_parse_boot_argn("davincirt", &sweet_rt_mode, sizeof(sweet_rt_mode));
++	nanoseconds_to_absolutetime(NSEC_PER_MSEC, &sweet_rt_ms);
++	return sweet_rt_mode;
++}
++
++void
++sweet_rt_pop(uint64_t late)
++{
++	if (!sweet_rt_ms || late > 1000 * sweet_rt_ms) {
++		return; /* not armed yet, or a pop with no deadline */
++	}
++	if (late > sweet_rt.tmax) {
++		sweet_rt.tmax = late;
++	}
++	if (late > sweet_rt_ms) {
++		sweet_rt.t1++;
++	}
++}
++
++bool
++sweet_rt_refused(thread_t thread)
++{
++	void *bsd_info = get_bsdtask_info(get_threadtask(thread));
++	sweet_rt.refused++;
++	strlcpy(sweet_rt.rname, bsd_info ? proc_name_address(bsd_info) : "?", sizeof(sweet_rt.rname));
++	return (sweet_rt_mode & 1u) != 0;
++}
++
++static void __attribute__((noinline))
++sweet_rt_note(thread_t thread, uint64_t latency, processor_t processor)
++{
++	uint64_t ms = sweet_rt_ms;
++	if (!ms) {
++		return;
++	}
++	sweet_rt.n++;
++	if (processor->processor_set->pset_type == PSET_AMP_E) {
++		sweet_rt.ne++;
++	}
++	if (latency > ms) {
++		sweet_rt.n1++;
++	}
++	if (latency > 5 * ms) {
++		sweet_rt.n5++;
++	}
++	if (latency > sweet_rt.max) {
++		void *bsd_info = get_bsdtask_info(get_threadtask(thread));
++		sweet_rt.max = latency;
++		sweet_rt.cpu = (uint32_t)processor->cpu_id;
++		strlcpy(sweet_rt.name, bsd_info ? proc_name_address(bsd_info) : "?", sizeof(sweet_rt.name));
++	}
++}
++
++static void __attribute__((noinline))
++sweet_rt_report(uint64_t now)
++{
++	uint64_t ms = sweet_rt_ms;
++	if (!ms || now - sweet_rt.win < 10000 * ms) {
++		return;
++	}
++	if (sweet_rt.win) {
++		printf("SWEET RT: 10s: rt dispatches %u (%u on A55), wake latency max %llu us (cpu %u, %s), >1ms %u, >5ms %u; "
++		    "timer pops late max %llu us, >1ms %u; rt refused for workload id %u (last %s), davincirt=%u\n",
++		    sweet_rt.n, sweet_rt.ne, sweet_rt.max * 1000 / ms, sweet_rt.cpu, sweet_rt.name, sweet_rt.n1, sweet_rt.n5,
++		    sweet_rt.tmax * 1000 / ms, sweet_rt.t1, sweet_rt.refused, sweet_rt.rname, sweet_rt_mode);
++	}
++	sweet_rt.win = now;
++	sweet_rt.n = sweet_rt.ne = sweet_rt.n1 = sweet_rt.n5 = sweet_rt.t1 = 0;
++	sweet_rt.max = sweet_rt.tmax = 0;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ uint64_t        sched_one_second_interval;
+ boolean_t       allow_direct_handoff = TRUE;
+ 
+@@ -3784,6 +3877,11 @@ thread_dispatch(
+ 
+ 		latency = processor->last_dispatch - self->last_made_runnable_time;
+ 		assert(latency >= self->same_pri_latency);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		if (self->sched_mode == TH_MODE_REALTIME) {
++			sweet_rt_note(self, latency, processor);
++		}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+ 
+ 		urgency = thread_get_urgency(self, &arg1, &arg2);
+ 
+@@ -6825,6 +6923,10 @@ sched_timeshare_maintenance_continue(void)
+ 	    sched_pri_shifts[TH_BUCKET_SHARE_FG], sched_pri_shifts[TH_BUCKET_SHARE_BG],
+ 	    sched_pri_shifts[TH_BUCKET_SHARE_UT], sched_pri_shifts[TH_BUCKET_SHARE_DF], 0);
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_rt_report(ctime);
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ 	assert_wait((event_t)sched_timeshare_maintenance_continue, THREAD_UNINT);
+ 	thread_block((thread_continue_t)sched_timeshare_maintenance_continue);
+ 	/*NOTREACHED*/
+diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
+index 531dbfe..adc5b15 100644
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -107,9 +107,19 @@ static void
+ sched_rt_config_pset_push(processor_set_t pset);
+ #endif /* CONFIG_SCHED_EDGE */
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern uint32_t sweet_rt_init(void);
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ static void
+ rt_init_completed(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	/* 0196 son7: no CLPC programs the RT matrix here; davincirt bit 1 = spill/steal between E and P too. */
++	const bool sweet_spill = (sweet_rt_init() & 2u) != 0;
++#else
++	const bool sweet_spill = false;
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+ 	/* Realtime spill/steal are only supported on platforms with the edge scheduler. */
+ #if CONFIG_SCHED_EDGE
+ 	/* Hold sched_available_cores_lock to prevent multiple concurrent matrix updates. */
+@@ -138,8 +148,8 @@ rt_init_completed(void)
+ 			} else {
+ 				/* Default realtime policy: disallow spill among heterogeneous psets. */
+ 				sched_rt_config_set((pset_id_t) src_pset_id, (pset_id_t) dst_pset_id, (sched_clutch_edge) {
+-					.sce_migration_allowed = false,
+-					.sce_steal_allowed = false,
++					.sce_migration_allowed = sweet_spill,
++					.sce_steal_allowed = sweet_spill,
+ 					.sce_migration_weight = 0,
+ 				});
+ 			}
+diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
+index bb1f51b..6086271 100644
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -43,6 +43,10 @@
+ 
+ #include <mach/machine/sdt.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++extern bool sweet_rt_refused(thread_t thread);
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ static KALLOC_TYPE_DEFINE(thread_qos_override_zone,
+     struct thread_qos_override, KT_DEFAULT);
+ 
+@@ -304,6 +308,10 @@ thread_policy_set(
+ 		    !(th_wi_flags & TH_WORK_INTERVAL_FLAGS_RT_ALLOWED)) {
+ 			/* Fail requests to become realtime for threads having joined workintervals
+ 			 * with workload ID that don't have the rt-allowed flag. */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++			/* 0196 son7: counted (SWEET RT line); davincirt bit 0 lets the request through. */
++			if (!sweet_rt_refused(thread))
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+ 			return KERN_INVALID_POLICY;
+ 		}
+ 	}
