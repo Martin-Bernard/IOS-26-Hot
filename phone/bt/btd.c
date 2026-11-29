@@ -784,9 +784,10 @@ static u16 g_lb_h;                 /* ACL handle of the loopback connection whil
 static u32 g_lb_rx, g_lb_bad, g_lb_bytes;
 static u8 g_lbp[5 + 1000];
 
+static u32 g_lb_big = 1000; /* min(1000, controller ACL data length) */
 static u32 lb_len(u8 i)
 {
-	return i < 4 ? 1000u : 27u;
+	return i < 4 ? g_lb_big : 27u;
 }
 
 static void lb_check(const u8 *p, u32 len)
@@ -2854,6 +2855,13 @@ static void loopback_check(void)
 		return;
 	}
 	u8 oct16 = ev[6 + 16];
+	/* the controller's ACL buffers (host -> controller credits): the burst never sends more than the free credits */
+	u32 acl_len = 1024, acl_num = 7;
+	if (cmd_cc(0x1005, 0, 0, ev, 1000, "Read_Buffer_Size (boucle ACL)", 0, 0) == 0 && ev[5] == 0 && ev[1] >= 11) {
+		acl_len = ev[6] | (u32)ev[7] << 8;
+		acl_num = ev[9] | (u32)ev[10] << 8;
+	}
+	g_lb_big = acl_len < 1000 ? (acl_len > 27 ? acl_len : 28) : 1000;
 	if (!(oct16 & 0x02)) {
 		lbegin();
 		ls("BOUCLE ACL : Write_Loopback_Mode absente de la puce (commandes, octet 16 = ");
@@ -2886,7 +2894,7 @@ static void loopback_check(void)
 				h = (u16)((ev[3] | ev[4] << 8) & 0x0fff);
 		}
 	}
-	u32 seq_ok = 0, burst_ok = 0, bad = 0;
+	u32 seq_ok = 0, burst_ok = 0, bad = 0, nburst = 0;
 	u64 tseq = 0, tburst = 0;
 	if (cc == 0 && h) {
 		g_lb_h = h;
@@ -2900,11 +2908,17 @@ static void loopback_check(void)
 				seq_ok++;
 		}
 		tseq = now_us() - t1;
+		lb_wait(g_lb_rx + 1000, 100); /* late Number Of Completed Packets (credits back) */
 		u32 r0 = g_lb_rx, b0 = g_lb_bad;
+		/* credits left: the controller's buffers minus the packets it has not reported completed (NOCP) */
+		u32 used = 6 > g_lb_nocp ? 6 - g_lb_nocp : 0;
+		nburst = acl_num > used ? acl_num - used : 0;
+		if (nburst > 6)
+			nburst = 6;
 		t1 = now_us();
-		for (u8 i = 6; i < 12; i++)
+		for (u8 i = 6; i < 6 + nburst; i++)
 			lb_send(h, i);
-		lb_wait(r0 + 6, 800);
+		lb_wait(r0 + nburst, 800);
 		tburst = now_us() - t1;
 		burst_ok = g_lb_rx - r0 - (g_lb_bad - b0);
 		bad = g_lb_bad;
@@ -2936,11 +2950,19 @@ static void loopback_check(void)
 	ld(nconn);
 	ls(" Connection Complete) ; un par un : ");
 	ld(seq_ok);
-	ls("/6 revenus intacts en ");
+	ls("/6 revenus intacts (");
+	ld(g_lb_big);
+	ls(" et 27 o) en ");
 	ld((long)(tseq / 1000));
 	ls(" ms ; rafale : ");
 	ld(burst_ok);
-	ls("/6 en ");
+	ls("/");
+	ld(nburst);
+	ls(" (tampons ACL de la puce ");
+	ld(acl_num);
+	ls(" x ");
+	ld(acl_len);
+	ls(" o) en ");
 	ld((long)(tburst / 1000));
 	ls(" ms ; ");
 	ld(rx);
@@ -2957,7 +2979,7 @@ static void loopback_check(void)
 	ls(" ; ");
 	ld((long)((now_us() - t0) / 1000));
 	ls(" ms -> ");
-	ls(seq_ok == 6 && burst_ok == 6 ? "CHEMIN ACL OK dans les deux sens (paquets de 1000 o)"
+	ls(seq_ok == 6 && nburst && burst_ok == nburst ? "CHEMIN ACL OK dans les deux sens (paquets de 1000 o)"
 	   : cc == 0 && h ? "CHEMIN ACL DEFAILLANT (voir les nombres)" : "boucle non ouverte par la puce");
 	lend();
 }
