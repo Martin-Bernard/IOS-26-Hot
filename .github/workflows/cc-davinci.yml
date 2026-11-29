@@ -48,7 +48,8 @@ jobs:
           otool -L $L
           otool -l $L | grep -A4 LC_BUILD_VERSION || true
           echo "imports:"; nm -u $L | tee phone/cc/out/libhot_cc.imports
-          for s in _objc_getClass _sel_registerName _class_getInstanceMethod _method_setImplementation _method_getImplementation _objc_msgSend _objc_autorelease _objc_retain _CFPropertyListCreateWithData _CFPropertyListCreateData _getprogname _getpid __dyld_register_func_for_add_image _dispatch_after _opendir _rename _write _open; do grep -qx "$s" phone/cc/out/libhot_cc.imports || { echo "missing import $s"; exit 1; }; done
+          for s in _objc_getClass _sel_registerName _class_getInstanceMethod _method_setImplementation _method_getImplementation _objc_msgSend _objc_autorelease _CFPropertyListCreateWithData _CFPropertyListCreateData _getprogname _getpid __dyld_register_func_for_add_image _dispatch_after _opendir _rename _write _open; do grep -qx "$s" phone/cc/out/libhot_cc.imports || { echo "missing import $s"; exit 1; }; done
+          grep -qE "^_objc_retain(_x[0-9]+)?$" phone/cc/out/libhot_cc.imports || { echo "missing import _objc_retain"; exit 1; }
           strings $L | grep -xF 'CCSModuleMetadata'
           strings $L | grep -xF 'CCSModuleRepository'
           strings $L | grep -xF 'requiredDeviceCapabilities'
