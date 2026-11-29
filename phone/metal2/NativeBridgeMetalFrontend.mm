@@ -455,7 +455,7 @@ static void startTexturePoolIdleRelease(void) {
   dispatch_source_set_timer(t,dispatch_time(DISPATCH_TIME_NOW,(int64_t)(idleNs/2)),idleNs/2,idleNs/8);
   dispatch_source_set_event_handler(t,^{releaseIdlePooledTextures(idleNs);});
   dispatch_resume(t);
-  static dispatch_source_t keep;keep=t;
+  static dispatch_source_t keep;keep=t;(void)keep; // the timer lives as long as the process
   snprintf(line,sizeof line,"texpool: a texture unused for %ld ms goes back to the GPU pool (cap %llu MB / %zu ; HOT_TEXPOOL_IDLE_MS)",ms,(unsigned long long)(capBytes>>20),capCount);
   sm2_logs(line);
  });
