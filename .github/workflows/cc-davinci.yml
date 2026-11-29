@@ -1,0 +1,80 @@
+name: cc-davinci
+
+# rendu4 (Xiaomi Mi 9T "davinci"): libhot_cc.dylib, inserted into SpringBoard at exec, answers
+# -[CCSModuleMetadata requiredDeviceCapabilities] without "arm64e" BEFORE the Control Center repository filters its modules by
+# MobileGestalt (arm64e = NO on this non-PAC host, all 54 module bundles require it), journals the filter, and renames an empty
+# saved Control Center layout: phone/cc/build-davinci.sh. Artifact only.
+on:
+  workflow_dispatch:
+  push:
+    branches: [davinci-rendu4]
+    paths:
+      - "phone/cc/**"
+      - ".github/workflows/cc-davinci.yml"
+
+concurrency:
+  group: cc-davinci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        run: |
+          DEV_DIR=$(xcode-select -p 2>/dev/null || true)
+          if [ -z "$DEV_DIR" ] || [ ! -d "$DEV_DIR" ]; then
+            XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$XC" ] || XC=/Applications/Xcode.app
+            sudo xcode-select -s "$XC"
+            DEV_DIR="$XC/Contents/Developer"
+          fi
+          echo "DEVELOPER_DIR=$DEV_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          chmod +x work/userland/bin/ios-cc
+
+      - name: Build libhot_cc (phone/cc/build-davinci.sh)
+        run: |
+          mkdir -p phone/cc/out
+          sh phone/cc/build-davinci.sh 2>&1 | tee phone/cc/out/build.log
+          L=phone/cc/out/libhot_cc.dylib
+          ! grep -n "warning:" phone/cc/out/build.log || { echo "compiler warnings"; exit 1; }
+          file $L
+          file $L | grep -q "arm64" || { echo "not arm64"; exit 1; }
+          otool -L $L
+          otool -l $L | grep -A4 LC_BUILD_VERSION || true
+          echo "imports:"; nm -u $L | tee phone/cc/out/libhot_cc.imports
+          for s in _objc_getClass _sel_registerName _class_getInstanceMethod _method_setImplementation _method_getImplementation _objc_msgSend _objc_autorelease _objc_retain _CFPropertyListCreateWithData _CFPropertyListCreateData _getprogname _getpid __dyld_register_func_for_add_image _dispatch_after _opendir _rename _write _open; do grep -qx "$s" phone/cc/out/libhot_cc.imports || { echo "missing import $s"; exit 1; }; done
+          strings $L | grep -xF 'CCSModuleMetadata'
+          strings $L | grep -xF 'CCSModuleRepository'
+          strings $L | grep -xF 'requiredDeviceCapabilities'
+          strings $L | grep -xF '_queue_filterModuleMetadataByGestalt:'
+          strings $L | grep -xF 'loadableModuleIdentifiers'
+          strings -n 3 $L | grep -xF 'arm64e'
+          strings $L | grep -xF 'SpringBoard'
+          strings $L | grep -xF '/var/mobile/Library/ControlCenter'
+          strings $L | grep -F '/private/var/tmp/hot_cc-avant.txt'
+          strings $L | grep -F '/private/var/tmp/hot_cc-apres.txt'
+          strings $L | grep -F 'hot: SpringBoard[%d]: cc4 %s'
+          strings $L | grep -F 'MobileGestalt filter #%lu'
+          strings $L | grep -F 'hook live before the first filter'
+          strings $L | grep -F '.rendu4-vide'
+          strings $L | grep -F '/var/local/hot-cc-off'
+          SZ=$(stat -f %z $L); echo "size $SZ"
+          [ "$SZ" -le 131072 ] || { echo "libhot_cc unexpectedly big: $SZ"; exit 1; }
+          codesign -v $L
+          shasum -a 256 $L | tee phone/cc/out/libhot_cc.dylib.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cc-davinci
+          path: |
+            phone/cc/out/libhot_cc.dylib
+            phone/cc/out/libhot_cc.dylib.sha256
+            phone/cc/out/libhot_cc.imports
+            phone/cc/out/build.log
+          if-no-files-found: error
