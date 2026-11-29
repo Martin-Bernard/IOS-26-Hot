@@ -48,8 +48,21 @@
  *      are logged by name (CONNEXION / APPAIRAGE lines, ACL bytes, NOCP, SSP, keys, encryption in the 10 s summary)
  *      WITHOUT the peer's BD address, name, link key, PIN, passkey or numeric value (par_policy, pair_event); the
  *      Remote_Name_Request parameters and Remote_Name_Request_Complete are no longer dumped either.
+ *  13. (version 13) FULL DUPLEX on the polled UART: bt12's loopback lost 1 of 6 packets sent in a burst (5/6, 1153 ms
+ *      for 4 KB that take 14 ms on the wire) although the burst stayed within the chip's free ACL credits (7 x 1024,
+ *      6 completed). tx() never read the RX FIFO while it sent: the looped data filled it (128 bytes), RFR held the
+ *      chip, whose own buffers and CTS then stalled for ~300 ms and one looped packet never came back. tx() now drains
+ *      the RX FIFO whenever the TX FIFO is full and while the last word goes out (as an IRQ/DMA driver would), counts
+ *      RX FIFO overruns (S_IRQ bit 25), bytes lost by a full framing buffer and TX stalls (time beyond the wire time).
+ *      The loopback check proves it in ONE boot: burst B full duplex, then a 60-packet stream that sends only on the
+ *      chip's credits (Read_Buffer_Size minus packets not yet completed, given back by Number_Of_Completed_Packets,
+ *      as a host does with a Broadcom), then burst A half duplex = bt12's way, last. In the relay: per-handle credit
+ *      accounting of bluetoothd's ACL against Read_Buffer_Size / LE_Read_Buffer_Size (over-credit counted and logged,
+ *      never seen from a correct host), and the L2CAP signalling channel decoded by name (channel requests by PSM:
+ *      SDP, RFCOMM, AVDTP, AVCTP..., results), which shows where a connection stops after pairing. No address, name,
+ *      key or code is logged.
  * Boot-args: davincibt=0 (do nothing), davincibtdelay=N (seconds before starting, default 30), davincibtlb=0 (no
- * ACL loopback check),
+ * ACL loopback check), davincibtfdx=0 (relay without the full duplex transmit, as btd 12),
  * davincibtrelay=0 (stop after stage 1, as btd 2), davincibtaddr=aa:bb:cc:dd:ee:ff (BD_ADDR to set),
  * davincibtfw=0 (never download the firmware), davincibtflow=0 (CTS ignored, stays at 115200),
  * davincibtbaud=N (operating speed: 115200, 921600, 1000000, 2000000, 3000000 = default, 3200000).
@@ -357,12 +370,16 @@ static u32 g_txdepth;      /* words (set in geni_init) */
 static u32 g_rxdepth;
 static u32 g_baud;         /* current host speed */
 static int g_flow;         /* 1 = CTS honoured */
-static u8 g_rx[4096];      /* received bytes not yet framed */
+static u8 g_rx[8192];      /* received bytes not yet framed (btd 13: 8 KB, full duplex fills it while sending) */
 static unsigned g_rxn;
 static u32 g_skip;         /* payload bytes of an ACL/SCO/ISO packet still to drop */
 static u32 g_noise, g_acl, g_aclbytes, g_dbg, g_ibs, g_nop, g_unexp;
 static u8 g_nvm[8192];
 static u8 g_tx[256 + 16];
+/* btd 13: full duplex transmit (RX drained while sending), RX overruns, framing buffer losses, TX stalls */
+static u32 g_fdx;          /* 0 until the firmware is in (stage 1 as btd 12), then davincibtfdx (default 1) */
+static u32 g_rxovr, g_rxlost, g_txst_n, g_txst_max, g_txfdx_words;
+static unsigned rx_poll(void);
 static u8 g_nvmbd[7];      /* tag 2 of the NVM, [6] = 1 when seen */
 
 static int wait_clr(u64 pa, u32 mask, long ms)
@@ -675,10 +692,13 @@ static int geni_init(void)
 }
 
 /* send n bytes, busy-polling the TX FIFO (no sleep: at 3 Mbit/s the 64-byte FIFO drains in 0.2 ms);
+ * btd 13: with g_fdx, the RX FIFO is drained into g_rx whenever the TX FIFO is full and while the last words go out
+ * (full duplex: the chip is never held by our RFR while we send, as with an IRQ/DMA UART driver);
  * 0 = sent, -1 = stuck (logged) */
 static int tx(const u8 *b, unsigned n, long ms)
 {
-	u64 end = now_us() + (u64)ms * 1000;
+	u64 t0 = now_us();
+	u64 end = t0 + (u64)ms * 1000;
 	if (R(SE_GENI_STATUS) & 1u) {
 		if (wait_clr(SE + SE_GENI_STATUS, 1u, ms)) {
 			W(SE_GENI_M_CMD_CTRL, 1u << 1);
@@ -694,6 +714,10 @@ static int tx(const u8 *b, unsigned n, long ms)
 		u32 wc = R(SE_GENI_TX_FIFO_STATUS) & 0x0fffffff;
 		u32 room = wc + 1 < g_txdepth ? g_txdepth - 1 - wc : 0;
 		if (!room) {
+			if (g_fdx && (R(SE_GENI_RX_FIFO_STATUS) & 0x1ffffff)) {
+				g_txfdx_words++;
+				rx_poll();
+			}
 			if (now_us() > end) {
 				stuck = 1;
 				break;
@@ -708,9 +732,20 @@ static int tx(const u8 *b, unsigned n, long ms)
 			i += 4;
 		}
 	}
-	while (!stuck && (R(SE_GENI_STATUS) & 1u))
+	while (!stuck && (R(SE_GENI_STATUS) & 1u)) {
+		if (g_fdx && (R(SE_GENI_RX_FIFO_STATUS) & 0x1ffffff))
+			rx_poll();
 		if (now_us() > end)
 			stuck = 1;
+	}
+	if (!stuck && g_baud) { /* TX stall = time beyond the wire time (10 bits per byte) + 1 ms */
+		u64 dt = now_us() - t0, wire = (u64)n * 10000000ull / g_baud;
+		if (dt > wire + 1000) {
+			g_txst_n++;
+			if (dt - wire > g_txst_max)
+				g_txst_max = (u32)(dt - wire);
+		}
+	}
 	if (stuck) {
 		lbegin();
 		ls("emission bloquee (");
@@ -761,9 +796,14 @@ static unsigned rx_poll(void)
 			}
 			if (g_rxn < sizeof(g_rx))
 				g_rx[g_rxn++] = (u8)(w >> (8 * k));
+			else
+				g_rxlost++; /* btd 13: counted (framing buffer full) */
 		}
 	}
-	W(SE_GENI_S_IRQ_CLEAR, R(SE_GENI_S_IRQ_STATUS));
+	u32 sirq = R(SE_GENI_S_IRQ_STATUS);
+	if (sirq & (1u << 25)) /* btd 13: S_RX_FIFO_WR_ERR = RX FIFO overrun (bytes lost before we read them) */
+		g_rxovr++;
+	W(SE_GENI_S_IRQ_CLEAR, sirq);
 	rx_start();
 	return g_rxn - before + 1;
 }
@@ -783,18 +823,21 @@ static void rx_drop(unsigned n)
 static u16 g_lb_h;                 /* ACL handle of the loopback connection while the check runs, else 0 */
 static u32 g_lb_rx, g_lb_bad, g_lb_bytes;
 static u8 g_lbp[5 + 1000];
+static u8 g_lb_got[84];            /* btd 13 */
+static u32 g_lb_sent;              /* btd 13: packets given to the controller (credits = buffers - (sent - NOCP)) */
 
 static u32 g_lb_big = 1000; /* min(1000, controller ACL data length) */
+/* btd 13: packet numbers 0..23 = one by one + bursts (4 big + 2 x 27 bytes per 6), 24..83 = stream (all big) */
 static u32 lb_len(u8 i)
 {
-	return i < 4 ? g_lb_big : 27u;
+	return i >= 24 ? g_lb_big : (i % 6) < 4 ? g_lb_big : 27u;
 }
 
 static void lb_check(const u8 *p, u32 len)
 {
 	g_lb_rx++;
 	g_lb_bytes += len;
-	if (!len || p[0] > 11 || len != lb_len((u8)(p[0] % 6))) {
+	if (!len || p[0] > 83 || len != lb_len(p[0])) {
 		g_lb_bad++;
 		return;
 	}
@@ -803,6 +846,8 @@ static void lb_check(const u8 *p, u32 len)
 			g_lb_bad++;
 			return;
 		}
+	if (g_lb_got[p[0]] < 255)
+		g_lb_got[p[0]]++; /* btd 13: intact copies per packet number */
 }
 
 /* H4 framer: 1 = one event in ev (ev[0] = code, ev[1] = length, ev[2..] = parameters), 0 = nothing complete.
@@ -2203,9 +2248,159 @@ static int pair_event(const u8 *p, unsigned n)
 	return 1;
 }
 
+/* ---- btd 13: credits of bluetoothd's ACL against the controller's buffers (Read_Buffer_Size / LE_Read_Buffer_Size,
+ * given back per handle by Number_Of_Completed_Packets, all of a handle's freed by its Disconnection_Complete), and the
+ * L2CAP signalling channel by name. Counted and logged only: a correct host never goes over. ---- */
+static u32 g_cr_acl, g_cr_le;          /* controller buffers (0 = not read yet; LE 0 = shares the ACL ones) */
+static u16 g_cr_h[8];                  /* handle + 1, 0 = free */
+static u8 g_cr_le_h[8];
+static u32 g_cr_out[8];
+static u32 g_cr_max_acl, g_cr_max_le, g_cr_over, g_cr_unk;
+static u32 g_l2_req, g_l2_ok, g_l2_ko;
+
+static int cr_slot(u16 h, int make)
+{
+	for (int k = 0; k < 8; k++)
+		if (g_cr_h[k] == h + 1)
+			return k;
+	if (!make)
+		return -1;
+	for (int k = 0; k < 8; k++)
+		if (!g_cr_h[k]) {
+			g_cr_h[k] = (u16)(h + 1), g_cr_le_h[k] = 0, g_cr_out[k] = 0;
+			return k;
+		}
+	return -1;
+}
+static u32 cr_sum(int le)
+{
+	u32 s = 0;
+	for (int k = 0; k < 8; k++)
+		if (g_cr_h[k] && (g_cr_le && g_cr_le_h[k]) == le)
+			s += g_cr_out[k];
+	return s;
+}
+static void cr_sent(u16 h)
+{
+	int k = cr_slot(h, 1);
+	if (k < 0) {
+		g_cr_unk++;
+		return;
+	}
+	g_cr_out[k]++;
+	int le = g_cr_le && g_cr_le_h[k];
+	u32 s = cr_sum(le), lim = le ? g_cr_le : g_cr_acl;
+	if (le && s > g_cr_max_le)
+		g_cr_max_le = s;
+	if (!le && s > g_cr_max_acl)
+		g_cr_max_acl = s;
+	if (lim && s > lim && g_cr_over++ < 5) {
+		lbegin();
+		ls("FLUX ACL : bluetoothd envoie au-dela des credits de la puce (");
+		ld(s);
+		ls(" paquets en vol pour ");
+		ld(lim);
+		ls(le ? " tampons LE" : " tampons ACL");
+		ls(", poignee ");
+		lx(h, 4);
+		ls(")");
+		lend();
+	}
+}
+static void cr_event(const u8 *p, unsigned n)
+{
+	u8 code = p[1];
+	if (code == 0x0e && n >= 12 && p[4] == 0x05 && p[5] == 0x10 && p[6] == 0) /* Read_Buffer_Size */
+		g_cr_acl = p[10] | (u32)p[11] << 8;
+	else if (code == 0x0e && n >= 10 && p[4] == 0x02 && p[5] == 0x20 && p[6] == 0) /* LE_Read_Buffer_Size */
+		g_cr_le = p[9];
+	else if (code == 0x03 && n >= 6 && p[3] == 0) { /* Connection_Complete */
+		int k = cr_slot((u16)((p[4] | (u32)p[5] << 8) & 0x0fff), 1);
+		if (k >= 0)
+			g_cr_le_h[k] = 0, g_cr_out[k] = 0;
+	} else if (code == 0x3e && n >= 7 && (p[3] == 0x01 || p[3] == 0x0a) && p[4] == 0) { /* LE (enhanced) conn. */
+		int k = cr_slot((u16)((p[5] | (u32)p[6] << 8) & 0x0fff), 1);
+		if (k >= 0)
+			g_cr_le_h[k] = 1, g_cr_out[k] = 0;
+	} else if (code == 0x05 && n >= 6 && p[3] == 0) { /* Disconnection_Complete: its packets are flushed */
+		int k = cr_slot((u16)((p[4] | (u32)p[5] << 8) & 0x0fff), 0);
+		if (k >= 0)
+			g_cr_h[k] = 0, g_cr_out[k] = 0;
+	} else if (code == 0x13 && n >= 4) { /* Number_Of_Completed_Packets */
+		for (unsigned j = 0; j < p[3] && 4 + 4 * j + 3 < n; j++) {
+			int k = cr_slot((u16)((p[4 + 4 * j] | (u32)p[5 + 4 * j] << 8) & 0x0fff), 0);
+			u32 c = p[6 + 4 * j] | (u32)p[7 + 4 * j] << 8;
+			if (k >= 0)
+				g_cr_out[k] = g_cr_out[k] > c ? g_cr_out[k] - c : 0;
+		}
+	}
+}
+static const char *psm_name(u32 psm)
+{
+	return psm == 0x0001 ? "SDP, liste des services" : psm == 0x0003 ? "RFCOMM, kit mains libres HFP" :
+	       psm == 0x0017 ? "AVCTP, telecommande AVRCP" : psm == 0x0019 ? "AVDTP, son A2DP" :
+	       psm == 0x001b ? "AVCTP navigation" : psm == 0x0011 || psm == 0x0013 ? "HID, clavier/souris" :
+	       psm == 0x000f ? "BNEP, reseau" : psm >= 0x1001 ? "dynamique (Apple / iAP2 ?)" : "autre";
+}
+static void l2_sig(int out, const u8 *p, unsigned n)
+{
+	if (n < 5 + 4 + 4)
+		return;
+	u8 pb = (p[2] >> 4) & 3;
+	if ((pb != 0 && pb != 2) || (p[7] | (u32)p[8] << 8) != 0x0001)
+		return;
+	const u8 *c = p + 9, *d = p + 13;
+	unsigned dl = n - 13;
+	u8 code = c[0];
+	int log = 0;
+	u32 res = 0xffff;
+	if (code == 0x02 && dl >= 4)
+		g_l2_req++, log = 1;
+	else if (code == 0x03 && dl >= 8) {
+		res = d[4] | (u32)d[5] << 8;
+		if (res == 0)
+			g_l2_ok++;
+		else if (res != 1)
+			g_l2_ko++;
+		log = res != 1;
+	} else if (code == 0x01 || code == 0x06 || (code == 0x05 && dl >= 6 && (d[4] | d[5]))) {
+		log = 1;
+	}
+	if (!log || !pair_budget((u8)(0xc0 | code)))
+		return;
+	lbegin();
+	ls(out ? "L2CAP iPhone -> appareil : " : "L2CAP appareil -> iPhone : ");
+	if (code == 0x02) {
+		u32 psm = d[0] | (u32)d[1] << 8;
+		ls("demande de canal PSM ");
+		lx(psm, 4);
+		ls(" (");
+		ls(psm_name(psm));
+		ls(")");
+	} else if (code == 0x03) {
+		ls("reponse de canal, resultat ");
+		lx(res, 4);
+		ls(res == 0 ? " (accepte)" : res == 2 ? " (PSM refuse)" : res == 3 ? " (refus : securite)" :
+		   res == 4 ? " (refus : ressources)" : " (refus)");
+	} else if (code == 0x01) {
+		ls("commande rejetee, raison ");
+		lx(dl >= 2 ? d[0] | (u32)d[1] << 8 : 0xffff, 4);
+	} else if (code == 0x06) {
+		ls("fermeture de canal demandee");
+	} else {
+		ls("configuration refusee, resultat ");
+		lx(d[4] | (u32)d[5] << 8, 4);
+	}
+	lend();
+}
+
 static void chip_packet(u8 *p, unsigned n)
 {
 	int to = cli_active();
+	if (p[0] == 0x04)
+		cr_event(p, n); /* btd 13: buffer sizes, connections, NOCP -> credits */
+	else if (p[0] == 0x02)
+		l2_sig(0, p, n);
 	if (p[0] == 0x04) {
 		g_n_evt++;
 		u8 code = p[1];
@@ -2306,8 +2501,11 @@ static void host_packet(int i, u8 *p, unsigned n)
 {
 	if (p[0] != 0x01) {
 		g_n_aclout++;
-		if (p[0] == 0x02 && n >= 5)
+		if (p[0] == 0x02 && n >= 5) {
 			g_b_aclout += n - 5;
+			cr_sent((u16)((p[1] | (u32)p[2] << 8) & 0x0fff)); /* btd 13 */
+			l2_sig(1, p, n);
+		}
 		if (tx(p, n, 200))
 			say("relais : paquet ACL/SCO non envoye a la puce");
 		return;
@@ -2793,6 +2991,36 @@ static int relay(void)
 				ld(g_n_disc);
 				ls(" deconnexions");
 				lend();
+				/* btd 13: flow line (credits, L2CAP, UART) */
+				lbegin();
+				ls("relais 10 s (flux) : credits ACL en vol max ");
+				ld(g_cr_max_acl);
+				ls("/");
+				ld(g_cr_acl);
+				ls(", LE max ");
+				ld(g_cr_max_le);
+				ls("/");
+				ld(g_cr_le);
+				ls(", depassements ");
+				ld(g_cr_over);
+				ls(" ; L2CAP : ");
+				ld(g_l2_req);
+				ls(" demandes de canal, ");
+				ld(g_l2_ok);
+				ls(" acceptees, ");
+				ld(g_l2_ko);
+				ls(" refusees ; UART : duplex integral ");
+				ls(g_fdx ? "oui" : "non");
+				ls(", debordements RX ");
+				ld(g_rxovr);
+				ls(", octets perdus ");
+				ld(g_rxlost);
+				ls(", emissions retenues ");
+				ld(g_txst_n);
+				ls(" (max ");
+				ld(g_txst_max / 1000);
+				ls(" ms)");
+				lend();
 			}
 			iq_kick(); /* btd 9: an internal command left without answer is given up after 2 s */
 		}
@@ -2823,17 +3051,23 @@ static int relay(void)
  * HCI_Reset. davincibtlb=0 skips it. Nothing reaches bluetoothd (it connects later and resets the chip itself). */
 static void lb_send(u16 h, u8 i)
 {
-	u32 len = lb_len((u8)(i % 6));
+	u32 len = lb_len(i);
 	u8 *b = g_lbp;
 	b[0] = 0x02, b[1] = (u8)h, b[2] = (u8)((h >> 8) | 0x20), b[3] = (u8)len, b[4] = (u8)(len >> 8);
 	b[5] = i;
 	for (u32 k = 1; k < len; k++)
 		b[5 + k] = (u8)(i * 7u + k);
 	tx(b, 5 + len, 500);
+	g_lb_sent++;
 }
 
 /* events while the looped packets come back: Number Of Completed Packets counted, the rest skipped */
 static u32 g_lb_nocp;
+static void lb_ev(const u8 *ev)
+{
+	if (ev[0] == 0x13 && ev[1] >= 5)
+		g_lb_nocp += ev[5] | (u32)ev[6] << 8;
+}
 static void lb_wait(u32 want, long ms)
 {
 	u8 ev[260];
@@ -2841,9 +3075,114 @@ static void lb_wait(u32 want, long ms)
 	while (g_lb_rx < want && now_us() < end) {
 		if (read_event(ev, 20))
 			continue;
-		if (ev[0] == 0x13 && ev[1] >= 5)
-			g_lb_nocp += ev[5] | (u32)ev[6] << 8;
+		lb_ev(ev);
 	}
+}
+/* btd 13: frame what full duplex already pulled into g_rx (no FIFO read: a half duplex burst stays as in btd 12) */
+static void lb_pump(void)
+{
+	u8 ev[260];
+	while (h4_next(ev))
+		lb_ev(ev);
+}
+static u32 lb_out(void)
+{
+	return g_lb_sent > g_lb_nocp ? g_lb_sent - g_lb_nocp : 0;
+}
+static u32 lb_got(u8 a, u8 b) /* packet numbers a..b-1 back intact */
+{
+	u32 n = 0;
+	for (u8 i = a; i < b; i++)
+		n += g_lb_got[i] ? 1 : 0;
+	return n;
+}
+struct lb_res {
+	u32 n, ok, ms, ovr, stn, stmax, maxout, lost;
+};
+static void lb_mark(struct lb_res *r, u64 t1, u32 o0, u32 s0, u32 l0)
+{
+	r->ms = (u32)((now_us() - t1) / 1000);
+	r->ovr = g_rxovr - o0;
+	r->stn = g_txst_n - s0;
+	r->stmax = g_txst_max;
+	r->lost = g_rxlost - l0;
+}
+/* a burst of up to 6 packets numbered first.., within the controller's free credits */
+static void lb_burst(u16 h, u8 first, u32 acl_num, struct lb_res *r)
+{
+	lb_wait(g_lb_rx + 1000, 100); /* late packets and NOCP of the step before */
+	u32 out = lb_out();
+	u32 nb = acl_num > out ? acl_num - out : 0;
+	if (nb > 6)
+		nb = 6;
+	u32 o0 = g_rxovr, s0 = g_txst_n, l0 = g_rxlost;
+	g_txst_max = 0;
+	u64 t1 = now_us();
+	for (u8 i = first; i < first + nb; i++) {
+		lb_send(h, i);
+		lb_pump();
+	}
+	u64 tw = now_us() + 800000;
+	while (lb_got(first, (u8)(first + nb)) < nb && now_us() < tw)
+		lb_wait(g_lb_rx + 1, 20);
+	r->n = nb;
+	r->ok = lb_got(first, (u8)(first + nb));
+	lb_mark(r, t1, o0, s0, l0);
+}
+/* btd 13: 60 packets of g_lb_big bytes, each sent only on a free credit (Read_Buffer_Size minus packets the controller
+ * has not reported completed by Number_Of_Completed_Packets), as a host streams to a Broadcom (A2DP: ~40 KB/s) */
+static void lb_stream(u16 h, u32 acl_num, struct lb_res *r)
+{
+	u8 ev[260];
+	lb_wait(g_lb_rx + 1000, 100);
+	u32 o0 = g_rxovr, s0 = g_txst_n, l0 = g_rxlost, mo = 0;
+	g_txst_max = 0;
+	u64 t1 = now_us(), end = t1 + 3000000;
+	u8 i = 24;
+	while (now_us() < end) {
+		lb_pump();
+		u32 out = lb_out();
+		if (out > mo)
+			mo = out;
+		if (i < 84 && out < acl_num) {
+			lb_send(h, i++);
+			continue;
+		}
+		if (i >= 84 && lb_got(24, 84) >= 60)
+			break;
+		if (read_event(ev, 5) == 0)
+			lb_ev(ev);
+	}
+	r->n = (u32)(i - 24);
+	r->ok = lb_got(24, 84);
+	r->maxout = mo;
+	lb_mark(r, t1, o0, s0, l0);
+}
+static void lb_res_log(const char *what, const struct lb_res *r, int stream)
+{
+	ls(what);
+	ld(r->ok);
+	ls("/");
+	ld(r->n);
+	ls(" en ");
+	ld(r->ms);
+	ls(" ms");
+	if (stream && r->ms) {
+		ls(" (");
+		ld((long)((u64)r->ok * g_lb_big * 8 / r->ms));
+		ls(" kbit/s, credits en vol max ");
+		ld(r->maxout);
+		ls(")");
+	}
+	ls(", debordements RX ");
+	ld(r->ovr);
+	ls(", octets perdus ");
+	ld(r->lost);
+	ls(", emissions retenues ");
+	ld(r->stn);
+	ls(" (max ");
+	ld(r->stmax / 1000);
+	ls(" ms)");
 }
 
 static void loopback_check(void)
@@ -2894,36 +3233,37 @@ static void loopback_check(void)
 				h = (u16)((ev[3] | ev[4] << 8) & 0x0fff);
 		}
 	}
-	u32 seq_ok = 0, burst_ok = 0, bad = 0, nburst = 0;
-	u64 tseq = 0, tburst = 0;
+	u32 seq_ok = 0;
+	u64 tseq = 0;
+	struct lb_res rb, rc, ra;
+	memset(&rb, 0, sizeof(rb));
+	memset(&rc, 0, sizeof(rc));
+	memset(&ra, 0, sizeof(ra));
+	u32 fdx_relay = g_fdx;
 	if (cc == 0 && h) {
 		g_lb_h = h;
-		g_lb_rx = g_lb_bad = g_lb_bytes = g_lb_nocp = 0;
+		g_lb_rx = g_lb_bad = g_lb_bytes = g_lb_nocp = g_lb_sent = 0;
+		for (u32 k = 0; k < sizeof(g_lb_got); k++)
+			g_lb_got[k] = 0;
+		/* one by one, half duplex: as btd 12 (6/6 there) */
+		g_fdx = 0;
 		u64 t1 = now_us();
 		for (u8 i = 0; i < 6; i++) {
-			u32 before = g_lb_rx, bb = g_lb_bad;
 			lb_send(h, i);
-			lb_wait(before + 1, 300);
-			if (g_lb_rx > before && g_lb_bad == bb)
-				seq_ok++;
+			lb_wait(g_lb_rx + 1, 300);
 		}
+		seq_ok = lb_got(0, 6);
 		tseq = now_us() - t1;
-		lb_wait(g_lb_rx + 1000, 100); /* late Number Of Completed Packets (credits back) */
-		u32 r0 = g_lb_rx, b0 = g_lb_bad;
-		/* credits left: the controller's buffers minus the packets it has not reported completed (NOCP) */
-		u32 used = 6 > g_lb_nocp ? 6 - g_lb_nocp : 0;
-		nburst = acl_num > used ? acl_num - used : 0;
-		if (nburst > 6)
-			nburst = 6;
-		t1 = now_us();
-		for (u8 i = 6; i < 6 + nburst; i++)
-			lb_send(h, i);
-		lb_wait(r0 + nburst, 800);
-		tburst = now_us() - t1;
-		burst_ok = g_lb_rx - r0 - (g_lb_bad - b0);
-		bad = g_lb_bad;
+		/* B: burst, full duplex (the fix) ; C: stream on credits, full duplex ; A: burst, half duplex (btd 12's way) */
+		g_fdx = 1;
+		lb_burst(h, 6, acl_num, &rb);
+		lb_stream(h, acl_num, &rc);
+		g_fdx = 0;
+		lb_burst(h, 12, acl_num, &ra);
+		lb_wait(g_lb_rx + 1000, 100);
 	}
-	u32 rx = g_lb_rx, bytes = g_lb_bytes;
+	g_fdx = fdx_relay;
+	u32 rx = g_lb_rx, bytes = g_lb_bytes, bad = g_lb_bad;
 	g_lb_h = 0;
 	m = 0;
 	u32 ndisc = 0;
@@ -2940,6 +3280,19 @@ static void loopback_check(void)
 		}
 	}
 	int rs = cmd_cc(0x0C03, 0, 0, ev, 2000, "HCI_Reset (apres la boucle ACL)", 0, 0) == 0 && ev[5] == 0;
+	int good = seq_ok == 6 && rb.n && rb.ok == rb.n && rc.ok == 60;
+	if (cc == 0 && h) {
+		lbegin();
+		lb_res_log("BOUCLE ACL detail : rafale B (duplex integral) ", &rb, 0);
+		lend();
+		lbegin();
+		lb_res_log("BOUCLE ACL detail : flux C sur credits (duplex integral, Read_Buffer_Size - paquets non acquittes par NOCP) ",
+			   &rc, 1);
+		lend();
+		lbegin();
+		lb_res_log("BOUCLE ACL detail : rafale A (demi-duplex = btd 12) ", &ra, 0);
+		lend();
+	}
 	lbegin();
 	ls("BOUCLE ACL : Write_Loopback_Mode -> statut ");
 	lx((u32)(cc < 0 ? 0xff : cc), 2);
@@ -2950,21 +3303,25 @@ static void loopback_check(void)
 	ld(nconn);
 	ls(" Connection Complete) ; un par un : ");
 	ld(seq_ok);
-	ls("/6 revenus intacts (");
+	ls("/6 (");
 	ld(g_lb_big);
 	ls(" et 27 o) en ");
 	ld((long)(tseq / 1000));
-	ls(" ms ; rafale : ");
-	ld(burst_ok);
+	ls(" ms ; rafale duplex integral : ");
+	ld(rb.ok);
 	ls("/");
-	ld(nburst);
-	ls(" (tampons ACL de la puce ");
+	ld(rb.n);
+	ls(" ; flux sur credits : ");
+	ld(rc.ok);
+	ls("/60 ; rafale demi-duplex (btd 12) : ");
+	ld(ra.ok);
+	ls("/");
+	ld(ra.n);
+	ls(" ; tampons ACL de la puce ");
 	ld(acl_num);
 	ls(" x ");
 	ld(acl_len);
-	ls(" o) en ");
-	ld((long)(tburst / 1000));
-	ls(" ms ; ");
+	ls(" o ; ");
 	ld(rx);
 	ls(" paquets recus (");
 	ld(bytes);
@@ -2972,15 +3329,15 @@ static void loopback_check(void)
 	ld(bad);
 	ls(" abimes, NOCP ");
 	ld(g_lb_nocp);
-	ls(" ; sortie : ");
-	ld(ndisc);
-	ls(" deconnexion(s), HCI_Reset ");
+	ls(" ; HCI_Reset ");
 	ls(rs ? "OK" : "ECHEC");
 	ls(" ; ");
 	ld((long)((now_us() - t0) / 1000));
 	ls(" ms -> ");
-	ls(seq_ok == 6 && nburst && burst_ok == nburst ? "CHEMIN ACL OK dans les deux sens (paquets de 1000 o)"
+	ls(good ? "CHEMIN ACL OK dans les deux sens (paquets de 1000 o)"
 	   : cc == 0 && h ? "CHEMIN ACL DEFAILLANT (voir les nombres)" : "boucle non ouverte par la puce");
+	if (good && ra.ok < ra.n)
+		ls(" ; demi-duplex perd encore : cause = RX non lu pendant l emission, corrigee (relais en duplex integral)");
 	lend();
 }
 
@@ -2999,7 +3356,7 @@ int main(int argc, char **argv)
 	if (baud_code((u32)obaud) < 0 || !hciflow)
 		obaud = 115200;
 	lbegin();
-	ls("btd davinci 12 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 12 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcodes renvoyes, scan LE Broadcom traduit, libbtshim dans Reglages, boucle ACL, appairage journalise sans adresse) : davincibt=");
+	ls("btd davinci 13 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 13 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcodes renvoyes, scan LE Broadcom traduit, libbtshim dans Reglages, boucle ACL, appairage journalise sans adresse, UART en duplex integral, credits ACL et L2CAP journalises) : davincibt=");
 	ld(en);
 	ls(", debit de travail ");
 	ld(obaud);
@@ -3181,6 +3538,8 @@ int main(int argc, char **argv)
 	ld(g_baud);
 	ls(" (la puce reste allumee)");
 	lend();
+	/* btd 13: from here on (firmware in), the transmit path drains the RX FIFO while it sends (davincibtfdx=0: btd 12) */
+	g_fdx = arg_num("davincibtfdx", 1) ? 1 : 0;
 	/* 6e. btd 12: ACL data path check by controller loopback (davincibtlb=0: skipped) */
 	if (ok && arg_num("davincibtlb", 1))
 		loopback_check();

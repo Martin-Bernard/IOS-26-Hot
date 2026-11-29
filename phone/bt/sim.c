@@ -4,7 +4,9 @@
  * 2 CC before VSE everywhere + IBS noise, 3 slow last-segment ack (220 ms),
  * 4 = btd 3 relay: stage 1, then two clients (what btshim gives bluetoothd / BlueTool) on the UNIX socket (SIMRUN dir)
  *     send Broadcom vendor commands, HCI_Reset, Read_Local_Version, Read_BD_ADDR, a 5.2+ command, LE scan enable;
- *     the answers are checked ("BANC_RELAIS_OK") */
+ *     the answers are checked ("BANC_RELAIS_OK")
+ * 5 = btd 13 ACL loopback bench: the chip announces Write_Loopback_Mode, answers Read_Buffer_Size 1024 x 7 and loops
+ *     every ACL packet back with a Number_Of_Completed_Packets (logic of the bursts, the credit stream, the lines) */
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/select.h>
@@ -64,6 +66,8 @@ static unsigned inn;
 static u32 patch_total, patch_got, in_patch = 1, nvm_seen;
 static u64 delayed_at;
 static int delayed_kind;
+static u8 c_loop;      /* btd 13 bench (mode 5): controller in local loopback */
+static u32 c_acl_in;
 static void chip_cmd(u16 op, u8 *p, unsigned plen)
 {
 	if (op == 0xFC00 && p[0] == 0x19) {
@@ -142,6 +146,33 @@ static void chip_cmd(u16 op, u8 *p, unsigned plen)
 		out_ev(e, 6);
 		return;
 	}
+	if (MODE == 5 && op == 0x1002) { /* btd 13 bench: Write_Loopback_Mode announced (octet 16 bit 1) */
+		u8 e[6 + 64];
+		memset(e, 0, sizeof e);
+		e[0] = 0x0e, e[1] = 4 + 64, e[2] = 1, e[3] = 0x02, e[4] = 0x10, e[5] = 0, e[6 + 16] = 0x02;
+		out_ev(e, sizeof e);
+		return;
+	}
+	if (MODE == 5 && op == 0x1005) { /* 1024 x 7 ACL, 60 x 8 SCO, as the WCN3990 */
+		u8 e[] = { 0x0e, 11, 1, 0x05, 0x10, 0, 0x00, 0x04, 0x3c, 0x07, 0x00, 0x08, 0x00 };
+		out_ev(e, sizeof e);
+		return;
+	}
+	if (MODE == 5 && op == 0x1802) { /* local loopback: 1 ACL + 2 SCO connections, as the WCN3990 did in bt12 */
+		u8 e[] = { 0x0e, 4, 1, 0x02, 0x18, 0 };
+		out_ev(e, 6);
+		c_loop = p[0];
+		for (int k = 0; k < 3; k++) {
+			if (p[0]) {
+				u8 c[] = { 0x03, 11, 0, (u8)(1 + k), 0, 0, 0, 0, 0, 0, 0, (u8)(k ? 0 : 1), 0 };
+				out_ev(c, sizeof c);
+			} else {
+				u8 d[] = { 0x05, 4, 0, (u8)(1 + k), 0, 0x16 };
+				out_ev(d, 6);
+			}
+		}
+		return;
+	}
 	if ((op >> 10) == 0x3f) {
 		printf("SIM chip: ERREUR commande fabricant %04x recue (le relais devait la simuler)\n", op);
 		sim_err++;
@@ -177,6 +208,18 @@ static void chip_rx(u8 b)
 	if (!c_on || hb != c_baud)
 		return; /* garbled */
 	in[inn++] = b;
+	if (in[0] == 2 && MODE == 5) { /* btd 13 bench: ACL from the host, looped back with a NOCP when in loopback */
+		if (inn >= 5 && inn == 5u + (in[3] | (u32)in[4] << 8)) {
+			c_acl_in++;
+			if (c_loop) {
+				out(in, inn);
+				u8 n[] = { 0x13, 5, 1, in[1], (u8)(in[2] & 0x0f), 1, 0 };
+				out_ev(n, 7);
+			}
+			inn = 0;
+		}
+		return;
+	}
 	if (in[0] != 1) { inn = 0; return; }
 	if (inn >= 4 && inn == 4u + in[3]) {
 		chip_cmd(in[1] | in[2] << 8, in + 4, in[3]);

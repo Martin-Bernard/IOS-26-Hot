@@ -1,10 +1,10 @@
 name: bt-davinci
 
-# btd 12 + libbtshim 12 for the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990): phone/bt/build-davinci.sh -> phone/bt/out/.
+# btd 13 + libbtshim 13 for the Xiaomi Mi 9T "davinci" (SM7150 + WCN3990): phone/bt/build-davinci.sh -> phone/bt/out/.
 on:
   workflow_dispatch:
   push:
-    branches: [davinci-bt, davinci-bt12]
+    branches: [davinci-bt, davinci-bt12, davinci-bt13]
     paths:
       - "phone/bt/**"
       - ".github/workflows/bt-davinci.yml"
@@ -46,7 +46,12 @@ jobs:
           nm -m $B | head -40 || true
           otool -L $B
           echo "imported symbols:"; nm -u $B | tee phone/bt/out/btd.imports
-          strings $B | grep -F 'btd davinci 12 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 12 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcodes renvoyes, scan LE Broadcom traduit, libbtshim dans Reglages, boucle ACL, appairage journalise sans adresse)'
+          strings $B | grep -F 'btd davinci 13 (WCN3990 par UART QUP0 SE3, relais bluetoothd, libbtshim 13 : 0x0C5B simulee, VSC Broadcom avec parametres de retour, sous-opcodes renvoyes, scan LE Broadcom traduit, libbtshim dans Reglages, boucle ACL, appairage journalise sans adresse, UART en duplex integral, credits ACL et L2CAP journalises)'
+          strings $B | grep -F 'BOUCLE ACL detail : flux C sur credits (duplex integral, Read_Buffer_Size - paquets non acquittes par NOCP) '
+          strings $B | grep -F 'relais 10 s (flux) : credits ACL en vol max '
+          strings $B | grep -F 'L2CAP iPhone -> appareil : '
+          strings $B | grep -F 'FLUX ACL : bluetoothd envoie au-dela des credits de la puce ('
+          strings $B | grep -xF 'davincibtfdx'
           strings $B | grep -F 'BOUCLE ACL : Write_Loopback_Mode -> statut '
           strings $B | grep -F 'CHEMIN ACL OK dans les deux sens (paquets de 1000 o)'
           strings $B | grep -F 'APPAIRAGE : CLE DE LIEN RECUE (type '
@@ -60,7 +65,7 @@ jobs:
           strings $B | grep -F ') -> SIMULE ici : CC statut 0 + '
           strings $B | grep -F '/private/var/run/btd-hci.sock'
           SZ=$(stat -f %z $B); echo "size $SZ"
-          [ "$SZ" -le 131072 ] || { echo "btd unexpectedly big: $SZ"; exit 1; }
+          [ "$SZ" -le 196608 ] || { echo "btd unexpectedly big: $SZ"; exit 1; }  # btd 13: 192 KB (cust partition, no boot image room needed)
           if grep -v -E '^(dyld_stub_binder)?$' phone/bt/out/btd.imports | grep -q .; then echo "btd imports symbols"; exit 1; fi
           codesign -v $B
           shasum -a 256 $B | tee phone/bt/out/btd.sha256
@@ -70,9 +75,12 @@ jobs:
           otool -l $L | grep -B2 -A6 '__interpose'
           echo "libbtshim imports:"; nm -u $L | tee phone/bt/out/libbtshim.imports
           for s in _access _close _connect _getsockopt _ioctl _setsockopt _dup2 _setenv _unsetenv _IOServiceNameMatching _IOServiceGetMatchingService _IORegistryEntrySearchCFProperty _IORegistryEntryCreateCFProperty _IORegistryGetRootEntry _IOObjectRelease _CFDataCreate _xpc_connection_send_message_with_reply_sync _xpc_connection_send_message_with_reply _xpc_connection_get_name _xpc_dictionary_create _xpc_dictionary_set_int64 _xpc_dictionary_set_string _xpc_get_type _dispatch_async __os_log_impl __os_log_error_impl __os_log_fault_impl __exit _exit _abort _abort_with_payload __dyld_get_image_vmaddr_slide _pthread_get_stackaddr_np; do grep -qx "$s" phone/bt/out/libbtshim.imports || { echo "missing import $s"; exit 1; }; done
-          strings $L | grep -F 'btshim 12 loaded: address'
-          strings $L | grep -F 'btshim 12 loaded in Settings'
-          strings $L | grep -F 'btshim 12 loaded in SpringBoard (Control Center button)'
+          strings $L | grep -F 'btshim 13 loaded: address'
+          strings $L | grep -F 'btshim 13 loaded in Settings'
+          strings $L | grep -F 'btshim 13 loaded in SpringBoard (Control Center button)'
+          strings $L | grep -F 'CC STATE (%s, +%d s after the attach): BluetoothManager available %ld'
+          strings $L | grep -xF 'CCUIBluetoothModuleViewController'
+          strings $L | grep -xF '_currentState'
           strings $L | grep -xF '/private/var/local/btshim-SpringBoard.log'
           strings $L | grep -xF '/private/var/mobile/Library/Logs/btshim-SpringBoard-mobile.log'
           strings $L | grep -xF '/private/var/local/btshim-nosb'

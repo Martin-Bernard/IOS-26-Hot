@@ -92,6 +92,13 @@
  *     SpringBoard: bluetoothState changes, setPowered:, connectDevice:(withServices:), acceptSSP:forDevice:,
  *     setDevicePairingEnabled:, cancelPairing and the names of BluetoothManager's notifications (never device names,
  *     addresses or codes).
+ *   - btshim 13 (bt12: SpringBoard's session attached, powerState 2 and notifications there, but no line ever said
+ *     what the Control Center button reads, since the CC drew no module: nothing called available / bluetoothState
+ *     in SpringBoard): after each attach made here (Settings and SpringBoard), the state the button reads is PROBED on
+ *     the main queue at +3, +15, +60 and +180 s: available, powerState, enabled, bluetoothState ("CC STATE" lines; in
+ *     Settings the same probe gives the values of a green switch, to compare). In SpringBoard,
+ *     -[CCUIBluetoothModuleViewController _currentState] is also logged (first calls and changes) once ControlCenterUI
+ *     has the class: that line appears only when the CC really draws its Bluetooth module.
  * Every step is one "BT: shim[pid name]: ..." line on stderr; launchd points it at /dev/null, which kernel 0048 copies
  * to the console as "|bluetoothd| BT: shim..." / "|BlueTool| BT: shim..." when both names are in boot-arg sweetnull.
  */
@@ -903,6 +910,42 @@ static int relay_clients(void)
 	return atoi(b);
 }
 
+static void sb_try_attach(void *ctx);
+/* ---- btshim 13: the state the Control Center button reads, probed on the main queue after an attach made here ---- */
+static volatile int g_probe_armed;
+static void bm_probe(void *ctx)
+{
+	long step = (long)ctx; /* 0..3 -> +3, +15, +60, +180 s */
+	static const int at[4] = { 3, 15, 60, 180 };
+	Class c = objc_getClass("BluetoothManager");
+	id bm = c ? ((id(*)(id, SEL))objc_msgSend)((id)c, sel_registerName("sharedInstance")) : nil;
+	if (!bm) {
+		say("CC STATE (%s, +%d s): [BluetoothManager sharedInstance] nil", g_sb ? "SpringBoard" : "Settings", at[step]);
+	} else {
+		SEL s_av = sel_registerName("available"), s_ps = sel_registerName("powerState"),
+		    s_en = sel_registerName("enabled"), s_st = sel_registerName("bluetoothState");
+		long av = class_getInstanceMethod(c, s_av) ? (((long (*)(id, SEL))objc_msgSend)(bm, s_av) & 1) : -1;
+		long ps = class_getInstanceMethod(c, s_ps) ? (long)(int)((long (*)(id, SEL))objc_msgSend)(bm, s_ps) : -1;
+		long en = class_getInstanceMethod(c, s_en) ? (((long (*)(id, SEL))objc_msgSend)(bm, s_en) & 1) : -1;
+		long st = class_getInstanceMethod(c, s_st) ? (long)(int)((long (*)(id, SEL))objc_msgSend)(bm, s_st) : -1;
+		int iv = g_bm_off_avail >= 0 ? *(int *)((char *)bm + g_bm_off_avail) : -1;
+		say("CC STATE (%s, +%d s after the attach): BluetoothManager available %ld (_available %d), powerState %ld, "
+		    "enabled %ld, bluetoothState %ld = what -[CCUIBluetoothModuleViewController _currentState] returns -> %s",
+		    g_sb ? "SpringBoard" : "Settings", at[step], av, iv, ps, en, st,
+		    av == 1 && ps == 2 ? "attached and powered (button expected ON)" :
+		    av == 1 ? "attached, radio not reported on" : "NOT available (button greyed)");
+	}
+	if (step < 3)
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(at[step + 1] - at[step]) * 1000000000LL),
+				 dispatch_get_main_queue(), (void *)(step + 1), bm_probe);
+}
+static void bm_probe_arm(void)
+{
+	if (__sync_lock_test_and_set(&g_probe_armed, 1))
+		return;
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3000000000LL), dispatch_get_main_queue(), (void *)0, bm_probe);
+}
+
 static void sb_try_attach(void *ctx)
 {
 	struct sb_pending *p = ctx;
@@ -927,6 +970,8 @@ static void sb_try_attach(void *ctx)
 	int r = bm_session_attach(p->name, p->cb, (void *)p->self, p->q, 0);
 	say("-[BluetoothManager _attach] in SpringBoard: session \"%s\" attached by libbtshim (deferred %d s) -> %s", p->name,
 	    p->waited + 8, r ? "allocation FAILED" : "0, _available 2 once bluetoothd answers");
+	if (!r)
+		bm_probe_arm(); /* btshim 13 */
 	free(p);
 }
 
@@ -937,6 +982,7 @@ static bool my_bm_attach(id self, SEL cmd)
 	if (r) {
 		if (__sync_add_and_fetch(&g_n_bmlog, 1) <= 30)
 			say("-[BluetoothManager _attach] -> YES by itself (_available %d): nothing to add", av);
+		bm_probe_arm(); /* btshim 13 */
 		return r;
 	}
 	if (!bm_check())
@@ -979,6 +1025,7 @@ static bool my_bm_attach(id self, SEL cmd)
 		return r;
 	}
 	*(int *)((char *)self + g_bm_off_avail) = 1; /* what -_attach does after BTSessionAttachWithQueue returned 0 */
+	bm_probe_arm(); /* btshim 13 */
 	say("-[BluetoothManager _attach]: BTSessionAttachWithQueue failed here (no marconi-bt / bluetooth IOService ; "
 	    "MobileBluetooth's IOKit calls bypass the interposition) -> session \"%s\" attached by libbtshim (attempt %d, "
 	    "delay %lld ms, queue %s) ; _available 1, 2 once bluetoothd answers",
@@ -1192,17 +1239,49 @@ static void pref_init(void)
 	if (hb)
 		bm_patch("BluetoothManager loaded by libbtshim");
 	_dyld_register_func_for_add_image(pref_add_image);
-	say("btshim 12 loaded in Settings: NanoRegistry %s ; BluetoothManager %s ; \"bluetooth\" IOService served for "
+	say("btshim 13 loaded in Settings: NanoRegistry %s ; BluetoothManager %s ; \"bluetooth\" IOService served for "
 	    "BluetoothManager ; os_log untouched",
 	    g_nr_done ? "answered" : (h ? "loaded, class missing: waiting" : "not loaded yet: waiting"),
 	    g_bm_done ? "attach completed here" : (hb ? "loaded, class missing: waiting" : "not loaded yet: waiting"));
 }
 
 /* btshim 12: SpringBoard (Control Center Bluetooth button) -- BluetoothManager only */
+/* btshim 13: -[CCUIBluetoothModuleViewController _currentState] logged (the CC draws its button from it) */
+static IMP g_cc_state_orig;
+static volatile int g_cc_done, g_n_cc;
+static long g_cc_last = -99;
+static long my_cc_currentState(id self, SEL cmd)
+{
+	long r = ((long (*)(id, SEL))g_cc_state_orig)(self, cmd);
+	int n = __sync_add_and_fetch(&g_n_cc, 1);
+	if ((int)r != g_cc_last || n <= 2) {
+		long was = g_cc_last;
+		g_cc_last = (int)r;
+		static volatile int nlog;
+		if (__sync_add_and_fetch(&nlog, 1) <= 40)
+			say("CC MODULE: -[CCUIBluetoothModuleViewController _currentState] -> %d (call #%d, was %ld): the Control "
+			    "Center draws its Bluetooth button from this", (int)r, n, was);
+	}
+	return r;
+}
+static void cc_patch(void)
+{
+	if (g_cc_done)
+		return;
+	Class c = objc_getClass("CCUIBluetoothModuleViewController");
+	if (!c)
+		return;
+	g_cc_done = 1;
+	int ok = 1;
+	g_cc_state_orig = imp_swap(c, "_currentState", (IMP)my_cc_currentState, &ok);
+	say("CC MODULE: CCUIBluetoothModuleViewController present: _currentState %s", ok ? "logged" : "MISSING");
+}
 static void sb_add_image(const struct mach_header *mh, intptr_t slide)
 {
 	if (!g_bm_done)
 		bm_patch("when BluetoothManager was loaded");
+	if (!g_cc_done)
+		cc_patch();
 }
 
 static void sb_init(void)
@@ -1210,7 +1289,7 @@ static void sb_init(void)
 	g_pref = 1; /* os_log untouched, as in Settings */
 	g_sb = 1;
 	if (access("/private/var/local/btshim-nosb", F_OK) == 0) {
-		say("btshim 12 in SpringBoard: /private/var/local/btshim-nosb present: nothing done");
+		say("btshim 13 in SpringBoard: /private/var/local/btshim-nosb present: nothing done");
 		return;
 	}
 	/* own log file, emptied at the first SpringBoard of each boot (file older than the boot) */
@@ -1229,8 +1308,9 @@ static void sb_init(void)
 			  RTLD_NOW | RTLD_GLOBAL);
 	if (hb)
 		bm_patch("BluetoothManager loaded by libbtshim");
+	cc_patch(); /* btshim 13: ControlCenterUI may already be there */
 	_dyld_register_func_for_add_image(sb_add_image);
-	say("btshim 12 loaded in SpringBoard (Control Center button): BluetoothManager %s ; -_attach deferred until btd's "
+	say("btshim 13 loaded in SpringBoard (Control Center button): BluetoothManager %s ; -_attach deferred until btd's "
 	    "relay serves bluetoothd ; os_log untouched, no served IOService ; relay clients now %d ; log file %s",
 	    g_bm_done ? "attach completed here" : (hb ? "loaded, class missing: waiting" : "not loaded yet: waiting"),
 	    relay_clients(), g_logfd >= 0 ? "open" : "NOT open (stderr only)");
@@ -1282,7 +1362,7 @@ __attribute__((constructor)) static void btshim_init(void)
 		setenv("BT_HCI_TRANSPORT", BTSHIM_TRANSPORT, 1);
 	if (strcmp(getprogname(), "bluetoothd") == 0)
 		count_runs();
-	say("btshim 12 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit + abort traced, "
+	say("btshim 13 loaded: address %s from %s%s ; %s ; BlueTool answered here ; launch %d, os_log + exit + abort traced, "
 	    "os_log budget per format (6 / 300 lines, 4000 in all)",
 	    addr, from, envw, getenv("BT_HCI_TRANSPORT"), g_runs);
 }
